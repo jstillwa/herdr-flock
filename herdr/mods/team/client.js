@@ -28,6 +28,7 @@ import {
 } from "./client_transport.js";
 import {
   buildFleetIndexes,
+  buildStaticFleetIndexes,
   captureFleetStateRefs,
   computeTerminalsSignature,
   sameFleetStateRefs,
@@ -91,6 +92,7 @@ export class TeamClient {
     this.localMutationSeq = 0;
     this._stateSyncSeq = 0;
     this._fleetIndexesCache = null;
+    this._staticFleetCache = null;
     this._pendingMessageAcks = new Map();
     this._launchWatches = [];
     this._launchWatchSeq = 0;
@@ -235,19 +237,34 @@ export class TeamClient {
     const targetState = state || this.state;
     const revKey = this.hubRevision === null || this.hubRevision === undefined ? "none" : String(this.hubRevision);
     const optVer = this._optimistic?.version || 0;
+    const stateKey = `${revKey}\0${this.localMutationSeq || 0}\0${this._stateSyncSeq || 0}\0${optVer}`;
     const termSig = computeTerminalsSignature(liveAgents, allTerminals, focusedInfo);
     const syncSeq = this._windowLabelSync?.seq || 0;
-    const key = `${revKey}\0${this.localMutationSeq || 0}\0${this._stateSyncSeq || 0}\0${optVer}\0${syncSeq}\0${termSig}`;
+    const key = `${stateKey}\0${syncSeq}\0${termSig}`;
     const cached = this._fleetIndexesCache;
-    if (cached && cached.key === key && sameFleetStateRefs(targetState, cached.refs)) {
+    if (!cached) {
+      this._staticFleetCache = null;
+    } else if (cached.key === key && sameFleetStateRefs(targetState, cached.refs)) {
       return cached.indexes;
+    }
+    const staticCached = this._staticFleetCache;
+    let refs = null;
+    let staticIndexes = null;
+    if (staticCached && staticCached.stateKey === stateKey && sameFleetStateRefs(targetState, staticCached.refs)) {
+      staticIndexes = staticCached.staticIndexes;
+      refs = staticCached.refs;
+    } else {
+      refs = captureFleetStateRefs(targetState);
+      staticIndexes = buildStaticFleetIndexes(targetState);
+      this._staticFleetCache = { stateKey, refs, staticIndexes };
     }
     const indexes = buildFleetIndexes(targetState, liveAgents, allTerminals, focusedInfo, {
       syncState: this._windowLabelSync || null,
+      staticIndexes,
     });
     this._fleetIndexesCache = {
       key,
-      refs: captureFleetStateRefs(targetState),
+      refs,
       indexes,
     };
     return indexes;

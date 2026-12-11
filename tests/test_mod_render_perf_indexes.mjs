@@ -13,7 +13,12 @@ import {
   boardMod,
   dropdownMod,
   shellOverlayMod as shellMod,
+  tempsMod,
+  memoryMod,
   findById,
+  collectText,
+  assertNonEchoTooltips,
+  renderWithGuard,
   makeBaseState as _makeBaseState,
   createView as _createView,
 } from "./_mod_test_helpers.mjs";
@@ -21,6 +26,10 @@ import {
 const modelPickerMod = await import("../herdr/mods/team/views/model_picker.js");
 const runEventsMod = await import("../herdr/mods/team/views/helpers/run_events.js");
 const timelineViewMod = await import("../herdr/mods/team/views/timeline/index.js");
+const fleetIndexesMod = await import("../herdr/mods/team/views/helpers/fleet_indexes.js");
+const omnibarMod = await import("../herdr/mods/team/views/overlays/omnibar.js");
+const loadTeamMod = await import("../herdr/mods/team/views/overlays/load_team.js");
+const overlayRegistryMod = await import("../herdr/mods/team/views/overlays/registry.js");
 
 function makeBaseState(overrides = {}) {
   return _makeBaseState({
@@ -493,4 +502,247 @@ test("8. mergeRunEvents fast-path reuses sorted snapshot array and closed Timeli
   tlView.timeline.beadMenuOpen = false;
   timelineViewMod.renderTimeline(tlView, env.createCx(), env.theme, state);
   assert.equal(titleReads, 0, "closed Timeline bead dropdown with active beadFilter must not build bead options");
+});
+
+test("9. Two-tier static FleetIndexes survive terminal ticks, reviewCtx is lazy, and terminal-only projects merge", () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = helpersMod.buildIdentityContext(
+    { core: { id: "core-local", name: "local-box" } },
+    { machines: [] },
+  );
+  const terms = [
+    {
+      address: "t0",
+      state: "live",
+      status: "working",
+      name: "coder-0",
+      labels: { "team.agent": "coder", "team.bead": "bd-1", "team.project": "alpha" },
+    },
+  ];
+  const liveAgents = [{ address: "t0", status: "working", focused: true }];
+  env.terminals = terms;
+  env.agents = liveAgents;
+  env.focused = { agent: "t0", terminal: "t0" };
+
+  const client = new clientMod.TeamClient();
+  client.hubRevision = 10;
+  Object.assign(
+    client.state,
+    makeBaseState({
+      identityContext: idCtx,
+      identityStatus: "ready",
+      beads: [
+        { id: "bd-1", title: "Task 1", status: "in_progress", labels: ["project:alpha", "stage:review"] },
+        { id: "bd-2", title: "Task 2", status: "open", labels: ["project:alpha"], dependencies: [{ depends_on_id: "bd-1" }] },
+      ],
+      runs: [
+        {
+          id: "run-1",
+          bead_id: "bd-1",
+          agent: "coder",
+          machine: "core:core-local",
+          terminal: "core:core-local/t0",
+          project: "alpha",
+          status: "running",
+          started_at: "2026-12-03T10:00:00Z",
+        },
+      ],
+      agentProfiles: [{ slug: "coder", display_name: "Coder", role: "Implementer", harness: "pi" }],
+      handoffs: [{ id: "ho-1", bead_id: "bd-1", run_id: "run-1", agent: "coder", outcome: "review", created_at: "2026-12-03T10:01:00Z" }],
+    }),
+  );
+
+  globalThis.__HERDR_PERF_COUNTERS__ = {};
+  try {
+    // Initial build without reading reviewCtx skips buildReviewOwnershipContext
+    const idx1 = client.getFleetIndexes(client.snapshot(), liveAgents, terms, env.focused);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildStaticFleetIndexes, 1);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes, 1);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildReviewOwnershipContext || 0, 0, "reviewCtx must be lazy");
+
+    // Warm up lazy static caches and verify reviewCtx computes once on read
+    const dep1 = idx1.getDepCounts();
+    const ho1 = idx1.getHandoffInFlightIndex();
+    const obj1 = idx1.getBeadsByIdObj();
+    assert.ok(idx1.reviewCtx);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildReviewOwnershipContext, 1);
+    assert.ok(idx1.reviewCtx);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildReviewOwnershipContext, 1, "reviewCtx cached after first read");
+
+    // Terminal tick + brand-new terminal-only project label: live tier rebuilds, static tier + lazy caches survive!
+    terms[0].status = "blocked";
+    terms[0].labels["team.project"] = "gamma";
+    globalThis.__HERDR_PERF_COUNTERS__ = {};
+    const idx2 = client.getFleetIndexes(client.snapshot(), liveAgents, terms, env.focused);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes, 1);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildStaticFleetIndexes || 0, 0, "static indexes reused across terminal tick");
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.indexOpenChildrenByParent || 0, 0);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildReviewOwnershipContext || 0, 0);
+    assert.deepEqual(idx2.projects, ["alpha", "gamma"]);
+    assert.equal(idx2.getDepCounts(), dep1, "depCounts survives terminal tick");
+    assert.equal(idx2.getHandoffInFlightIndex(), ho1, "handoffInFlightIndex survives terminal tick");
+    assert.equal(idx2.getBeadsByIdObj(), obj1, "beadsByIdObj survives terminal tick");
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.computeBeadDependentsCountMap || 0, 0);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildHandoffInFlightIndex || 0, 0);
+
+    // Resetting _fleetIndexesCache (like _resetClientForTests) also invalidates _staticFleetCache
+    client._fleetIndexesCache = null;
+    globalThis.__HERDR_PERF_COUNTERS__ = {};
+    client.getFleetIndexes(client.snapshot(), liveAgents, terms, env.focused);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildStaticFleetIndexes, 1);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes, 1);
+  } finally {
+    delete globalThis.__HERDR_PERF_COUNTERS__;
+  }
+});
+
+test("10. Omnibar reuses warm FleetIndexes cards and projects without uncached collectAgentCards scan", () => {
+  const env = resetHerdrTestEnv({
+    props: { role: "overlay", overlayKind: "omnibar", overlay: "ov-omni-perf" },
+    terminals: [
+      { address: "local/t1", name: "Coder", state: "live", status: "working", labels: { "team.agent": "coder", "team.project": "app" } },
+    ],
+    agents: [{ address: "local/t1", status: "working", space_name: "Coder" }],
+  });
+  const sharedClient = new clientMod.TeamClient();
+  sharedClient.hubRevision = 7;
+  Object.assign(
+    sharedClient.state,
+    makeBaseState({
+      beads: [{ id: "bd-1", title: "Fix perf", status: "open", labels: ["project:app"] }],
+      agentProfiles: [{ slug: "coder", display_name: "Coder", harness: "claude" }],
+    }),
+  );
+
+  // Warm FleetIndexes cache via resolveFleetIndexes
+  const view = createView("overlay", env.props, null, sharedClient);
+  fleetIndexesMod.resolveFleetIndexes(view, sharedClient.snapshot(), env.agents, env.terminals, env.focused);
+
+  globalThis.__HERDR_PERF_COUNTERS__ = {};
+  try {
+    const tree = renderWithGuard(env, () =>
+      overlayRegistryMod.renderOverlay(view, env.createCx(), env.theme, sharedClient.snapshot()),
+    );
+    assert.ok(findById(tree, "ov-omnibar-body"));
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes || 0, 0, "Omnibar must hit warm FleetIndexes");
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.collectAgentCards || 0, 0, "Omnibar must not run uncached collectAgentCards");
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildReviewOwnershipContext || 0, 0, "Omnibar must not force reviewCtx");
+  } finally {
+    delete globalThis.__HERDR_PERF_COUNTERS__;
+  }
+});
+
+test("11. Load Team caps open bead picker at DEFAULT_LOAD_TEAM_BEAD_LIMIT (40), pins selected bead, and paginates", () => {
+  const env = resetHerdrTestEnv({
+    props: { role: "overlay", overlayKind: "load-team", overlay: "ov-lt-cap", beadId: "bd-065" },
+  });
+  const beads = Array.from({ length: 75 }, (_, i) => ({
+    id: `bd-${String(i + 1).padStart(3, "0")}`,
+    title: `Open task ${i + 1}`,
+    status: "open",
+    priority: 2,
+    labels: ["project:alpha"],
+  }));
+  const state = makeBaseState({
+    beads,
+    teams: [{ slug: "alpha-team", name: "Alpha", launch_mode: "lead", project: "alpha", members: [{ agent: "coder", role: "Lead", count: 1 }] }],
+    agentProfiles: [{ slug: "coder", display_name: "Coder", harness: "claude" }],
+  });
+  const view = createView("overlay", env.props, state);
+  const renderOnce = () =>
+    renderWithGuard(env, () => overlayRegistryMod.renderOverlay(view, env.createCx(), env.theme, state));
+
+  let tree = renderOnce();
+  assertNonEchoTooltips(tree, "load-team-bead-cap");
+  assert.ok(findById(tree, "ov-team-bead-bd-065"), "currently selected bead beyond cap must stay visible at top");
+  assert.ok(findById(tree, "ov-team-bead-bd-039"), "first 39 other beads visible");
+  assert.equal(findById(tree, "ov-team-bead-bd-045"), null, "beads beyond 40 cap hidden initially");
+  const pagerText = collectText(findById(tree, "ov-team-bead-pager")).join(" ");
+  assert.match(pagerText, /Showing 40 of 75 open beads -- type to search/);
+
+  // Click Show +40 more -> reveals all 75 and shows Top 40 reset
+  findById(tree, "ov-team-bead-show-more")._handlers.click({}, env.createCx());
+  tree = renderOnce();
+  assert.ok(findById(tree, "ov-team-bead-bd-075"));
+  assert.ok(findById(tree, "ov-team-bead-reset-limit"));
+
+  // Click Top 40 -> collapses back to 40
+  findById(tree, "ov-team-bead-reset-limit")._handlers.click({}, env.createCx());
+  tree = renderOnce();
+  assert.equal(findById(tree, "ov-team-bead-bd-075"), null);
+  assert.equal(loadTeamMod.DEFAULT_LOAD_TEAM_BEAD_LIMIT, 40);
+
+  // Non-empty search finds bead #75 and hides empty-query pager
+  view.overlayState.beadSearch.input.set_value("bd-075");
+  view.overlayState.beadSearch.input._emit("change", {}, env.createCx());
+  tree = renderOnce();
+  assert.ok(findById(tree, "ov-team-bead-bd-075"));
+  assert.equal(findById(tree, "ov-team-bead-pager"), null);
+});
+
+test("12. Temps and Memory views paginate at 40 items while keeping full counts and resetting limit on filter changes", () => {
+  const env = resetHerdrTestEnv();
+  const runs = Array.from({ length: 65 }, (_, i) => ({
+    id: `run-${i + 1}`,
+    bead_id: `bd-${i + 1}`,
+    agent: "coder",
+    machine: "local",
+    status: "running",
+    started_at: "2026-12-03T10:00:00Z",
+    worktree_kept: true,
+  }));
+  const notes = Array.from({ length: 65 }, (_, i) => ({
+    id: `note-${i + 1}`,
+    agent: "coder",
+    kind: i % 2 === 0 ? "note" : "decision",
+    title: `Note ${i + 1}`,
+    body: `Body ${i + 1}`,
+    created_at: "2026-12-03T10:00:00Z",
+  }));
+  const state = makeBaseState({ runs, notes });
+
+  // Temps pagination
+  const tempsView = createView("panel", {}, state);
+  const renderT = () => renderWithGuard(env, () => tempsMod.renderTemps(tempsView, env.createCx(), env.theme, state));
+  let tTree = renderT();
+  assertNonEchoTooltips(tTree, "temps-pager");
+  const tCountIds = (tree) =>
+    (findById(tree, "temps-list-scroll")?._children || []).filter((c) => c?._id?.startsWith("temps-run-")).length;
+  assert.equal(tCountIds(tTree), 40);
+  assert.match(collectText(findById(tTree, "temps-filter-actionable")).join(""), /Actionable \(65\)/);
+  assert.match(collectText(findById(tTree, "temps-show-more")).join(""), /Show \+40 more \(25 remaining\)/);
+
+  findById(tTree, "temps-show-more")._handlers.click({}, env.createCx());
+  tTree = renderT();
+  assert.equal(tCountIds(tTree), 65);
+  assert.ok(findById(tTree, "temps-reset-limit"));
+
+  // Switching filter tab resets displayLimit to 40
+  findById(tTree, "temps-filter-history")._handlers.click({}, env.createCx());
+  assert.equal(tempsView.temps.displayLimit, tempsMod.DEFAULT_TEMPS_LIMIT);
+  tTree = renderT();
+  assert.equal(tCountIds(tTree), 40);
+
+  // Memory pagination
+  const memView = createView("panel", {}, state);
+  const renderM = () => renderWithGuard(env, () => memoryMod.renderMemory(memView, env.createCx(), env.theme, state));
+  let mTree = renderM();
+  assertNonEchoTooltips(mTree, "memory-pager");
+  const mCountIds = (tree) =>
+    (findById(tree, "memory-list-scroll")?._children || []).filter((c) => c?._id?.startsWith("memory-item-")).length;
+  assert.equal(mCountIds(mTree), 40);
+  assert.match(collectText(mTree).join(" "), /65 notes/);
+  assert.match(collectText(findById(mTree, "memory-show-more")).join(""), /Show \+40 more \(25 remaining\)/);
+
+  findById(mTree, "memory-show-more")._handlers.click({}, env.createCx());
+  mTree = renderM();
+  assert.equal(mCountIds(mTree), 65);
+  assert.ok(findById(mTree, "memory-reset-limit"));
+
+  // Changing kind filter resets displayLimit to 40
+  findById(mTree, "mem-kind-note")._handlers.click({}, env.createCx());
+  assert.equal(memView.memory.displayLimit, memoryMod.DEFAULT_MEMORY_LIMIT);
+  findById(mTree, "mem-kind-all")._handlers.click({}, env.createCx());
+  mTree = renderM();
+  assert.equal(mCountIds(mTree), 40);
 });

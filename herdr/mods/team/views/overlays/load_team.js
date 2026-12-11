@@ -2,7 +2,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
-import { machines, terminals, closeOverlay, props, run, shared, setShared } from "herdr";
+import { agents, focused, machines, terminals, closeOverlay, props, run, shared, setShared } from "herdr";
 import { SHARED_KEYS, LAUNCH_MODES } from "../../constants.js";
 import { btn, checkboxRow, bindField, fieldLabel, inputBox, setField, createAsyncHydrator } from "../ui.js";
 import { createDropdownSearchState, renderDropdown } from "../dropdown.js";
@@ -14,6 +14,9 @@ import {
   collectProjects,
 } from "../helpers.js";
 import { renderTeamPresetList, renderTeamRosterCard } from "./load_team_members.js";
+import { resolveFleetIndexes } from "../helpers/fleet_indexes.js";
+
+export const DEFAULT_LOAD_TEAM_BEAD_LIMIT = 40;
 import {
   overlayShell,
   overlayOfflineWarning,
@@ -95,6 +98,7 @@ export function initLoadTeamOverlayState(p, _cx, view) {
     projectDirty: Boolean(initialProject),
     projectMenuOpen: false,
     bead: p.beadId ?? "",
+    beadDisplayLimit: DEFAULT_LOAD_TEAM_BEAD_LIMIT,
     repo: defaultRepo,
     repoDirty: Boolean(p.repo),
     repoProbeSeq: 0,
@@ -149,6 +153,92 @@ export function initLoadTeamOverlayState(p, _cx, view) {
     InputState.new({ placeholder: "Optional initial prompt (blank = standby ready for chat)..." }),
   );
   return ov;
+}
+
+function collectOrderedOpenBeads(beads, effectiveProject) {
+  const ordered = [];
+  const other = [];
+  for (const b of beads || []) {
+    if (!b || b.status === "closed") continue;
+    if (!effectiveProject || beadMatchesProject(b, effectiveProject)) ordered.push(b);
+    else other.push(b);
+  }
+  if (other.length > 0) ordered.push(...other);
+  return ordered;
+}
+
+function prioritizeSelectedBead(orderedBeads, selectedBead) {
+  if (!selectedBead || !Array.isArray(orderedBeads) || orderedBeads.length === 0) {
+    return orderedBeads || [];
+  }
+  const idx = orderedBeads.findIndex((b) => b?.id === selectedBead);
+  if (idx <= 0) return orderedBeads;
+  return [orderedBeads[idx], ...orderedBeads.slice(0, idx), ...orderedBeads.slice(idx + 1)];
+}
+
+function renderLoadTeamBeadSection(ov, t, orderedBeads, selectedBead) {
+  const query = String(ov.beadSearch?.value || "").trim();
+  const list = prioritizeSelectedBead(orderedBeads, selectedBead);
+  const totalOpen = list.length;
+  const limit = Math.max(DEFAULT_LOAD_TEAM_BEAD_LIMIT, Number(ov.beadDisplayLimit) || DEFAULT_LOAD_TEAM_BEAD_LIMIT);
+  const shownCount = Math.min(totalOpen, limit);
+  const hiddenCount = Math.max(0, totalOpen - shownCount);
+  const showPager = !query && totalOpen > DEFAULT_LOAD_TEAM_BEAD_LIMIT;
+  return v_flex()
+    .gap(4)
+    .child(fieldLabel(t, "TARGET BEAD (OPTIONAL)", { size: 11 }))
+    .child(
+      renderBeadPicker(
+        t, "ov-team-bead", list, selectedBead,
+        (bid, evCx) => { ov.bead = bid; evCx.notify(); },
+        {
+          noneLabel: "None (ad-hoc -- team creates & tracks beads)",
+          noneSublabel: "Standby / mission mode",
+          searchState: ov.beadSearch,
+          limit: query ? DEFAULT_LOAD_TEAM_BEAD_LIMIT : limit,
+        },
+      ),
+    )
+    .when(showPager, (el) =>
+      el.child(
+        h_flex()
+          .id("ov-team-bead-pager")
+          .flex_none().px(8).py(5).gap(6).items_center().rounded(6).bg(t.surface).border_1().border_color(t.border)
+          .child(
+            div().flex_1().text_size(10).text_color(t.muted).child(
+              hiddenCount > 0
+                ? `Showing ${shownCount} of ${totalOpen} open beads -- type to search`
+                : `Showing all ${totalOpen} open beads`,
+            ),
+          )
+          .when(hiddenCount > 0, (inner) =>
+            inner
+              .child(
+                btn(t, "ov-team-bead-show-more", `Show +${DEFAULT_LOAD_TEAM_BEAD_LIMIT} more`, {
+                  px: 7, py: 2, textSize: 10,
+                  tooltip: `Load ${DEFAULT_LOAD_TEAM_BEAD_LIMIT} more open beads into the picker list`,
+                  onClick: (_e, evCx) => { ov.beadDisplayLimit = limit + DEFAULT_LOAD_TEAM_BEAD_LIMIT; evCx.notify(); },
+                }),
+              )
+              .child(
+                btn(t, "ov-team-bead-show-all", "Show all", {
+                  px: 7, py: 2, textSize: 10,
+                  tooltip: `Expand picker to show all ${totalOpen} open beads`,
+                  onClick: (_e, evCx) => { ov.beadDisplayLimit = totalOpen; evCx.notify(); },
+                }),
+              ),
+          )
+          .when(limit > DEFAULT_LOAD_TEAM_BEAD_LIMIT, (inner) =>
+            inner.child(
+              btn(t, "ov-team-bead-reset-limit", `Top ${DEFAULT_LOAD_TEAM_BEAD_LIMIT}`, {
+                px: 7, py: 2, textSize: 10,
+                tooltip: `Collapse picker back to the first ${DEFAULT_LOAD_TEAM_BEAD_LIMIT} open beads`,
+                onClick: (_e, evCx) => { ov.beadDisplayLimit = DEFAULT_LOAD_TEAM_BEAD_LIMIT; evCx.notify(); },
+              }),
+            ),
+          ),
+      ),
+    );
 }
 
 function renderLoadTeamBody(ov, t, {
@@ -370,28 +460,7 @@ function renderLoadTeamBody(ov, t, {
           ),
         ),
     )
-    .child(
-      v_flex()
-        .gap(4)
-        .child(fieldLabel(t, "TARGET BEAD (OPTIONAL)", { size: 11 }))
-        .child(
-          renderBeadPicker(
-            t,
-            "ov-team-bead",
-            orderedBeads,
-            selectedBead,
-            (bid, evCx) => {
-              ov.bead = bid;
-              evCx.notify();
-            },
-            {
-              noneLabel: "None (ad-hoc -- team creates & tracks beads)",
-              noneSublabel: "Standby / mission mode",
-              searchState: ov.beadSearch,
-            },
-          ),
-        ),
-    );
+    .child(renderLoadTeamBeadSection(ov, t, orderedBeads, selectedBead));
 }
 
 function submitLoadTeamLaunch(view, evCx, ov, {
@@ -544,10 +613,13 @@ function syncLoadTeamPresetSelection(ov, cx, preset, state) {
 
 export function renderLoadTeamOverlay(view, cx, t, state, ov) {
   const teams = state.teams || [];
-  const profiles = state.agentProfiles || [];
-  const profilesBySlug = indexBy(profiles, (p) => p.slug);
+  const allTerms = terminals() || [];
+  const hasCachedIdx = Boolean(view?.client && typeof view.client.getFleetIndexes === "function");
+  const fleetIndexes = hasCachedIdx
+    ? resolveFleetIndexes(view, state, agents() || [], allTerms, focused())
+    : null;
+  const profilesBySlug = fleetIndexes?.profilesBySlug || indexBy(state.agentProfiles || [], (p) => p.slug);
 
-  const openBeads = (state.beads || []).filter((b) => b.status !== "closed");
   const selectedSlug = ov.team || teams[0]?.slug || "";
   const preset = teams.find((x) => x.slug === selectedSlug) || null;
   syncLoadTeamPresetSelection(ov, cx, preset, state);
@@ -561,13 +633,8 @@ export function renderLoadTeamOverlay(view, cx, t, state, ov) {
         ? (preset?.name || preset?.slug || "")
         : (ov.teamTitle || preset?.name || preset?.slug || ""));
   const effectiveTeamTitle = String(rawTeamTitle || "").trim();
-  const projects = collectProjects(state, terminals() || []);
-  const orderedBeads = effectiveProject
-    ? [
-        ...openBeads.filter((b) => beadMatchesProject(b, effectiveProject)),
-        ...openBeads.filter((b) => !beadMatchesProject(b, effectiveProject)),
-      ]
-    : openBeads;
+  const projects = fleetIndexes?.projects || collectProjects(state, allTerms);
+  const orderedBeads = collectOrderedOpenBeads(state.beads, effectiveProject);
   const teamMachines = collectMachineChoices(state, [ov.machine, preset?.default_machine, props()?.machine]);
   const selectedBead = ov.bead || "";
   const selectedMachine =

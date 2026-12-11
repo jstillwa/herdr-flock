@@ -14,11 +14,11 @@ import {
 import { btn, bindField } from "../ui.js";
 import {
   buildTargetFromCard,
-  collectAgentCards,
   getSelectedAgentsSet,
   iconPath,
   isCardSelected,
 } from "../helpers.js";
+import { resolveFleetIndexes } from "../helpers/fleet_indexes.js";
 import {
   parseOmnibarQuery,
   buildOmnibarSuggestions,
@@ -55,13 +55,13 @@ export function initOmnibarOverlayState(p, _cx, _view) {
 }
 
 export function renderOmnibarOverlay(view, _cx, t, state, ov) {
-  const p = props() || {};
-  const ovId = p.overlay;
+  const ovId = props()?.overlay;
+  const liveAgents = agents() || [];
+  const allTerms = terminals() || [];
+  const focusedInfo = focused();
+  const fleetIndexes = resolveFleetIndexes(view, state, liveAgents, allTerms, focusedInfo);
   const suggestions = buildOmnibarSuggestions(ov.query, state, {
-    liveAgents: agents() || [],
-    allTerminals: terminals() || [],
-    focusedInfo: focused(),
-    connectedMachines: machines() || [],
+    liveAgents, allTerminals: allTerms, focusedInfo, connectedMachines: machines() || [], fleetIndexes,
   });
   const selectedIdx = suggestions.length > 0
     ? Math.max(0, Math.min(suggestions.length - 1, Number(ov.selectedIndex) || 0))
@@ -226,7 +226,7 @@ export function renderOmnibarOverlay(view, _cx, t, state, ov) {
               tooltip: "Open Batch Steer dialog for currently selected agents",
               onClick: () => {
                 const selectedSet = getSelectedAgentsSet();
-                const allCards = collectAgentCards(state, agents() || [], terminals() || [], focused());
+                const allCards = resolveFleetIndexes(view, state, agents() || [], terminals() || [], focused()).cards;
                 const targets = allCards
                   .filter((c) => isCardSelected(selectedSet, c))
                   .map(buildTargetFromCard)

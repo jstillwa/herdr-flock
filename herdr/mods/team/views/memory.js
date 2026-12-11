@@ -48,6 +48,8 @@ import {
   buildAgentDropdownSections,
 } from "./dropdown.js";
 
+export const DEFAULT_MEMORY_LIMIT = 40;
+
 export function initMemoryState() {
   const memory = {
     ownerFilter: SENTINELS.FILTER_ALL,
@@ -57,6 +59,7 @@ export function initMemoryState() {
     kindFilter: SENTINELS.FILTER_ALL,
     searchText: "",
     searchFocused: false,
+    displayLimit: DEFAULT_MEMORY_LIMIT,
     confirmDeleteUid: "",
     expandedUids: new Set(),
     busy: false,
@@ -67,6 +70,9 @@ export function initMemoryState() {
   };
   memory.searchInput = bindField(memory, "searchText", InputState.new({ placeholder: "Search memory..." }), {
     focusKey: "searchFocused",
+    onChange: () => {
+      memory.displayLimit = DEFAULT_MEMORY_LIMIT;
+    },
   });
   memory.ownerSearch = createDropdownSearchState({ placeholder: "Search owners..." });
   memory.projectSearch = createDropdownSearchState({ placeholder: "Search projects..." });
@@ -420,20 +426,20 @@ function buildMemoryOwnerMenu(state, mem, ownerSlugs, ownerFilter) {
         label: "All",
         tooltip: "Show memory entries across all owners",
         active: ownerFilter === SENTINELS.FILTER_ALL,
-        onSelect: (evCx) => { mem.ownerFilter = SENTINELS.FILTER_ALL; evCx.notify(); },
+        onSelect: (evCx) => { mem.ownerFilter = SENTINELS.FILTER_ALL; mem.displayLimit = DEFAULT_MEMORY_LIMIT; evCx.notify(); },
       },
       {
         value: "shared",
         label: "Shared (bd)",
         tooltip: "Show shared bd memory keys only",
         active: ownerFilter === "shared",
-        onSelect: (evCx) => { mem.ownerFilter = "shared"; evCx.notify(); },
+        onSelect: (evCx) => { mem.ownerFilter = "shared"; mem.displayLimit = DEFAULT_MEMORY_LIMIT; evCx.notify(); },
       },
     ],
   };
   const agentSections = buildAgentDropdownSections(state.agentProfiles || [], {
     selectedValue: ownerFilter,
-    onSelect: (slug, evCx) => { mem.ownerFilter = slug; evCx.notify(); },
+    onSelect: (slug, evCx) => { mem.ownerFilter = slug; mem.displayLimit = DEFAULT_MEMORY_LIMIT; evCx.notify(); },
   });
   const extraSection = extraOwners.length
     ? [
@@ -444,7 +450,7 @@ function buildMemoryOwnerMenu(state, mem, ownerSlugs, ownerFilter) {
             label: slug,
             tooltip: `Filter entries owned by ${slug}`,
             active: ownerFilter === slug,
-            onSelect: (evCx) => { mem.ownerFilter = slug; evCx.notify(); },
+            onSelect: (evCx) => { mem.ownerFilter = slug; mem.displayLimit = DEFAULT_MEMORY_LIMIT; evCx.notify(); },
           })),
         },
       ]
@@ -581,7 +587,7 @@ function renderMemoryFiltersBar(t, mem, ownerMenu, kindFilter, projects, selecte
                   `mem-kind-${entry.k}`,
                   entry.label,
                   kindFilter === entry.k,
-                  (_e, evCx) => { mem.kindFilter = entry.k; evCx.notify(); },
+                  (_e, evCx) => { mem.kindFilter = entry.k; mem.displayLimit = DEFAULT_MEMORY_LIMIT; evCx.notify(); },
                   {
                     bgInactive: t.raised,
                     py: 3,
@@ -610,9 +616,62 @@ function renderMemoryFiltersBar(t, mem, ownerMenu, kindFilter, projects, selecte
               tooltip: "Filter memory entries by project scope",
               searchState: mem.projectSearch,
               onOpenChange: (next, evCx) => { mem.projectMenuOpen = Boolean(next); evCx.notify(); },
-              onSelect: (proj, evCx) => { mem.project = proj; evCx.notify(); },
+              onSelect: (proj, evCx) => { mem.project = proj; mem.displayLimit = DEFAULT_MEMORY_LIMIT; evCx.notify(); },
             }),
           ),
+      ),
+    );
+}
+
+function renderMemoryPager(t, mem, shownCount, totalCount, hiddenCount, displayLimit) {
+  return h_flex()
+    .id("memory-list-pager")
+    .flex_none()
+    .px(10)
+    .py(7)
+    .gap(8)
+    .items_center()
+    .rounded(8)
+    .bg(t.surface)
+    .border_1()
+    .border_color(t.border)
+    .child(
+      div()
+        .flex_1()
+        .text_size(10.5)
+        .text_color(t.muted)
+        .child(
+          hiddenCount > 0
+            ? `Showing ${shownCount} of ${totalCount} entries (${hiddenCount} remaining)`
+            : `Showing all ${totalCount} entries`,
+        ),
+    )
+    .when(hiddenCount > 0, (el) =>
+      el.child(
+        btn(t, "memory-show-more", `Show +${DEFAULT_MEMORY_LIMIT} more (${hiddenCount} remaining)`, {
+          px: 8,
+          py: 3,
+          textSize: 10.5,
+          tooltip: `Load ${DEFAULT_MEMORY_LIMIT} more memory entries into the list`,
+          onClick: (_e, evCx) => {
+            mem.displayLimit = displayLimit + DEFAULT_MEMORY_LIMIT;
+            evCx.notify();
+          },
+        }),
+      ),
+    )
+    .when(displayLimit > DEFAULT_MEMORY_LIMIT, (el) =>
+      el.child(
+        btn(t, "memory-reset-limit", `Latest ${DEFAULT_MEMORY_LIMIT}`, {
+          px: 8,
+          py: 3,
+          textSize: 10.5,
+          tooltip: `Collapse visible memory entries back to the latest ${DEFAULT_MEMORY_LIMIT}`,
+          onClick: (_e, evCx) => {
+            mem.displayLimit = DEFAULT_MEMORY_LIMIT;
+            evCx.notify();
+          },
+        }),
       ),
     );
 }
@@ -636,6 +695,11 @@ export function renderMemory(view, _cx, t, rawState) {
   const ownerFilter = mem.ownerFilter || SENTINELS.FILTER_ALL;
   const kindFilter = mem.kindFilter || SENTINELS.FILTER_ALL;
   const query = (mem.searchText || "").trim().toLowerCase();
+  const filterSig = `${ownerFilter}\0${kindFilter}\0${selectedProject}\0${query}`;
+  if (mem._lastFilterSig !== undefined && mem._lastFilterSig !== filterSig) {
+    mem.displayLimit = DEFAULT_MEMORY_LIMIT;
+  }
+  mem._lastFilterSig = filterSig;
 
   const filtered = unified.filter((item) => {
     if (isProjectFiltered && item.source === "hub" && item.beadId) {
@@ -648,6 +712,9 @@ export function renderMemory(view, _cx, t, rawState) {
     if (!query) return true;
     return [item.title, item.content, item.ownerLabel, item.kind, item.beadId, item.scope || ""].join(" ").toLowerCase().includes(query);
   });
+  const displayLimit = Math.max(DEFAULT_MEMORY_LIMIT, Number(mem.displayLimit) || DEFAULT_MEMORY_LIMIT);
+  const visibleItems = filtered.length > displayLimit ? filtered.slice(0, displayLimit) : filtered;
+  const hiddenCount = Math.max(0, filtered.length - visibleItems.length);
 
   const focusedCtx = resolveFocusedContext(state, agents(), allTerms, focused(), shared(SHARED_KEYS.SELECTED_TERMINAL));
   const canAdd = state.hubOnline || state.bdOnline;
@@ -679,6 +746,9 @@ export function renderMemory(view, _cx, t, rawState) {
         .when(filtered.length === 0, (el) =>
           el.child(div().p(14).rounded(8).bg(t.surface).border_1().border_color(t.border).text_size(12).text_color(t.dim).child("No memories or notes match the current filter.")),
         )
-        .children(filtered.map((item) => renderMemoryCard(view, t, state, item, focusedCtx))),
+        .children(visibleItems.map((item) => renderMemoryCard(view, t, state, item, focusedCtx)))
+        .when(filtered.length > DEFAULT_MEMORY_LIMIT, (el) =>
+          el.child(renderMemoryPager(t, mem, visibleItems.length, filtered.length, hiddenCount, displayLimit)),
+        ),
     );
 }

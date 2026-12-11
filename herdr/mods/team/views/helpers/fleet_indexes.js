@@ -31,113 +31,112 @@ import {
 
 function serializeLabels(labels) {
   if (!labels || typeof labels !== "object") return "";
-  const keys = Object.keys(labels);
-  if (keys.length === 0) return "";
-  if (keys.length > 1) keys.sort();
-  const parts = [];
-  for (let i = 0; i < keys.length; i += 1) {
-    const k = keys[i];
-    parts.push(`${k}=${labels[k] ?? ""}`);
+  let out = "";
+  for (const k in labels) {
+    if (!Object.prototype.hasOwnProperty.call(labels, k)) continue;
+    out += (out ? "\x1f" : "") + k + "=" + (labels[k] ?? "");
   }
-  return parts.join("\x1f");
+  return out;
 }
 
 export function computeTerminalsSignature(liveAgents, allTerminals, focusedInfo) {
   const terms = Array.isArray(allTerminals) ? allTerminals : [];
   const agentsList = Array.isArray(liveAgents) ? liveAgents : [];
-  const parts = [
-    String(focusedInfo?.agent || ""),
-    String(focusedInfo?.terminal || ""),
-    String(shared(SHARED_KEYS.SELECTED_TERMINAL) || ""),
-    String(shared(SHARED_KEYS.ROOM_ACTIVE_TERMINAL) || ""),
-    String((shared(SHARED_KEYS.VIEW) || "room") === "room" ? "room" : "other"),
-    String(terms.length),
-    String(agentsList.length),
-  ];
+  let out =
+    (focusedInfo?.agent || "") +
+    "\x1d" + (focusedInfo?.terminal || "") +
+    "\x1d" + (shared(SHARED_KEYS.SELECTED_TERMINAL) || "") +
+    "\x1d" + (shared(SHARED_KEYS.ROOM_ACTIVE_TERMINAL) || "") +
+    "\x1d" + ((shared(SHARED_KEYS.VIEW) || "room") === "room" ? "room" : "other") +
+    "\x1d" + terms.length +
+    "\x1d" + agentsList.length;
+
   for (let i = 0; i < terms.length; i += 1) {
     const term = terms[i];
     if (!term) {
-      parts.push("");
+      out += "\x1d";
       continue;
     }
     const rep = term.report && typeof term.report === "object"
       ? term.report
       : (term.status && typeof term.status === "object" ? term.status : null);
-    parts.push([
-      term.address || "",
-      term.state || "",
-      term.machine || "",
-      normalizeStatus(term.status),
-      rep ? `${rep.state || ""}:${rep.kind || ""}:${rep.msg || ""}` : "",
-      term.name || "",
-      term.cwd || "",
-      term.turn ?? "",
-      term.started_at || "",
-      term.created_at || "",
-      term.pinned ? "1" : "0",
-      term.space_index ?? "",
-      term.tab_index ?? "",
-      term.pane_index ?? "",
-      term.space || "",
-      term.tab || "",
-      term.pane || "",
-      term.program?.agent ? "1" : "0",
-      term.program?.shell ? "1" : "0",
-      term.program?.key || "",
-      term.program?.name || "",
-      serializeLabels(term.labels),
-    ].join("\x1e"));
+    const prog = term.program;
+    out += "\x1d" +
+      (term.address || "") + "\x1e" +
+      (term.state || "") + "\x1e" +
+      (term.machine || "") + "\x1e" +
+      normalizeStatus(term.status) + "\x1e" +
+      (rep ? `${rep.state || ""}:${rep.kind || ""}:${rep.msg || ""}` : "") + "\x1e" +
+      (term.name || "") + "\x1e" +
+      (term.cwd || "") + "\x1e" +
+      (term.turn ?? "") + "\x1e" +
+      (term.started_at || "") + "\x1e" +
+      (term.created_at || "") + "\x1e" +
+      (term.pinned ? "1" : "0") + "\x1e" +
+      (term.space_index ?? "") + "\x1e" +
+      (term.tab_index ?? "") + "\x1e" +
+      (term.pane_index ?? "") + "\x1e" +
+      (term.space || "") + "\x1e" +
+      (term.tab || "") + "\x1e" +
+      (term.pane || "") + "\x1e" +
+      (prog?.agent ? "1" : "0") + "\x1e" +
+      (prog?.shell ? "1" : "0") + "\x1e" +
+      (prog?.key || "") + "\x1e" +
+      (prog?.name || "") + "\x1e" +
+      serializeLabels(term.labels);
   }
   for (let i = 0; i < agentsList.length; i += 1) {
     const a = agentsList[i];
     if (!a) {
-      parts.push("");
+      out += "\x1d";
       continue;
     }
-    parts.push([
-      a.address || "",
-      normalizeStatus(a.status),
-      a.focused ? "1" : "0",
-      a.seq ?? "",
-      a.pinned ? "1" : "0",
-      a.space_index ?? "",
-      a.tab_index ?? "",
-      a.pane_index ?? "",
-      a.space || "",
-      a.tab || "",
-      a.pane || "",
-      a.space_name || "",
-      a.title || "",
-      a.app || "",
-      a.program?.key || "",
-      a.program?.name || "",
-    ].join("\x1e"));
+    const prog = a.program;
+    out += "\x1d" +
+      (a.address || "") + "\x1e" +
+      normalizeStatus(a.status) + "\x1e" +
+      (a.focused ? "1" : "0") + "\x1e" +
+      (a.seq ?? "") + "\x1e" +
+      (a.pinned ? "1" : "0") + "\x1e" +
+      (a.space_index ?? "") + "\x1e" +
+      (a.tab_index ?? "") + "\x1e" +
+      (a.pane_index ?? "") + "\x1e" +
+      (a.space || "") + "\x1e" +
+      (a.tab || "") + "\x1e" +
+      (a.pane || "") + "\x1e" +
+      (a.space_name || "") + "\x1e" +
+      (a.title || "") + "\x1e" +
+      (a.app || "") + "\x1e" +
+      (prog?.key || "") + "\x1e" +
+      (prog?.name || "");
   }
   const spacesList = (typeof spaces === "function" ? spaces() : []) || [];
-  parts.push(String(spacesList.length));
+  out += "\x1d" + spacesList.length;
   for (let i = 0; i < spacesList.length; i += 1) {
     const sp = spacesList[i];
     if (!sp) {
-      parts.push("");
+      out += "\x1d";
       continue;
     }
+    out += "\x1d" + (sp.id || "") + ":" + (sp.named ? 1 : 0) + ":" + (sp.name || "") + ":";
     const tabs = Array.isArray(sp.tabs) ? sp.tabs : [];
-    const tabParts = [];
+    let wroteTab = false;
     for (let j = 0; j < tabs.length; j += 1) {
       const tb = tabs[j];
       if (!tb) continue;
-      tabParts.push(`${tb.id || ""}:${tb.named ? 1 : 0}:${tb.name || ""}`);
+      if (wroteTab) out += ",";
+      wroteTab = true;
+      out += (tb.id || "") + ":" + (tb.named ? 1 : 0) + ":" + (tb.name || "");
     }
-    parts.push(`${sp.id || ""}:${sp.named ? 1 : 0}:${sp.name || ""}:${tabParts.join(",")}`);
   }
   const panesList = (typeof panes === "function" ? panes() : []) || [];
-  parts.push(String(panesList.length));
+  out += "\x1d" + panesList.length;
   for (let i = 0; i < panesList.length; i += 1) {
     const p = panesList[i];
     if (!p?.terminal) continue;
-    parts.push(`${p.terminal}:${p.tab || ""}`);
+    out += "\x1d" + p.terminal + ":" + (p.tab || "");
   }
-  return parts.join("\x1d");
+  return out;
 }
 
 function sameArrayShallow(a, b) {
@@ -283,7 +282,19 @@ export function sameFleetStateRefs(state, refs) {
   );
 }
 
-function buildAddrIndexes(allTerms, activeRunsFirst, profilesBySlug, idCtx) {
+function setAddrEntry(map, addr, value, idCtx, overwrite = false) {
+  const clean = String(addr || "").trim();
+  if (!clean) return;
+  if (overwrite || !map[clean]) map[clean] = value;
+  if (idCtx && !isCanonicalTerminal(clean)) {
+    const norm = normalizeTerminalAddress(clean, idCtx);
+    if (norm.ok && norm.canonical && (overwrite || !map[norm.canonical])) {
+      map[norm.canonical] = value;
+    }
+  }
+}
+
+function buildBaseAddrIndexes(activeRunsFirst, profilesBySlug, idCtx) {
   const addrProject = {};
   const addrInfo = { human: { slug: "human", displayName: "You", project: "" } };
   const resolveDisplayName = (slug, fallback = "") => {
@@ -292,47 +303,30 @@ function buildAddrIndexes(allTerms, activeRunsFirst, profilesBySlug, idCtx) {
     if (clean === "human") return "You";
     return profilesBySlug[clean]?.display_name || clean;
   };
-  const setAddrProject = (addr, proj) => {
-    const cleanAddr = String(addr || "").trim();
-    const cleanProj = String(proj || "").trim();
-    if (!cleanAddr || !cleanProj) return;
-    if (!addrProject[cleanAddr]) addrProject[cleanAddr] = cleanProj;
-    if (idCtx && !isCanonicalTerminal(cleanAddr)) {
-      const norm = normalizeTerminalAddress(cleanAddr, idCtx);
-      if (norm.ok && norm.canonical && !addrProject[norm.canonical]) {
-        addrProject[norm.canonical] = cleanProj;
-      }
-    }
-  };
-  const setAddrInfo = (addr, info, overwrite = false) => {
-    const clean = String(addr || "").trim();
-    if (!clean) return;
-    if (overwrite || !addrInfo[clean]) addrInfo[clean] = info;
-    if (idCtx && !isCanonicalTerminal(clean)) {
-      const norm = normalizeTerminalAddress(clean, idCtx);
-      if (norm.ok && norm.canonical && (overwrite || !addrInfo[norm.canonical])) {
-        addrInfo[norm.canonical] = info;
-      }
-    }
-  };
-
-  for (const r of activeRunsFirst) {
+  for (let i = 0; i < activeRunsFirst.length; i += 1) {
+    const r = activeRunsFirst[i];
     if (r?.identity_state === "unresolved") continue;
     const termAddr = String(r?.terminal || "").trim();
     if (!termAddr || !isCanonicalTerminal(termAddr)) continue;
     const proj = String(r?.project || "").trim();
-    setAddrProject(termAddr, proj);
+    if (proj) setAddrEntry(addrProject, termAddr, proj, idCtx, false);
     const slug = String(r?.agent || "").trim();
     if (slug) {
-      setAddrInfo(termAddr, {
+      setAddrEntry(addrInfo, termAddr, {
         slug,
         displayName: resolveDisplayName(slug, slug),
         project: proj,
-      });
+      }, idCtx, false);
     }
   }
+  return { addrProject, addrInfo, resolveDisplayName };
+}
 
-  for (const term of allTerms) {
+function buildAddrIndexes(allTerms, baseAddrProject, baseAddrInfo, resolveDisplayName, idCtx) {
+  const addrProject = { ...baseAddrProject };
+  const addrInfo = { ...baseAddrInfo };
+  for (let i = 0; i < allTerms.length; i += 1) {
+    const term = allTerms[i];
     const addr = String(term?.address || "").trim();
     if (!addr) continue;
     const labels = term?.labels || {};
@@ -340,30 +334,49 @@ function buildAddrIndexes(allTerms, activeRunsFirst, profilesBySlug, idCtx) {
     const titleLabel = String(labels["team.title"] || "").trim();
     const proj = String(labels["team.project"] || "").trim();
     const termName = String(term?.name || "").trim();
-    setAddrProject(addr, proj);
+    if (proj) setAddrEntry(addrProject, addr, proj, idCtx, false);
     const displayName = titleLabel || (slug ? resolveDisplayName(slug, slug) : "") || termName || "";
     if (!slug && !displayName && !proj) continue;
     const norm = idCtx ? normalizeTerminalAddress(addr, idCtx) : null;
     const existing = addrInfo[addr] || (norm?.ok ? addrInfo[norm.canonical] : null) || null;
-    setAddrInfo(addr, {
+    setAddrEntry(addrInfo, addr, {
       slug: slug || existing?.slug || "",
       displayName: displayName || existing?.displayName || addr,
       project: proj || existing?.project || "",
-    }, Boolean(titleLabel || slug));
+    }, idCtx, Boolean(titleLabel || slug));
   }
-
-  return { addrProject, addrInfo, resolveDisplayName };
+  return { addrProject, addrInfo };
 }
 
-export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, opts = {}) {
+function mergeTerminalProjects(baseProjects, baseProjectsSet, allTerms) {
+  if (!allTerms || allTerms.length === 0) return baseProjects;
+  let extra = null;
+  let extraSet = null;
+  for (let i = 0; i < allTerms.length; i += 1) {
+    const raw = allTerms[i]?.labels?.["team.project"];
+    if (!raw) continue;
+    const s = String(raw).trim();
+    if (!s || s === "global" || s === SENTINELS.FILTER_ALL) continue;
+    if (baseProjectsSet.has(s)) continue;
+    if (!extra) {
+      extra = [...baseProjects];
+      extraSet = new Set();
+    }
+    if (!extraSet.has(s)) {
+      extraSet.add(s);
+      extra.push(s);
+    }
+  }
+  return extra ? extra.sort() : baseProjects;
+}
+
+export function buildStaticFleetIndexes(state) {
   if (globalThis.__HERDR_PERF_COUNTERS__) {
-    globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes =
-      (globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes || 0) + 1;
+    globalThis.__HERDR_PERF_COUNTERS__.buildStaticFleetIndexes =
+      (globalThis.__HERDR_PERF_COUNTERS__.buildStaticFleetIndexes || 0) + 1;
   }
   const allBeads = Array.isArray(state?.beads) ? state.beads : [];
   const allRuns = Array.isArray(state?.runs) ? state.runs : [];
-  const allTerms = Array.isArray(allTerminals) ? allTerminals : [];
-  const allAgents = Array.isArray(liveAgents) ? liveAgents : [];
   const idCtx = getIdentityContext(state);
 
   const openChildrenByParent = indexOpenChildrenByParent(allBeads);
@@ -401,10 +414,79 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
   const assignmentsByTerminal = indexAssignmentsByTerminal(state);
   const profilesBySlug = indexBy(state?.agentProfiles, (p) => p.slug);
 
-  const { addrProject, addrInfo, resolveDisplayName } = buildAddrIndexes(
-    allTerms,
+  const {
+    addrProject: baseAddrProject,
+    addrInfo: baseAddrInfo,
+    resolveDisplayName,
+  } = buildBaseAddrIndexes(activeRunsFirst, profilesBySlug, idCtx);
+  const baseProjects = collectProjects(state, []);
+  const baseProjectsSet = new Set(baseProjects);
+
+  return {
+    allBeads,
+    idCtx,
+    openChildrenByParent,
+    beadById,
+    closedBeadIds,
+    skippedParentBeadIds,
+    openBeadsCount,
+    activeRunsCount,
+    runsById,
+    runsByBead,
+    latestRunsByBead,
+    runsByTerminal,
     activeRunsFirst,
+    assignmentsByBead,
+    assignmentsByTerminal,
     profilesBySlug,
+    resolveDisplayName,
+    baseAddrProject,
+    baseAddrInfo,
+    baseProjects,
+    baseProjectsSet,
+    _handoffInFlightIndex: null,
+    _depCounts: null,
+    _beadsByIdObj: null,
+  };
+}
+
+export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, opts = {}) {
+  if (globalThis.__HERDR_PERF_COUNTERS__) {
+    globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes =
+      (globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes || 0) + 1;
+  }
+  const allTerms = Array.isArray(allTerminals) ? allTerminals : [];
+  const allAgents = Array.isArray(liveAgents) ? liveAgents : [];
+  const staticIdx = opts?.staticIndexes || buildStaticFleetIndexes(state);
+  const {
+    allBeads,
+    idCtx,
+    openChildrenByParent,
+    beadById,
+    closedBeadIds,
+    skippedParentBeadIds,
+    openBeadsCount,
+    activeRunsCount,
+    runsById,
+    runsByBead,
+    latestRunsByBead,
+    runsByTerminal,
+    activeRunsFirst,
+    assignmentsByBead,
+    assignmentsByTerminal,
+    profilesBySlug,
+    resolveDisplayName,
+    baseAddrProject,
+    baseAddrInfo,
+    baseProjects,
+    baseProjectsSet,
+  } = staticIdx;
+
+  const { addrProject, addrInfo } = buildAddrIndexes(
+    allTerms,
+    baseAddrProject,
+    baseAddrInfo,
+    resolveDisplayName,
     idCtx,
   );
 
@@ -430,7 +512,7 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
     return false;
   };
 
-  const projects = collectProjects(state, allTerms);
+  const projects = mergeTerminalProjects(baseProjects, baseProjectsSet, allTerms);
   const cards = collectAgentCards(state, allAgents, allTerms, focusedInfo, {
     idCtx,
     beadById,
@@ -457,13 +539,6 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
       };
     }
   }
-  const reviewCtx = buildReviewOwnershipContext(state, allTerms, {
-    idCtx,
-    beadById,
-    latestRunsByBead,
-    assignmentsByBead,
-    openChildrenByParent,
-  });
 
   const indexes = {
     idCtx,
@@ -471,7 +546,9 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
     closedBeadIds,
     openChildrenByParent,
     skippedParentBeadIds,
-    openBeadsCount, activeRunsCount, liveShellCount: countLiveShells(allTerms),
+    openBeadsCount,
+    activeRunsCount,
+    liveShellCount: countLiveShells(allTerms),
     runsById,
     runsByBead,
     latestRunsByBead,
@@ -486,28 +563,37 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
     matchesProject,
     projects,
     cards,
-    reviewCtx,
-    _handoffInFlightIndex: null,
-    _depCounts: null,
-    _beadsByIdObj: null,
+    _reviewCtx: null,
+    get reviewCtx() {
+      if (!this._reviewCtx) {
+        this._reviewCtx = buildReviewOwnershipContext(state, allTerms, {
+          idCtx,
+          beadById,
+          latestRunsByBead,
+          assignmentsByBead,
+          openChildrenByParent,
+        });
+      }
+      return this._reviewCtx;
+    },
     _attentionCache: new Map(),
     getBeadsByIdObj() {
-      if (!this._beadsByIdObj) {
-        this._beadsByIdObj = Object.fromEntries(this.beadById);
+      if (!staticIdx._beadsByIdObj) {
+        staticIdx._beadsByIdObj = Object.fromEntries(staticIdx.beadById);
       }
-      return this._beadsByIdObj;
+      return staticIdx._beadsByIdObj;
     },
     getHandoffInFlightIndex() {
-      if (!this._handoffInFlightIndex) {
-        this._handoffInFlightIndex = buildHandoffInFlightIndex(state);
+      if (!staticIdx._handoffInFlightIndex) {
+        staticIdx._handoffInFlightIndex = buildHandoffInFlightIndex(state);
       }
-      return this._handoffInFlightIndex;
+      return staticIdx._handoffInFlightIndex;
     },
     getDepCounts() {
-      if (!this._depCounts) {
-        this._depCounts = computeBeadDependentsCountMap(allBeads);
+      if (!staticIdx._depCounts) {
+        staticIdx._depCounts = computeBeadDependentsCountMap(allBeads);
       }
-      return this._depCounts;
+      return staticIdx._depCounts;
     },
     getAttentionItems(project = SENTINELS.FILTER_ALL) {
       const cleanProj = String(project || SENTINELS.FILTER_ALL).trim() || SENTINELS.FILTER_ALL;
@@ -537,8 +623,11 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
         if (attentionItems[i]?.kind === "webhook") heldWebhooks += 1;
       }
       return {
-        openBeads: this.openBeadsCount, activeRuns: this.activeRunsCount,
-        liveShellCount: this.liveShellCount, heldWebhooks, askMe: attentionItems.length,
+        openBeads: this.openBeadsCount,
+        activeRuns: this.activeRunsCount,
+        liveShellCount: this.liveShellCount,
+        heldWebhooks,
+        askMe: attentionItems.length,
       };
     },
   };

@@ -311,18 +311,16 @@ function buildFuzzySuggestions(q, { cards, beads, viewsList }) {
 }
 
 export function buildOmnibarSuggestions(rawQuery, state, {
-  liveAgents = [],
-  allTerminals = [],
-  focusedInfo = null,
-  connectedMachines = [],
-  savedViews = null,
+  liveAgents = [], allTerminals = [], focusedInfo = null,
+  connectedMachines = [], savedViews = null, fleetIndexes = null,
 } = {}) {
   const parsed = parseOmnibarQuery(rawQuery);
-  const cards = sortAgentCards({}, collectAgentCards(state, liveAgents, allTerminals, focusedInfo));
+  const rawCards = Array.isArray(fleetIndexes?.cards) ? fleetIndexes.cards : collectAgentCards(state, liveAgents, allTerminals, focusedInfo);
+  const cards = sortAgentCards({}, rawCards);
   const beads = Array.isArray(state?.beads) ? state.beads : [];
   const profiles = Array.isArray(state?.agentProfiles) ? state.agentProfiles : [];
   const viewsList = Array.isArray(savedViews) ? savedViews : getSavedViews();
-  const projects = collectProjects(state, allTerminals);
+  const projects = Array.isArray(fleetIndexes?.projects) ? fleetIndexes.projects : collectProjects(state, allTerminals);
   const machineList = collectMachines(connectedMachines, cards);
   const items = [];
 

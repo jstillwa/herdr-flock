@@ -32,9 +32,12 @@ import {
   formatRepairReasons,
 } from "./helpers.js";
 
+export const DEFAULT_TEMPS_LIMIT = 40;
+
 export function initTempsState() {
   return {
     filter: "actionable",
+    displayLimit: DEFAULT_TEMPS_LIMIT,
     busy: false,
     busyKeys: new Set(),
     error: "",
@@ -540,6 +543,59 @@ function renderTempsHeaderActions(view, t, state, tp, cleanableWtCount) {
   return actions;
 }
 
+function renderTempsPager(t, tp, shownCount, totalCount, hiddenCount, displayLimit) {
+  return h_flex()
+    .id("temps-list-pager")
+    .flex_none()
+    .px(10)
+    .py(7)
+    .gap(8)
+    .items_center()
+    .rounded(8)
+    .bg(t.surface)
+    .border_1()
+    .border_color(t.border)
+    .child(
+      div()
+        .flex_1()
+        .text_size(10.5)
+        .text_color(t.muted)
+        .child(
+          hiddenCount > 0
+            ? `Showing ${shownCount} of ${totalCount} runs (${hiddenCount} remaining)`
+            : `Showing all ${totalCount} runs`,
+        ),
+    )
+    .when(hiddenCount > 0, (el) =>
+      el.child(
+        btn(t, "temps-show-more", `Show +${DEFAULT_TEMPS_LIMIT} more (${hiddenCount} remaining)`, {
+          px: 8,
+          py: 3,
+          textSize: 10.5,
+          tooltip: `Load ${DEFAULT_TEMPS_LIMIT} more worker runs into the list`,
+          onClick: (_e, evCx) => {
+            tp.displayLimit = displayLimit + DEFAULT_TEMPS_LIMIT;
+            evCx.notify();
+          },
+        }),
+      ),
+    )
+    .when(displayLimit > DEFAULT_TEMPS_LIMIT, (el) =>
+      el.child(
+        btn(t, "temps-reset-limit", `Latest ${DEFAULT_TEMPS_LIMIT}`, {
+          px: 8,
+          py: 3,
+          textSize: 10.5,
+          tooltip: `Collapse visible worker runs back to the latest ${DEFAULT_TEMPS_LIMIT}`,
+          onClick: (_e, evCx) => {
+            tp.displayLimit = DEFAULT_TEMPS_LIMIT;
+            evCx.notify();
+          },
+        }),
+      ),
+    );
+}
+
 export function renderTemps(view, _cx, t, state) {
   const tp = view.temps;
   const runs = state.runs || [];
@@ -562,27 +618,31 @@ export function renderTemps(view, _cx, t, state) {
   const isLiveRun = (r) => r.status === "starting" || r.status === "running";
   const isFailedRun = (r) =>
     r.status === "launch_stalled" || r.status === "exited_unreported" || r.status === "aborted";
-  const isWorktreeRun = (r) => !isLiveRun(r) && r.worktree_kept === true;
-  const isActionableRun = (r) => {
-    if (isLiveRun(r) || r.worktree_kept === true) return true;
-    if (!isFailedRun(r)) return false;
-    const bead = r.bead_id ? beadsById[r.bead_id] : null;
-    return Boolean(bead && bead.status !== "closed");
-  };
-
-  const actionableCount = runs.filter(isActionableRun).length;
-  const activeCount = runs.filter(isLiveRun).length;
-  const worktreesCount = runs.filter(isWorktreeRun).length;
-  const failedCount = runs.filter(isFailedRun).length;
-
+  let actionableCount = 0;
+  let activeCount = 0;
+  let worktreesCount = 0;
+  let failedCount = 0;
   const filterKey = tp.filter || "actionable";
-  const filtered = runs.filter((r) => {
-    if (filterKey === "actionable") return isActionableRun(r);
-    if (filterKey === "active") return isLiveRun(r);
-    if (filterKey === "worktrees") return isWorktreeRun(r);
-    if (filterKey === "failed") return isFailedRun(r);
-    return true;
-  });
+  const filtered = [];
+  for (let i = 0; i < runs.length; i += 1) {
+    const r = runs[i];
+    const live = isLiveRun(r);
+    const failed = isFailedRun(r);
+    const wt = !live && r.worktree_kept === true;
+    const bead = failed && !live && r.worktree_kept !== true && r.bead_id ? beadsById[r.bead_id] : null;
+    const actionable = live || r.worktree_kept === true || (failed && Boolean(bead && bead.status !== "closed"));
+    if (live) activeCount += 1;
+    if (failed) failedCount += 1;
+    if (wt) worktreesCount += 1;
+    if (actionable) actionableCount += 1;
+    const matches = filterKey === "actionable"
+      ? actionable
+      : (filterKey === "active" ? live : (filterKey === "worktrees" ? wt : (filterKey === "failed" ? failed : true)));
+    if (matches) filtered.push(r);
+  }
+  const displayLimit = Math.max(DEFAULT_TEMPS_LIMIT, Number(tp.displayLimit) || DEFAULT_TEMPS_LIMIT);
+  const visibleRuns = filtered.length > displayLimit ? filtered.slice(0, displayLimit) : filtered;
+  const hiddenCount = Math.max(0, filtered.length - visibleRuns.length);
 
   const feedback = statusFeedbackBanner(t, "temps-feedback", tp.error, tp.status);
 
@@ -594,6 +654,7 @@ export function renderTemps(view, _cx, t, state) {
       filterKey === key,
       (_e, evCx) => {
         tp.filter = key;
+        tp.displayLimit = DEFAULT_TEMPS_LIMIT;
         tp.confirmForceClean = false;
         tp.confirmForceCleanRunId = "";
         evCx.notify();
@@ -663,19 +724,14 @@ export function renderTemps(view, _cx, t, state) {
           ),
         )
         .children(
-          filtered.map((r) =>
+          visibleRuns.map((r) =>
             renderTempRunCard(
-              view,
-              t,
-              state,
-              r,
-              beadsById,
-              liveTermsByCanonical,
-              connectedMachines,
-              idCtx,
-              allTerms,
+              view, t, state, r, beadsById, liveTermsByCanonical, connectedMachines, idCtx, allTerms,
             ),
           ),
+        )
+        .when(filtered.length > DEFAULT_TEMPS_LIMIT, (el) =>
+          el.child(renderTempsPager(t, tp, visibleRuns.length, filtered.length, hiddenCount, displayLimit)),
         ),
     );
 }
