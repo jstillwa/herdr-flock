@@ -421,7 +421,8 @@ async function executeLaunchTask(view, asyncCx, ov, argsOrFn, opts) {
     const built = typeof argsOrFn === "function" ? await argsOrFn(asyncCx, sleepOpts) : argsOrFn;
     const args = Array.isArray(built) ? built : built?.args;
     const meta = Array.isArray(built) ? undefined : built?.meta;
-    const res = await view.client.runTeamCli(args);
+    const cliOpts = opts.timeoutMs ? { timeoutMs: opts.timeoutMs, ...sleepOpts } : sleepOpts;
+    const res = await view.client.runTeamCli(args, cliOpts);
     if (!res.ok) {
       reportLaunchError(ov, opts, res.error || fallbackError, res);
       return;
@@ -593,7 +594,7 @@ export function retryLaunchFailure(view, evCx, failure, opts = {}) {
       const sleepOpts = makeSleepOpts(asyncCx);
       const sleepFn = typeof asyncCx?.sleep === "function" ? sleepOpts.sleep : null;
       try {
-        const res = await view.client.runTeamCli(failure.retryArgs);
+        const res = await view.client.runTeamCli(failure.retryArgs, sleepOpts);
         if (!res.ok) {
           const errMsg = res.error || "Retry launch failed";
           targetOv.error = errMsg;

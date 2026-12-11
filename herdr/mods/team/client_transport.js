@@ -300,6 +300,29 @@ export async function writeLocalMirrorFile(path, content) {
   }
 }
 
+const LONG_TEAM_CLI_TIMEOUT_MS = 240000;
+
+function isExecNotFoundError(err) {
+  const msg = String(err?.message || err || "");
+  return /\b(?:enoent|program not found|no such file|cannot find the file|not found)\b/i.test(msg);
+}
+
+function defaultTeamCliTimeoutMs(args) {
+  if (!Array.isArray(args) || args.length === 0) return 60000;
+  const cmd = String(args[0] || "");
+  const sub = String(args[1] || "");
+  if (
+    (cmd === "teams" && sub === "launch") ||
+    (cmd === "runbooks" && sub === "run") ||
+    cmd === "move" ||
+    cmd === "resume" ||
+    cmd === "swap"
+  ) {
+    return LONG_TEAM_CLI_TIMEOUT_MS;
+  }
+  return 60000;
+}
+
 export async function runTeamCli(args, opts = {}) {
   if (checking()) {
     return {
@@ -311,14 +334,15 @@ export async function runTeamCli(args, opts = {}) {
       stderr: "",
     };
   }
-  const timeoutMs = Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : 60000;
+  const timeoutMs = Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : defaultTeamCliTimeoutMs(args);
   const sleepFn = typeof opts?.sleep === "function" ? opts.sleep : null;
   const label = opts?.label || `team ${Array.isArray(args) ? args.join(" ") : String(args || "")}`;
   const runExec = async () => {
     const primary = `${home()}/.local/bin/team`;
     try {
       return await exec(primary, args, { timeout: timeoutMs });
-    } catch {
+    } catch (err) {
+      if (!isExecNotFoundError(err)) throw err;
       return await exec("team", args, { timeout: timeoutMs });
     }
   };

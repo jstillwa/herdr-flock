@@ -7,6 +7,10 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Fix multi-agent team launches (`team teams launch`, `runbooks run`, `move`, `resume`, `swap`) timing out at 60s and falling back to bare `exec("team", ...)` with a misleading `cannot run team: program not found` error (`herdr/mods/team/client_transport.js`, `views/overlays/launch_probe.js`, `views/overlays/load_team.js`): raise the default timeout for multi-agent CLI operations to 240s, forward `timeoutMs` and `asyncCx.sleep` through `runLaunchAndFocus`, and restrict the PATH fallback strictly to not-found (`ENOENT`) errors.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

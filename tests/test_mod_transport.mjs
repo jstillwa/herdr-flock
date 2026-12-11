@@ -153,6 +153,31 @@ test("client_transport: runTeamCli handles checking(), primary->PATH fallback, a
   assert.equal(outErrRes.error, "unmerged_work: dirty");
 });
 
+test("client_transport: runTeamCli does NOT fall back to PATH on timeout/non-ENOENT and uses 240s default for team launches", async () => {
+  const env = resetHerdrTestEnv();
+
+  // Primary ~/.local/bin/team times out -> MUST surface the timeout error without falling back to bare "team"
+  env.execImpl = async (cmd) => {
+    if (cmd.endsWith("/.local/bin/team")) {
+      throw new Error("`herdr.exec`: timed out after 60000ms");
+    }
+    throw new Error("`herdr.exec`: cannot run team: program not found");
+  };
+  const timeoutRes = await transportMod.runTeamCli(["teams", "launch", "coding", "--json"]);
+  assert.equal(timeoutRes.ok, false);
+  assert.match(timeoutRes.error, /timed out/i);
+  assert.equal(env.execCalls.length, 1, "must not re-run via PATH fallback after a non-ENOENT error");
+  assert.equal(env.execCalls[0].cmd, "/Users/test/.local/bin/team");
+  assert.equal(env.execCalls[0].opts.timeout, 240000, "multi-agent team launch gets 240s default timeout");
+
+  // Regular short CLI commands still default to 60s
+  env.execCalls.length = 0;
+  env.execImpl = async () => ({ code: 0, stdout: "{}", stderr: "" });
+  const shortRes = await transportMod.runTeamCli(["agents", "list", "--json"]);
+  assert.equal(shortRes.ok, true);
+  assert.equal(env.execCalls[0].opts.timeout, 60000);
+});
+
 test("client_transport: runHc covers checking, sleep timeout when setTimeout throws, and success", async () => {
   const env = resetHerdrTestEnv();
 

@@ -426,6 +426,7 @@ function submitLoadTeamLaunch(view, evCx, ov, {
   args.push("--json");
   runLaunchAndFocus(view, evCx, ov, args, {
     fallbackError: "Team launch failed",
+    timeoutMs: 240000,
     spawnStepLabel: "Creating worktrees & spawning agents...",
     onSuccess: () => {
       if (overridesForTeam && Object.keys(overridesForTeam).length > 0) {
