@@ -1,0 +1,21 @@
+slug: review
+name: Code Review Team
+description: Validation team with reviewer lead and planner follow-up.
+when_to_use: Use for auditing existing diffs, PR readiness checks, and post-implementation verification.
+default_machine: local
+launch_mode: lead
+lead: reviewer
+members:
+  - agent: reviewer
+    role: Lead Reviewer
+    count: 1
+    auto_spawn: true
+    prompt: Inspect diffs, run validation suites, and list concrete blocker or non-blocker findings.
+  - agent: planner
+    role: Triage Follow-up
+    count: 1
+    auto_spawn: false
+    prompt: Convert verified review blockers into concrete follow-up beads if remediation is needed.
+tags:
+  - review
+  - verification

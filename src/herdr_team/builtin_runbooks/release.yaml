@@ -1,0 +1,94 @@
+slug: release
+name: Release Runbook
+description: Release preparation, full verification suite, documentation parity check, sign-off review, and final release gate.
+when_to_use: Use when preparing, verifying, and signing off a release candidate on a target branch.
+team: coding
+launch_mode: wave
+merge_into: main
+auto_merge: false
+max_concurrent_runs: 3
+phases:
+  - id: plan
+    label: Plan
+  - id: build
+    label: Build
+  - id: review
+    label: Review
+  - id: verify
+    label: Verify
+gates:
+  - name: lint
+    kind: lint
+    required: true
+  - name: verify
+    kind: verify
+    required: true
+  - name: review
+    kind: review
+    required: true
+exit_criteria:
+  - Changelog, version metadata, and release notes prepared
+  - Full test suite, lint, and hygiene checks exit 0
+  - CLI, API, and user documentation match shipping behavior
+  - Release candidate signed off and verified on target branch
+epic:
+  title: "Release: {{title}}"
+  description: "Release readiness workflow for {{title}}."
+  priority: 1
+beads:
+  - id: prep
+    title: "Prepare release checklist and changelog: {{title}}"
+    description: "Verify version bump, release scope, and draft release notes."
+    issue_type: chore
+    priority: 1
+    phase: plan
+    agent: planner
+  - id: checks
+    title: "Run full test suite, lint, and hygiene checks: {{title}}"
+    description: "Execute full unit/integration tests, linters, and hygiene checks and record command exit codes."
+    issue_type: task
+    priority: 1
+    phase: build
+    agent: coder
+    depends_on:
+      - prep
+    gates:
+      - lint
+      - verify
+  - id: docs-parity
+    title: "Verify CLI, API, and user docs parity: {{title}}"
+    description: "Confirm CLI reference, HTTP route docs, and user guide match the release candidate."
+    issue_type: task
+    priority: 2
+    phase: build
+    agent: coder
+    depends_on:
+      - prep
+    gates:
+      - review
+  - id: signoff
+    title: "Review release candidate diff and gate evidence: {{title}}"
+    description: "Audit release checklist, test results, and docs parity for sign-off."
+    issue_type: task
+    priority: 1
+    phase: review
+    agent: reviewer
+    depends_on:
+      - checks
+      - docs-parity
+    gates:
+      - review
+  - id: release-verify
+    title: "Final release gate verification: {{title}}"
+    description: "Verify target branch {{merge_into}} readiness and close out release checklist."
+    issue_type: task
+    priority: 1
+    phase: verify
+    agent: reviewer
+    depends_on:
+      - signoff
+    gates:
+      - verify
+tags:
+  - release
+  - verification

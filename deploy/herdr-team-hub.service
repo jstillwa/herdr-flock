@@ -1,0 +1,23 @@
+[Unit]
+Description=Herdr Team Hub HTTP Server
+After=herdr-bd-serve.service
+Wants=herdr-bd-serve.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+UMask=0077
+NoNewPrivileges=yes
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HERDR_BIND_IP=127.0.0.1
+Environment=HERDR_HUB_MACHINE=local
+EnvironmentFile=-%h/.config/herdr-team/service.env
+ExecStart=%h/.local/bin/team-hub --host ${HERDR_BIND_IP} --port 8421 --db %h/.local/state/herdr-team/hub.db --token-file %h/.config/herdr-team/hub-token --bd-url http://${HERDR_BIND_IP}:8420 --bd-token-file %h/.config/herdr-team/bd-token --hub-machine ${HERDR_HUB_MACHINE} --agents-dir %h/.config/herdr-team/agents --teams-dir %h/.config/herdr-team/teams
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

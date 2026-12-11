@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 200" shape-rendering="crispEdges">
+  <rect width="320" height="200" fill="#14161a"/>
+  <!-- Left sidebar -->
+  <rect x="0" y="0" width="76" height="200" fill="#1c1f26"/>
+  <rect x="76" y="0" width="1" height="200" fill="#2e333d"/>
+  <!-- Traffic lights + header -->
+  <circle cx="10" cy="11" r="2.5" fill="#e06c75"/>
+  <circle cx="18" cy="11" r="2.5" fill="#e5c07b"/>
+  <circle cx="26" cy="11" r="2.5" fill="#98c379"/>
+  <rect x="8" y="20" width="60" height="8" rx="2" fill="#2a2f3a"/>
+  <!-- View router items -->
+  <rect x="8" y="34" width="60" height="9" rx="2" fill="#35425c"/>
+  <rect x="8" y="46" width="60" height="8" rx="2" fill="#242832"/>
+  <rect x="8" y="57" width="60" height="8" rx="2" fill="#242832"/>
+  <rect x="8" y="68" width="60" height="8" rx="2" fill="#242832"/>
+  <!-- Action buttons -->
+  <rect x="8" y="82" width="28" height="10" rx="2" fill="#61afef"/>
+  <rect x="40" y="82" width="28" height="10" rx="2" fill="#2a2f3a"/>
+  <!-- Agent cards -->
+  <rect x="8" y="100" width="60" height="24" rx="3" fill="#222630" stroke="#61afef" stroke-width="1"/>
+  <rect x="12" y="105" width="32" height="3" fill="#e6edf3"/>
+  <rect x="12" y="112" width="44" height="3" fill="#7d8590"/>
+  <rect x="8" y="129" width="60" height="24" rx="3" fill="#222630" stroke="#2e333d" stroke-width="1"/>
+  <rect x="12" y="134" width="28" height="3" fill="#e6edf3"/>
+  <rect x="12" y="141" width="40" height="3" fill="#98c379"/>
+  <rect x="8" y="158" width="60" height="24" rx="3" fill="#222630" stroke="#2e333d" stroke-width="1"/>
+  <rect x="12" y="163" width="34" height="3" fill="#e6edf3"/>
+  <rect x="12" y="170" width="38" height="3" fill="#e06c75"/>
+  <!-- Main stage -->
+  <!-- Room header -->
+  <rect x="83" y="6" width="152" height="18" rx="3" fill="#1c1f26" stroke="#2e333d" stroke-width="1"/>
+  <rect x="89" y="12" width="42" height="5" fill="#e6edf3"/>
+  <rect x="137" y="12" width="24" height="5" rx="1" fill="#35425c"/>
+  <rect x="206" y="11" width="23" height="7" rx="1" fill="#2a2f3a"/>
+  <!-- Focused terminal -->
+  <rect x="83" y="29" width="152" height="118" rx="5" fill="#0f1115" stroke="#2e333d" stroke-width="1"/>
+  <rect x="91" y="38" width="54" height="3" fill="#61afef"/>
+  <rect x="91" y="46" width="96" height="3" fill="#abb2bf"/>
+  <rect x="91" y="54" width="80" height="3" fill="#abb2bf"/>
+  <rect x="91" y="62" width="110" height="3" fill="#98c379"/>
+  <rect x="91" y="70" width="6" height="4" fill="#e6edf3"/>
+  <!-- Room composer -->
+  <rect x="83" y="152" width="152" height="28" rx="3" fill="#1c1f26" stroke="#2e333d" stroke-width="1"/>
+  <rect x="89" y="160" width="26" height="12" rx="2" fill="#2a2f3a"/>
+  <rect x="119" y="160" width="84" height="12" rx="2" fill="#0f1115" stroke="#3b4252" stroke-width="1"/>
+  <rect x="207" y="160" width="22" height="12" rx="2" fill="#61afef"/>
+  <!-- Room drawer -->
+  <rect x="241" y="6" width="73" height="174" rx="4" fill="#1c1f26" stroke="#2e333d" stroke-width="1"/>
+  <rect x="247" y="13" width="38" height="4" fill="#e6edf3"/>
+  <rect x="247" y="25" width="61" height="28" rx="2" fill="#14161a"/>
+  <rect x="247" y="59" width="61" height="46" rx="2" fill="#14161a"/>
+  <rect x="247" y="111" width="61" height="34" rx="2" fill="#14161a"/>
+  <rect x="247" y="157" width="28" height="12" rx="2" fill="#2a2f3a"/>
+  <rect x="279" y="157" width="29" height="12" rx="2" fill="#61afef"/>
+  <!-- Workspace status bar -->
+  <rect x="77" y="186" width="243" height="14" fill="#1c1f26"/>
+  <rect x="77" y="186" width="243" height="1" fill="#2e333d"/>
+  <rect x="85" y="191" width="44" height="4" fill="#7d8590"/>
+  <rect x="274" y="191" width="36" height="4" fill="#7d8590"/>
+</svg>

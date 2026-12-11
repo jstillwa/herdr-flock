@@ -1,0 +1,70 @@
+// Canonical shared() keys, sentinels, and bounded enum registries for Herdr Team mod.
+
+export const SHARED_KEYS = Object.freeze({
+  VIEW: "team.view",
+  PROJECT: "team.project",
+  SELECTED_TERMINAL: "team.selectedTerminal",
+  ROOM_ACTIVE_TERMINAL: "team.roomActiveTerminal",
+  COMPOSER_FOCUSED: "team.composer_focused",
+  SELECTED_SHELL: "team.selectedShell",
+  SHELL_LINKS_OPEN: "team.shellLinksOpen",
+  SHELL_CONFIRM_KILL: "team.shellConfirmKill",
+  SHELL_TAIL_VERSION: "team.shellTailVersion",
+  SELECTED_AGENTS: "team.selectedAgents",
+  MACHINE_FILTER: "team.machineFilter",
+  COLLAPSED_LEADS: "team.collapsedLeads",
+  DRAWER_TAB: "team.drawerTab",
+  STUDIO_TAB: "team.studioTab",
+  AGENT_EDITOR_MODE: "team.agentEditorMode",
+  STUDIO_SELECT_AGENT: "team.studioSelectAgent",
+  STUDIO_SELECT_NONCE: "team.studioSelectNonce",
+  STUDIO_SELECT_TEAM: "team.studioSelectTeam",
+  STUDIO_SELECT_TEAM_NONCE: "team.studioSelectTeamNonce",
+  REFRESH_NONCE: "team.refreshNonce",
+  DATA_VERSION: "team.dataVersion",
+  TEAM_LAUNCH_OVERRIDES: "team.launchOverrides",
+  ATTENTION_FIRST: "team.attentionFirst",
+  SHEPHERD_BUSY: "team.shepherdBusy",
+  FOCUS_MODE: "team.focusMode",
+  SNOOZED_ATTENTION: "team.snoozedAttention",
+  SAVED_VIEWS: "team.savedViews",
+  ACTIVE_SAVED_VIEW_ID: "team.activeSavedViewId",
+  PENDING_VIEW_FILTERS: "team.pendingViewFilters",
+  SIDEBAR_STATUS_FILTER: "team.sidebarStatusFilter",
+  SIDEBAR_SCOPE_FILTER: "team.sidebarScopeFilter",
+  SIDEBAR_SEARCH: "team.sidebarSearch",
+  ESCALATION_CONFIG: "team.escalationConfig",
+  ESCALATION_SNOOZE_UNTIL: "team.escalationSnoozeUntil",
+  TIMELINE_BEAD: "team.timelineBead",
+  DISMISSED_STALL_RUNS: "team.dismissedStallRuns",
+});
+
+export const SENTINELS = Object.freeze({
+  ALL: "__all__",
+  UNGROUPED: "__ungrouped__",
+  FILTER_ALL: "all",
+});
+
+export const HARNESSES = Object.freeze(["claude", "codex", "pi", "agy"]);
+
+export const LAUNCH_MODES = Object.freeze([
+  Object.freeze({ id: "team", label: "Team", tip: "All persistent agents" }),
+  Object.freeze({ id: "lead", label: "Lead", tip: "Lead only" }),
+  Object.freeze({ id: "fanout", label: "Fanout", tip: "Bead fanout" }),
+]);
+
+export const SCHEDULE_KINDS = Object.freeze([
+  Object.freeze({ id: "interval", label: "Interval" }),
+  Object.freeze({ id: "daily", label: "Daily" }),
+  Object.freeze({ id: "weekdays", label: "Weekdays" }),
+  Object.freeze({ id: "weekly", label: "Weekly" }),
+  Object.freeze({ id: "cron", label: "Cron" }),
+]);
+
+export const TARGET_MODES = Object.freeze([
+  Object.freeze({ id: "persistent", label: "Persistent" }),
+  Object.freeze({ id: "temp", label: "Temp" }),
+  Object.freeze({ id: "team", label: "Team" }),
+  Object.freeze({ id: "shepherd_digest", label: "Digest" }),
+  Object.freeze({ id: "shepherd_memory_upkeep", label: "Memory Upkeep" }),
+]);

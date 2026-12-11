@@ -1,0 +1,26 @@
+slug: coding
+name: Coding Team
+description: Full delivery team with planner lead, coder implementer, and reviewer validator.
+when_to_use: Use for end-to-end feature implementation, bug fixes, and multi-file engineering beads.
+default_machine: local
+launch_mode: lead
+lead: planner
+members:
+  - agent: planner
+    role: Lead
+    count: 1
+    auto_spawn: true
+    prompt: Break down the bead, coordinate coding and review, and verify tests pass.
+  - agent: coder
+    role: Implementer
+    count: 1
+    auto_spawn: false
+    prompt: Implement the assigned task cleanly in an isolated worktree with tests.
+  - agent: reviewer
+    role: Reviewer
+    count: 1
+    auto_spawn: false
+    prompt: Audit diffs and test output for correctness, regressions, and spec compliance.
+tags:
+  - engineering
+  - full-cycle

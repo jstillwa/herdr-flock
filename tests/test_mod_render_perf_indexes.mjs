@@ -1,0 +1,496 @@
+import "./_herdr_loader.mjs";
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  resetHerdrTestEnv,
+  TeamMod,
+  clientMod,
+  helpersMod,
+  sidebarMod,
+  inboxMod,
+  overviewMod,
+  boardMod,
+  dropdownMod,
+  shellOverlayMod as shellMod,
+  findById,
+  makeBaseState as _makeBaseState,
+  createView as _createView,
+} from "./_mod_test_helpers.mjs";
+
+const modelPickerMod = await import("../herdr/mods/team/views/model_picker.js");
+const runEventsMod = await import("../herdr/mods/team/views/helpers/run_events.js");
+const timelineViewMod = await import("../herdr/mods/team/views/timeline/index.js");
+
+function makeBaseState(overrides = {}) {
+  return _makeBaseState({
+    hubApiVersion: 1,
+    hubFeatures: ["context_rules", "webhooks", "activity"],
+    ...overrides,
+  });
+}
+
+function createView(role, propOverrides = {}, clientStateOverrides = null, clientInstance = null) {
+  return _createView(role, propOverrides, clientStateOverrides, { clientInstance });
+}
+
+test("6. Sidebar pre-indexes handoff-in-flight state once per frame (O(M+H+E)) and matches unindexed parity", () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = helpersMod.buildIdentityContext(
+    { core: { id: "core-local", name: "local-box" } },
+    { machines: [{ id: "core-remote", name: "box-b", state: "connected" }] },
+  );
+
+  const terms = [];
+  const liveAgents = [];
+  const runs = [];
+  const messages = [];
+  const handoffs = [];
+  const runEvents = [];
+  const nowIso = new Date().toISOString();
+
+  terms.push({
+    address: "t0",
+    state: "live",
+    status: "idle",
+    name: "lead",
+    labels: { "team.lead": "1", "team.agent": "orchestrator", "team.project": "alpha" },
+  });
+  liveAgents.push({ address: "t0", status: "idle", focused: true });
+
+  for (let i = 1; i <= 55; i += 1) {
+    const isRemote = i % 2 === 0;
+    const addr = isRemote ? `box-b/t${i}` : `t${i}`;
+    const canon = isRemote ? `core:core-remote/t${i}` : `core:core-local/t${i}`;
+    const bid = `bd-${i}`;
+    const rid = `run-${i}`;
+    terms.push({
+      address: addr,
+      state: "live",
+      status: i % 5 === 0 ? "blocked" : "working",
+      name: `worker-${i}`,
+      labels: { "team.agent": "coder", "team.bead": bid, "team.parent": "t0", "team.project": "alpha" },
+    });
+    liveAgents.push({ address: addr, status: "working", focused: false });
+    runs.push({
+      id: rid,
+      bead_id: bid,
+      agent: "coder",
+      machine: isRemote ? "core:core-remote" : "core:core-local",
+      terminal: canon,
+      lead_addr: "core:core-local/t0",
+      status: i % 3 === 0 ? "completed" : "running",
+      started_at: nowIso,
+      ended_at: i % 3 === 0 ? nowIso : null,
+    });
+  }
+
+  for (let i = 0; i < 200; i += 1) {
+    const idx = (i % 55) + 1;
+    const canon = idx % 2 === 0 ? `core:core-remote/t${idx}` : `core:core-local/t${idx}`;
+    const status = i % 11 === 0 ? "queued" : (i % 13 === 0 ? "failed" : "delivered");
+    messages.push({
+      id: `m-${i}`,
+      from_addr: i % 2 === 0 ? "core:core-local/t0" : canon,
+      to_addr: i % 2 === 0 ? canon : "core:core-local/t0",
+      bead_id: `bd-${idx}`,
+      run_id: `run-${idx}`,
+      kind: i % 2 === 0 ? "dispatch" : "report",
+      status,
+      created_at: nowIso,
+      delivered_at: status === "delivered" ? nowIso : null,
+      last_error: status === "failed" ? "boom" : "",
+    });
+  }
+  for (let i = 1; i <= 30; i += 1) {
+    handoffs.push({
+      id: `ho-${i}`,
+      bead_id: `bd-${i}`,
+      run_id: `run-${i}`,
+      agent: "coder",
+      outcome: "review",
+      created_at: nowIso,
+    });
+  }
+  for (let i = 1; i <= 300; i += 1) {
+    const idx = (i % 55) + 1;
+    const canon = idx % 2 === 0 ? `core:core-remote/t${idx}` : `core:core-local/t${idx}`;
+    runEvents.push({
+      id: i,
+      run_id: `run-${idx}`,
+      bead_id: `bd-${idx}`,
+      terminal: canon,
+      ts: nowIso,
+      kind: i % 2 === 0 ? "run.osc_status" : "message.posted",
+      payload_data: i % 2 === 0 ? { to_osc_status: "working", terminal: canon } : { from_addr: canon },
+    });
+  }
+
+  env.machines = [
+    { name: null, layout: "ready" },
+    { name: "box-b", layout: "ready" },
+  ];
+  env.terminals = terms;
+  env.agents = liveAgents;
+  env.focused = { agent: "t0", terminal: "t0" };
+
+  const state = makeBaseState({
+    identityContext: idCtx,
+    identityStatus: "ready",
+    runs,
+    messages,
+    handoffs,
+    runEvents,
+    agentProfiles: [
+      { slug: "orchestrator", display_name: "Lead", role: "Orchestrator", harness: "claude" },
+      { slug: "coder", display_name: "Coder", role: "Implementer", harness: "pi" },
+    ],
+  });
+
+  const cards = helpersMod.collectAgentCards(state, liveAgents, terms, env.focused);
+  const nowMs = Date.now() + 1000;
+  const idx = helpersMod.buildHandoffInFlightIndex(state);
+  for (const card of cards) {
+    const indexed = helpersMod.computeHandoffInFlight(card, state, nowMs, idx);
+    const unindexed = helpersMod.computeHandoffInFlight(card, state, nowMs);
+    assert.deepEqual(indexed, unindexed, `Parity mismatch for ${card.address}`);
+  }
+
+  const sidebarView = createView("sidebar", {}, state, new clientMod.TeamClient());
+
+  globalThis.__HERDR_PERF_COUNTERS__ = {};
+  try {
+    sidebarMod.renderSidebar(sidebarView, env.createCx(), env.theme, state);
+    assert.equal(
+      globalThis.__HERDR_PERF_COUNTERS__.buildHandoffInFlightIndex,
+      1,
+      "sidebar must pre-index handoff-in-flight state once per frame instead of scanning per card",
+    );
+  } finally {
+    delete globalThis.__HERDR_PERF_COUNTERS__;
+  }
+
+  // normalizeTerminalAddress cache must isolate default opts from explicit opts
+  const defNorm1 = helpersMod.normalizeTerminalAddress("human", idCtx);
+  const defNorm2 = helpersMod.normalizeTerminalAddress("human", idCtx);
+  const humanAllowed = helpersMod.normalizeTerminalAddress("human", idCtx, { allowHuman: true });
+  assert.equal(defNorm1.ok, false);
+  assert.equal(defNorm2.ok, false);
+  assert.equal(humanAllowed.ok, true);
+});
+
+test("7. FleetIndexes cache on TeamClient reuses derived work across Sidebar, Inbox, and Overview on 100-terminal/400-bead/300-event fixture", () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = helpersMod.buildIdentityContext(
+    { core: { id: "core-local", name: "local-box" } },
+    { machines: [{ id: "core-remote", name: "box-b", state: "connected" }] },
+  );
+
+  const terms = [];
+  const liveAgents = [];
+  const runs = [];
+  const beads = [];
+  const readyIds = new Set();
+  const assignments = [];
+  const messages = [];
+  const questions = [];
+  const handoffs = [];
+  const runEvents = [];
+  const rawSummaryItems = [];
+
+  for (let i = 0; i < 100; i += 1) {
+    const isRemote = i % 2 === 1;
+    const isLead = i < 2;
+    const project = i % 3 === 0 ? "alpha" : "beta";
+    const addr = isRemote ? `box-b/t${i}` : `t${i}`;
+    const canon = isRemote ? `core:core-remote/t${i}` : `core:core-local/t${i}`;
+    const status = i % 10 === 0 ? "blocked" : (i % 3 === 0 ? "working" : "idle");
+    const beadId = `bd-${(i % 400) + 1}`;
+    const startedAt = `2026-12-03T10:${String(i % 60).padStart(2, "0")}:00Z`;
+    const labels = {
+      "team.agent": isLead ? "orchestrator" : "coder",
+      "team.project": project,
+      ...(isLead ? { "team.lead": "1" } : { "team.bead": beadId, "team.parent": i % 2 === 0 ? "t0" : "box-b/t1" }),
+    };
+    terms.push({
+      address: addr,
+      state: "live",
+      status,
+      name: isLead ? `lead-${i}` : `worker-${i}`,
+      turn: (i % 15) + 1,
+      started_at: startedAt,
+      report: status === "blocked" ? { state: "blocked", kind: "question", msg: "Proceed? (Yes | No)" } : null,
+      labels,
+    });
+    liveAgents.push({ address: addr, status, focused: i === 0 });
+    runs.push({
+      id: `run-${i}`,
+      bead_id: beadId,
+      agent: isLead ? "orchestrator" : "coder",
+      machine: isRemote ? "core:core-remote" : "core:core-local",
+      terminal: canon,
+      lead_addr: "core:core-local/t0",
+      project,
+      status: i % 5 === 0 ? "completed" : "running",
+      started_at: startedAt,
+      updated_at: startedAt,
+      ended_at: i % 5 === 0 ? startedAt : null,
+    });
+    rawSummaryItems.push({
+      address: canon,
+      where: isRemote ? "box-b" : "local",
+      name: isLead ? `lead-${i}` : `worker-${i}`,
+      harness: "pi",
+      status,
+      task: `Task ${i}`,
+      done: `Step ${i}`,
+      now: `Active ${i}`,
+      updated_at: startedAt,
+      cached: true,
+    });
+  }
+
+  for (let i = 1; i <= 400; i += 1) {
+    const project = i % 3 === 0 ? "alpha" : "beta";
+    const isChild = i > 50 && i <= 150;
+    const parentNum = ((i - 51) % 50) + 1;
+    const id = isChild ? `bd-${parentNum}.${i}` : `bd-${i}`;
+    const status = i % 4 === 0 ? "closed" : (i % 7 === 0 ? "blocked" : "open");
+    const labels = [`project:${project}`];
+    if (status !== "closed" && i % 9 === 0) labels.push("stage:review");
+    const ts = `2026-12-03T11:${String(i % 60).padStart(2, "0")}:00Z`;
+    beads.push({
+      id,
+      title: `Bead ${id}`,
+      status,
+      priority: i % 4,
+      labels,
+      ...(isChild ? { parent_id: `bd-${parentNum}` } : {}),
+      created_at: ts,
+      updated_at: ts,
+    });
+    if (status === "open") readyIds.add(id);
+    if (i <= 100) {
+      assignments.push({
+        bead_id: id,
+        owner: "coder",
+        column: status === "closed" ? "Done" : "In Progress",
+        terminal: i % 2 === 1 ? `core:core-remote/t${i - 1}` : `core:core-local/t${i - 1}`,
+        terminal_live: true,
+        terminal_status: "working",
+      });
+    }
+  }
+
+  for (let i = 0; i < 200; i += 1) {
+    const idx = i % 100;
+    const ts = `2026-12-03T12:${String(i % 60).padStart(2, "0")}:00Z`;
+    messages.push({
+      id: `msg-${i}`,
+      from_addr: "core:core-local/t0",
+      to_addr: idx % 2 === 1 ? `core:core-remote/t${idx}` : `core:core-local/t${idx}`,
+      bead_id: `bd-${(idx % 400) + 1}`,
+      run_id: `run-${idx}`,
+      kind: i % 2 === 0 ? "dispatch" : "report",
+      status: i % 25 === 0 ? "failed" : "delivered",
+      project: idx % 3 === 0 ? "alpha" : "beta",
+      created_at: ts,
+      delivered_at: ts,
+    });
+  }
+  for (let i = 0; i < 8; i += 1) {
+    questions.push({
+      id: `q-${i}`,
+      status: "open",
+      agent: "coder",
+      question: `Question ${i}?`,
+      bead_id: `bd-${i + 1}`,
+      project: i % 3 === 0 ? "alpha" : "beta",
+      created_at: `2026-12-03T12:0${i}:00Z`,
+    });
+  }
+  for (let i = 0; i < 30; i += 1) {
+    handoffs.push({
+      id: `ho-${i}`,
+      bead_id: `bd-${i + 1}`,
+      run_id: `run-${i}`,
+      agent: "coder",
+      outcome: "review",
+      created_at: `2026-12-03T12:10:${String(i).padStart(2, "0")}Z`,
+    });
+  }
+  for (let i = 1; i <= 300; i += 1) {
+    const idx = i % 100;
+    const canon = idx % 2 === 1 ? `core:core-remote/t${idx}` : `core:core-local/t${idx}`;
+    runEvents.push({
+      id: i,
+      run_id: `run-${idx}`,
+      bead_id: `bd-${(idx % 400) + 1}`,
+      terminal: canon,
+      ts: `2026-12-03T12:${String(i % 60).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`,
+      kind: i % 2 === 0 ? "run.osc_status" : "message.posted",
+      payload_data: i % 2 === 0 ? { to_osc_status: "working", terminal: canon } : { from_addr: canon },
+    });
+  }
+
+  env.machines = [
+    { name: null, layout: "ready" },
+    { name: "box-b", layout: "ready" },
+  ];
+  env.terminals = terms;
+  env.agents = liveAgents;
+  env.focused = { agent: "t0", terminal: "t0" };
+
+  const sharedClient = new clientMod.TeamClient();
+  sharedClient.hubRevision = 42;
+  Object.assign(
+    sharedClient.state,
+    makeBaseState({
+      identityContext: idCtx,
+      identityStatus: "ready",
+      beads,
+      readyIds,
+      runs,
+      assignments,
+      messages,
+      questions,
+      handoffs,
+      runEvents,
+      agentProfiles: [
+        { slug: "orchestrator", display_name: "Lead", role: "Orchestrator", harness: "claude" },
+        { slug: "coder", display_name: "Coder", role: "Implementer", harness: "pi" },
+      ],
+    }),
+  );
+
+  const sidebarView = createView("sidebar", {}, null, sharedClient);
+  const inboxView = createView("panel", {}, null, sharedClient);
+  const overviewView = createView("panel", {}, null, sharedClient);
+  overviewView.overview.loadedOnce = true;
+  overviewView.overview.rawItems = rawSummaryItems;
+
+  const origFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    throw new Error("render must not call fetch");
+  };
+
+  globalThis.__HERDR_PERF_COUNTERS__ = {};
+  try {
+    // Frame 1 (cold cache): Sidebar builds FleetIndexes once
+    sidebarMod.renderSidebar(sidebarView, env.createCx(), env.theme, sharedClient.snapshot());
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes, 1);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.collectAgentCards, 1);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.applyFlockRollup, 1);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.indexOpenChildrenByParent, 1);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildReviewOwnershipContext, 1);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.collectAttentionItems, 1);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildHandoffInFlightIndex, 1);
+
+    // Frame 2..4 (no revision change, fresh shallow snapshot() each frame):
+    // Sidebar, Inbox, Overview reuse cached FleetIndexes and parsed timestamps.
+    globalThis.__HERDR_PERF_COUNTERS__ = {};
+    sidebarMod.renderSidebar(sidebarView, env.createCx(), env.theme, sharedClient.snapshot());
+    inboxMod.renderInbox(inboxView, env.createCx(), env.theme, sharedClient.snapshot());
+    overviewMod.renderOverview(overviewView, env.createCx(), env.theme, sharedClient.snapshot());
+
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes || 0, 0, "no FleetIndexes rebuild without revision change");
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.collectAgentCards || 0, 0, "cards reused across Sidebar/Inbox/Overview");
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.applyFlockRollup || 0, 0, "Flock rollup reused");
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.indexOpenChildrenByParent || 0, 0, "open-children index reused");
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildReviewOwnershipContext || 0, 0, "review ownership context reused");
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.collectAttentionItems || 0, 0, "attention items reused");
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildHandoffInFlightIndex || 0, 0, "handoff-in-flight index reused");
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.computeBeadDependentsCountMap, 1, "depCounts built lazily once on first Inbox rank");
+    assert.ok((globalThis.__HERDR_PERF_COUNTERS__.parseTsMsCacheMiss || 0) > 0, "warm up parseTsMs cache on Inbox/Overview timestamps");
+
+    // Second pass across all three views: zero rebuilds AND zero Date.parse cache misses!
+    globalThis.__HERDR_PERF_COUNTERS__ = {};
+    sidebarMod.renderSidebar(sidebarView, env.createCx(), env.theme, sharedClient.snapshot());
+    inboxMod.renderInbox(inboxView, env.createCx(), env.theme, sharedClient.snapshot());
+    overviewMod.renderOverview(overviewView, env.createCx(), env.theme, sharedClient.snapshot());
+
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes || 0, 0);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.collectAgentCards || 0, 0);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.collectAttentionItems || 0, 0);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.computeBeadDependentsCountMap || 0, 0, "depCounts reused across Inbox renders");
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.parseTsMsCacheMiss || 0, 0, "all timestamps served from parseTsMs cache");
+
+    // Verify render stayed side-effect free
+    assert.equal(env.execCalls.length, 0);
+    assert.equal(env.setValueCallsDuringRender, 0);
+    assert.equal(fetchCalls, 0);
+    assert.equal(sharedClient.localMutationSeq, 0);
+
+    // Invalidation 1: hubRevision change rebuilds once, then reuses
+    sharedClient.hubRevision = 43;
+    globalThis.__HERDR_PERF_COUNTERS__ = {};
+    sidebarMod.renderSidebar(sidebarView, env.createCx(), env.theme, sharedClient.snapshot());
+    inboxMod.renderInbox(inboxView, env.createCx(), env.theme, sharedClient.snapshot());
+    overviewMod.renderOverview(overviewView, env.createCx(), env.theme, sharedClient.snapshot());
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes, 1, "hubRevision change invalidates once");
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.collectAgentCards, 1);
+
+    // Invalidation 2: localMutationSeq change rebuilds once
+    sharedClient.localMutationSeq += 1;
+    globalThis.__HERDR_PERF_COUNTERS__ = {};
+    inboxMod.renderInbox(inboxView, env.createCx(), env.theme, sharedClient.snapshot());
+    overviewMod.renderOverview(overviewView, env.createCx(), env.theme, sharedClient.snapshot());
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes, 1, "localMutationSeq change invalidates once");
+
+    // Invalidation 3: terminalsSignature change rebuilds once
+    env.terminals[5].status = "blocked";
+    globalThis.__HERDR_PERF_COUNTERS__ = {};
+    overviewMod.renderOverview(overviewView, env.createCx(), env.theme, sharedClient.snapshot());
+    sidebarMod.renderSidebar(sidebarView, env.createCx(), env.theme, sharedClient.snapshot());
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes, 1, "terminalsSignature change invalidates once");
+  } finally {
+    delete globalThis.__HERDR_PERF_COUNTERS__;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("8. mergeRunEvents fast-path reuses sorted snapshot array and closed Timeline bead filter skips dropdown option building", () => {
+  const env = resetHerdrTestEnv();
+  const sortedEvents = [
+    { id: 1, run_id: "r1", ts: "2026-12-01T00:00:01Z", kind: "run.status", payload_data: { to_status: "running" } },
+    { id: 2, run_id: "r1", ts: "2026-12-01T00:00:02Z", kind: "run.osc_status", payload_data: { to_osc_status: "working" } },
+    { id: 5, run_id: "r1", ts: "2026-12-01T00:00:05Z", kind: "run.status", payload_data: { to_status: "completed" } },
+  ];
+  assert.equal(runEventsMod.mergeRunEvents(sortedEvents, []), sortedEvents);
+  assert.deepEqual(runEventsMod.mergeRunEvents([], []), []);
+
+  const mergedExtra = runEventsMod.mergeRunEvents(sortedEvents, [
+    { id: 2, run_id: "r1", ts: "2026-12-01T00:00:02Z", kind: "run.osc_status", payload_data: { to_osc_status: "idle" } },
+    { id: 3, run_id: "r1", ts: "2026-12-01T00:00:03Z", kind: "message.posted", payload_data: { from_addr: "t0" } },
+  ]);
+  assert.deepEqual(mergedExtra.map((e) => e.id), [1, 2, 3, 5]);
+  assert.equal(mergedExtra[1].payload_data.to_osc_status, "idle");
+
+  let titleReads = 0;
+  const trapBeads = [
+    {
+      id: "bd-1",
+      status: "in_progress",
+      get title() {
+        titleReads += 1;
+        return "Trap bead";
+      },
+    },
+    {
+      id: "bd-2",
+      status: "open",
+      get title() {
+        titleReads += 1;
+        return "Trap bead 2";
+      },
+    },
+  ];
+  const state = makeBaseState({ beads: trapBeads, runEvents: sortedEvents, runs: [], messages: [] });
+  const tlView = createView("panel", {}, state);
+  tlView.timeline.beadFilter = "bd-1";
+  tlView.timeline.beadMenuOpen = false;
+  timelineViewMod.renderTimeline(tlView, env.createCx(), env.theme, state);
+  assert.equal(titleReads, 0, "closed Timeline bead dropdown with active beadFilter must not build bead options");
+});

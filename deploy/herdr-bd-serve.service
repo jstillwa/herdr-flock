@@ -1,0 +1,23 @@
+[Unit]
+Description=Herdr Team Beads HTTP Server
+After=herdr-dolt.service
+Wants=herdr-dolt.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+UMask=0077
+NoNewPrivileges=yes
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HERDR_BIND_IP=127.0.0.1
+Environment=HERDR_ALLOWED_HOST=localhost
+EnvironmentFile=-%h/.config/herdr-team/service.env
+ExecStart=%h/.local/bin/bd serve --addr ${HERDR_BIND_IP}:8420 --allow-non-loopback --auth-token-file %h/.config/herdr-team/bd-token --allowed-host ${HERDR_ALLOWED_HOST}
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

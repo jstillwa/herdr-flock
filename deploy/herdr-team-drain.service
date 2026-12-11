@@ -1,0 +1,19 @@
+[Unit]
+Description=Herdr Team Local Message Drain
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+UMask=0077
+NoNewPrivileges=yes
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/herdr-team/service.env
+ExecStart=%h/.local/bin/team messages drain --watch --interval 5
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

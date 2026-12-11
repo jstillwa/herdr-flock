@@ -1,0 +1,468 @@
+import { View, div, svg, image } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { agents, checking, focused, spaces, theme, run, shared, setShared, props, closeOverlay } from "herdr";
+
+const ICON = (name) => `mods/voice-agent/${name}.svg`;
+
+const SCOPES = [
+  { id: "selected", label: "Selected", tip: "Only checked agents speak (new agents start off)" },
+  { id: "focused", label: "Follow focused", tip: "Automatically speak only the currently focused agent" },
+  { id: "all", label: "All agents", tip: "Speak replies from every agent" },
+];
+
+export default class VoiceAgentAgents extends View {
+  init(_props, cx) {
+    this.filter = "";
+    this.cursor = 0;
+    this.input = InputState.new({ placeholder: "Filter by space, tab, program, machine, or id\u2026" });
+    this.handle = cx.focus_handle();
+
+    if (checking()) return;
+
+    this.input.on("change", (_e, cx) => {
+      this.filter = this.input.value();
+      this.cursor = 0;
+      cx.notify();
+    });
+    this.input.on("submit", (_e, cx) => {
+      const items = this.filteredAgents();
+      const target = items[this.cursor];
+      if (target) this.toggleAgent(target.address, cx);
+    });
+    this.input.focus();
+    cx.timer.after(150, () => this.input.focus());
+  }
+
+  close() {
+    closeOverlay(props().overlay);
+  }
+
+  scope() {
+    const s = shared("voice-agent.scope");
+    return s === "focused" || s === "all" ? s : "selected";
+  }
+
+  onMap() {
+    return shared("voice-agent.on") ?? {};
+  }
+
+  focusedAddress() {
+    const list = agents();
+    const f = focused();
+    const has = (t) => t && list.some((a) => a.address === t);
+    if (has(f?.agent)) return f.agent;
+    if (has(f?.terminal)) return f.terminal;
+    return null;
+  }
+
+  isAgentActive(address) {
+    const sc = this.scope();
+    if (sc === "all") return true;
+    if (sc === "focused") return address === this.focusedAddress();
+    return Boolean(this.onMap()[address]);
+  }
+
+  setScope(nextScope, cx) {
+    setShared("voice-agent.scope", nextScope);
+    cx.notify();
+  }
+
+  toggleAgent(address, cx) {
+    const sc = this.scope();
+    const list = agents();
+    let next;
+    if (sc === "all") {
+      next = {};
+      for (const a of list) {
+        if (a.address !== address) next[a.address] = true;
+      }
+      setShared("voice-agent.scope", "selected");
+    } else if (sc === "focused") {
+      next = { ...this.onMap(), [address]: true };
+      setShared("voice-agent.scope", "selected");
+    } else {
+      next = { ...this.onMap() };
+      if (next[address]) delete next[address];
+      else next[address] = true;
+    }
+    setShared("voice-agent.on", next);
+    cx.notify();
+  }
+
+  onlyFocused(cx) {
+    const addr = this.focusedAddress();
+    if (!addr) return;
+    setShared("voice-agent.scope", "selected");
+    setShared("voice-agent.on", { [addr]: true });
+    cx.notify();
+  }
+
+  selectShown(cx) {
+    const shown = this.filteredAgents();
+    if (!shown.length) return;
+    const next = this.scope() === "selected" ? { ...this.onMap() } : {};
+    for (const a of shown) next[a.address] = true;
+    setShared("voice-agent.scope", "selected");
+    setShared("voice-agent.on", next);
+    cx.notify();
+  }
+
+  clearAll(cx) {
+    setShared("voice-agent.scope", "selected");
+    setShared("voice-agent.on", {});
+    cx.notify();
+  }
+
+  enrichedAgents() {
+    const spaceMap = new Map(spaces().map((s) => [s.id, s]));
+    const fAddr = this.focusedAddress();
+    return agents().map((a) => {
+      const sp = spaceMap.get(a.space);
+      const machine = sp?.machine ?? null;
+      return {
+        ...a,
+        machine,
+        machineLabel: machine ?? "This computer",
+        branch: sp?.branch ?? null,
+        isFocused: a.address === fAddr || a.focused,
+      };
+    });
+  }
+
+  filteredAgents() {
+    const q = this.filter.trim().toLowerCase();
+    const items = this.enrichedAgents();
+    if (!q) return items;
+    return items.filter((a) => {
+      const hay = [
+        a.space_name,
+        a.tab_name,
+        a.pane_name ?? "",
+        a.program?.name ?? "",
+        a.app ?? "",
+        a.address,
+        a.machineLabel,
+        a.title ?? "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  renderStatusGlyph(t, status) {
+    if (status === "working") {
+      return svg(ICON("spinner")).size(12).flex_shrink_0().text_color(t.working).spin(900);
+    }
+    return div()
+      .w(12)
+      .flex_shrink_0()
+      .text_center()
+      .text_size(11)
+      .text_color(t[status] ?? t.dim)
+      .child(status === "idle" ? "\u25cb" : "\u25cf");
+  }
+
+  render() {
+    const t = theme();
+    const sc = this.scope();
+    const all = this.enrichedAgents();
+    const filtered = this.filteredAgents();
+    const voices = shared("voice-agent.voices") ?? {};
+    const fAddr = this.focusedAddress();
+    const activeCount = all.filter((a) => this.isAgentActive(a.address)).length;
+    if (this.cursor >= filtered.length) this.cursor = Math.max(0, filtered.length - 1);
+
+    const groups = [];
+    const byMachine = new Map();
+    for (const a of filtered) {
+      const key = a.machine ?? "";
+      if (!byMachine.has(key)) {
+        const g = { key, label: a.machineLabel, remote: Boolean(a.machine), items: [] };
+        byMachine.set(key, g);
+        groups.push(g);
+      }
+      byMachine.get(key).items.push(a);
+    }
+
+    const pill = (id, on, label, tip, click) => div()
+      .id(id)
+      .flex_shrink_0()
+      .px(9)
+      .py(4)
+      .rounded(11)
+      .border(1)
+      .cursor_pointer()
+      .text_size(11.5)
+      .when(Boolean(tip), (el) => el.tooltip(tip))
+      .border_color(on ? t.accent : t.border)
+      .bg(on ? t.accent : t.surface)
+      .text_color(on ? t.accent_foreground : t.muted)
+      .hover((s) => s.bg(on ? t.accent : t.hover))
+      .on_click((_e, cx) => click(cx))
+      .child(label);
+
+    const actionBtn = (id, label, tip, click, disabled = false) => div()
+      .id(id)
+      .flex_shrink_0()
+      .px(8)
+      .py(3)
+      .rounded(6)
+      .border(1)
+      .border_color(t.border)
+      .bg(t.surface)
+      .text_size(11)
+      .text_color(disabled ? t.dim : t.foreground)
+      .when(Boolean(tip), (el) => el.tooltip(tip))
+      .when(disabled, (el) => el.opacity(0.45))
+      .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => click(cx)))
+      .child(label);
+
+    let flatIdx = 0;
+    const rows = [];
+    for (const grp of groups) {
+      rows.push(
+        h_flex()
+          .id(`grp-${grp.key || "local"}`)
+          .flex_shrink_0()
+          .px(6)
+          .pt(rows.length ? 8 : 2)
+          .pb(2)
+          .gap(6)
+          .items_center()
+          .text_size(10.5)
+          .font_semibold()
+          .text_color(t.dim)
+          .child(svg(ICON(grp.remote ? "server" : "monitor")).size(11).flex_shrink_0().text_color(t.dim))
+          .child(grp.label.toUpperCase()),
+      );
+      for (const a of grp.items) {
+        const idx = flatIdx++;
+        const active = this.isAgentActive(a.address);
+        const highlighted = this.filter.trim().length > 0 && idx === this.cursor;
+        const customVoice = voices[a.address]?.split(":").pop() ?? "";
+        const progName = a.program?.name ?? a.app ?? "agent";
+        const rawTitle = (a.title ?? "").trim();
+        const tabPart = a.pane_name || (a.tab_name && a.tab_name.toLowerCase() !== progName.toLowerCase() && a.tab_name !== String(a.tab_index) ? a.tab_name : "");
+        const titlePart = rawTitle && rawTitle.toLowerCase() !== progName.toLowerCase() && rawTitle.toLowerCase() !== a.space_name.toLowerCase() ? rawTitle : "";
+        const meta = [progName, tabPart, titlePart, a.address, customVoice].filter(Boolean).join(" \u00b7 ");
+
+        rows.push(
+          h_flex()
+            .id(`ag-${a.address}`)
+            .flex_shrink_0()
+            .px(8)
+            .py(6)
+            .gap(8)
+            .items_center()
+            .rounded(7)
+            .border(1)
+            .cursor_pointer()
+            .border_color(active ? t.accent : highlighted ? t.input : t.border)
+            .bg(active ? t.selected : highlighted ? t.hover : t.surface)
+            .hover((s) => s.bg(active ? t.selected : t.hover))
+            .on_click((_e, cx) => this.toggleAgent(a.address, cx))
+            .child(
+              h_flex()
+                .flex_shrink_0()
+                .size(16)
+                .rounded(4)
+                .border(1)
+                .items_center()
+                .justify_center()
+                .border_color(active ? t.accent : t.input)
+                .bg(active ? t.accent : t.background)
+                .when(active, (el) => el.child(svg(ICON("check")).size(10).text_color(t.accent_foreground))),
+            )
+            .child(this.renderStatusGlyph(t, a.status))
+            .when(Boolean(a.program?.icon), (el) =>
+              el.child(
+                a.program.tint
+                  ? svg(a.program.icon).size(13).flex_shrink_0().text_color(t.muted)
+                  : image(a.program.icon).size(13).flex_shrink_0(),
+              ),
+            )
+            .child(
+              v_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(1)
+                .child(
+                  h_flex()
+                    .gap(6)
+                    .items_center()
+                    .child(
+                      div()
+                        .truncate()
+                        .text_size(12.5)
+                        .when(active || a.isFocused, (d) => d.font_semibold())
+                        .text_color(t.foreground)
+                        .child(a.space_name),
+                    )
+                    .when(a.isFocused, (el) =>
+                      el.child(
+                        div()
+                          .flex_shrink_0()
+                          .px(5)
+                          .py(1)
+                          .rounded(4)
+                          .bg(t.accent)
+                          .text_size(9.5)
+                          .font_semibold()
+                          .text_color(t.accent_foreground)
+                          .child("Focused"),
+                      ),
+                    ),
+                )
+                .child(
+                  div()
+                    .truncate()
+                    .text_size(11)
+                    .text_color(t.muted)
+                    .child(meta),
+                ),
+            )
+            .child(
+              div()
+                .id(`jump-${a.address}`)
+                .flex_shrink_0()
+                .px(6)
+                .py(2)
+                .rounded(5)
+                .text_size(10.5)
+                .text_color(t.dim)
+                .tooltip(`Jump to ${a.space_name} (${a.address})`)
+                .hover((s) => s.bg(t.raised).text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  this.close();
+                  run("agent.focus", { terminal: a.address });
+                })
+                .child("Focus"),
+            ),
+        );
+      }
+    }
+
+    const summaryText = sc === "focused"
+      ? (fAddr ? `Following focused (${all.find((a) => a.address === fAddr)?.space_name ?? fAddr})` : "Following focused (none focused)")
+      : sc === "all"
+        ? `All ${all.length} agents on`
+        : `${activeCount} of ${all.length} on`;
+
+    const listHeight = Math.min(340, Math.max(96, groups.length * 26 + filtered.length * 48 + 12));
+
+    return v_flex()
+      .id("agents-picker")
+      .track_focus(this.handle)
+      .w(440)
+      .p(12)
+      .gap(8)
+      .bg(t.popover)
+      .text_size(12.5)
+      .text_color(t.foreground)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          this.close();
+          cx.stop_propagation();
+          return;
+        }
+        if (!filtered.length) return;
+        if (e.key === "down") {
+          this.cursor = (this.cursor + 1) % filtered.length;
+          cx.stop_propagation();
+          cx.notify();
+        } else if (e.key === "up") {
+          this.cursor = (this.cursor + filtered.length - 1) % filtered.length;
+          cx.stop_propagation();
+          cx.notify();
+        }
+      })
+      .child(
+        h_flex()
+          .flex_shrink_0()
+          .items_center()
+          .gap(8)
+          .child(div().flex_1().text_size(14).font_semibold().child("Agent Speech Routing"))
+          .child(div().text_size(11).text_color(t.muted).child(summaryText))
+          .child(
+            div()
+              .id("agents-done")
+              .px(8)
+              .py(3)
+              .rounded(6)
+              .cursor_pointer()
+              .bg(t.solid)
+              .text_size(11.5)
+              .font_semibold()
+              .text_color(t.solid_foreground)
+              .on_click(() => this.close())
+              .child("Done"),
+          ),
+      )
+      .child(
+        h_flex()
+          .flex_shrink_0()
+          .gap(6)
+          .items_center()
+          .children(SCOPES.map((s) => pill(`scope-${s.id}`, sc === s.id, s.label, s.tip, (cx) => this.setScope(s.id, cx)))),
+      )
+      .child(
+        h_flex()
+          .flex_shrink_0()
+          .h(32)
+          .px(8)
+          .gap(7)
+          .items_center()
+          .rounded(7)
+          .border(1)
+          .border_color(t.input)
+          .bg(t.background)
+          .child(svg(ICON("search")).size(13).flex_shrink_0().text_color(t.dim))
+          .child(Input.new(this.input).flex_1().h_full().text_size(12).text_color(t.foreground))
+          .when(this.filter.length > 0, (el) =>
+            el.child(
+              div()
+                .id("clear-search")
+                .px(4)
+                .cursor_pointer()
+                .text_size(11)
+                .text_color(t.dim)
+                .hover((s) => s.text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  this.input.set_value("");
+                  this.filter = "";
+                  cx.notify();
+                })
+                .child("\u2715"),
+            ),
+          ),
+      )
+      .child(
+        h_flex()
+          .flex_shrink_0()
+          .gap(6)
+          .items_center()
+          .child(actionBtn("act-focused", "Only focused", "Enable only the currently focused agent", (cx) => this.onlyFocused(cx), !fAddr))
+          .child(actionBtn("act-shown", this.filter.trim() ? `Enable shown (${filtered.length})` : "Enable all", "Turn on all listed agents", (cx) => this.selectShown(cx), filtered.length === 0))
+          .child(actionBtn("act-clear", "Clear all", "Turn all agents off", (cx) => this.clearAll(cx), sc === "selected" && activeCount === 0)),
+      )
+      .child(
+        v_flex()
+          .id("agents-scroll")
+          .h(listHeight)
+          .gap(4)
+          .overflow_y_scrollbar()
+          .when(rows.length === 0, (el) =>
+            el.child(
+              div()
+                .p(16)
+                .text_size(12)
+                .text_color(t.dim)
+                .child(all.length === 0 ? "No agents are running in Herdr." : `No agents match "${this.filter}".`),
+            ),
+          )
+          .children(rows),
+      );
+  }
+}

@@ -1,0 +1,637 @@
+import "./_herdr_loader.mjs";
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+
+import {
+  REPO_ROOT,
+  MOD_ROOT,
+  resetHerdrTestEnv,
+  helpersMod,
+  tomlMod,
+  clientMod,
+  transportMod,
+  sidebarMod,
+  boardMod,
+  inboxMod,
+  promptCardMod,
+  roomMod,
+  drawerBeadMod,
+  tempsMod,
+  shellOverlayMod,
+  bulkExitMod,
+  terminalDialogsMod,
+  agentEdMod,
+  studioMod,
+  dropdownMod,
+  memoryMod,
+  roomHeaderMod,
+  automationsMod,
+  configMod,
+  overviewMod,
+  pathPickerMod,
+  uiMod,
+  gpuiBaseMod,
+  lifecycleMod,
+  mainMod,
+  overlayRegistryMod,
+  panelsMod,
+  TeamMod,
+  findById,
+  collectText,
+  collectIdsByPrefix,
+  makeBaseIdentityCtx,
+  makeBaseState,
+  createView,
+  renderWithGuard,
+  walkJsFiles,
+} from "./_mod_test_helpers.mjs";
+
+test("86. Awaiting merge beads waiting on a live agent lead stay on Board and out of Inbox, Attention Queue, counter, badge, and escalations", () => {
+  const nowMs = Date.parse("2026-12-03T06:00:00Z");
+  const oldIso = new Date(nowMs - 3600 * 1000).toISOString();
+  const env = resetHerdrTestEnv({
+    props: { role: "overlay", overlayKind: "attention-counter", overlay: "ov-win-rev" },
+    terminals: [
+      {
+        address: "t1g",
+        state: "live",
+        status: "idle",
+        labels: { "team.agent": "planner", "team.title": "Planner Neon", "team.lead": "1" },
+      },
+      {
+        address: "dev-box-01/t5",
+        state: "live",
+        status: "idle",
+        labels: { "team.agent": "planner", "team.title": "Remote Lead", "team.lead": "1" },
+      },
+      {
+        address: "t-dead",
+        state: "finished",
+        status: "idle",
+        labels: { "team.agent": "planner", "team.lead": "1" },
+      },
+    ],
+  });
+
+  const state = makeBaseState({
+    hasSynced: true,
+    identityStatus: "ready",
+    identityContext: makeBaseIdentityCtx("dev-box-01"),
+    agentProfiles: [{ slug: "planner", display_name: "Planner Neon", role: "Orchestrator" }],
+    beads: [
+      { id: "b-live-local", title: "Live local lead review", status: "in_progress", priority: 1, labels: ["stage:review"], updated_at: oldIso },
+      { id: "b-live-remote", title: "Live remote lead review", status: "in_progress", priority: 1, labels: ["stage:review"], updated_at: oldIso },
+      { id: "b-dead-term", title: "Finished lead review", status: "in_progress", priority: 1, labels: ["stage:review"], updated_at: oldIso },
+      { id: "b-gone-term", title: "Missing lead review", status: "in_progress", priority: 1, labels: ["stage:review"], updated_at: oldIso },
+      { id: "b-human-lead", title: "Human lead review", status: "in_progress", priority: 1, labels: ["stage:review"], updated_at: oldIso },
+      { id: "b-empty-lead", title: "Empty lead review", status: "in_progress", priority: 1, labels: ["stage:review"], updated_at: oldIso },
+      { id: "b-no-run", title: "No run review", status: "in_progress", priority: 1, labels: ["stage:review"], updated_at: oldIso },
+    ],
+    runs: [
+      { id: "r-ll", bead_id: "b-live-local", agent: "coder", machine: "core:A-local", terminal: "core:A-local/t10", lead_addr: "core:A-local/t1g", status: "completed", started_at: oldIso, updated_at: oldIso },
+      { id: "r-lr", bead_id: "b-live-remote", agent: "coder", machine: "core:B-remote", terminal: "core:B-remote/t11", lead_addr: "core:B-remote/t5", status: "completed", started_at: oldIso, updated_at: oldIso },
+      { id: "r-dt", bead_id: "b-dead-term", agent: "coder", machine: "core:A-local", terminal: "core:A-local/t12", lead_addr: "core:A-local/t-dead", status: "completed", started_at: oldIso, updated_at: oldIso },
+      { id: "r-gt", bead_id: "b-gone-term", agent: "coder", machine: "core:A-local", terminal: "core:A-local/t13", lead_addr: "core:A-local/t-gone", status: "completed", started_at: oldIso, updated_at: oldIso },
+      { id: "r-hl", bead_id: "b-human-lead", agent: "coder", machine: "core:A-local", terminal: "core:A-local/t14", lead_addr: "human", status: "completed", started_at: oldIso, updated_at: oldIso },
+      { id: "r-el", bead_id: "b-empty-lead", agent: "coder", machine: "core:A-local", terminal: "core:A-local/t15", lead_addr: "", status: "completed", started_at: oldIso, updated_at: oldIso },
+    ],
+  });
+
+  // 1. collectAttentionItems & computeCounts include ONLY the 5 human-actionable reviews
+  const attention = helpersMod.collectAttentionItems(state, env.agents, env.terminals);
+  const reviewIds = attention.filter((it) => it.kind === "review_bead").map((it) => it.beadId);
+  assert.deepEqual(reviewIds, ["b-dead-term", "b-gone-term", "b-human-lead", "b-empty-lead", "b-no-run"]);
+  assert.equal(helpersMod.computeCounts(state, env.agents, env.terminals).askMe, 5);
+
+  // 2. Sidebar Inbox badge shows 5 (consistent with listed items)
+  const sbView = createView("sidebar", {}, state);
+  const sbTree = renderWithGuard(env, () => sidebarMod.renderSidebar(sbView, env.createCx(), env.theme, state));
+  assert.ok(collectText(findById(sbTree, "team-nav-inbox")).includes("5"));
+  assert.deepEqual(env.setBadgeCalls, ["5"]);
+
+  // 3. Inbox & Attention Queue list only the 5 human-actionable reviews
+  const ibView = createView("panel", {}, state);
+  const ibTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  const ibText = collectText(ibTree).join("\n");
+  assert.ok(ibText.includes("Ask me: 5"), `expected 'Ask me: 5', got:\n${ibText}`);
+  assert.ok(ibText.includes("5 item(s)"), `expected '5 item(s)', got:\n${ibText}`);
+  assert.equal(findById(ibTree, "inbox-review-b-live-local"), null);
+  assert.equal(findById(ibTree, "inbox-review-b-live-remote"), null);
+  assert.ok(findById(ibTree, "inbox-review-b-dead-term"));
+  assert.ok(findById(ibTree, "inbox-review-b-gone-term"));
+  assert.ok(findById(ibTree, "inbox-review-b-human-lead"));
+  assert.ok(findById(ibTree, "inbox-review-b-empty-lead"));
+  assert.ok(findById(ibTree, "inbox-review-b-no-run"));
+
+  // Focus mode Attention Queue matches
+  ibView.inbox.focusMode = true;
+  const focusTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  const focusListPane = findById(focusTree, "inbox-focus-list-pane");
+  assert.ok(focusListPane);
+  const focusListText = collectText(focusListPane).join("\n");
+  assert.ok(!focusListText.includes("b-live-local"));
+  assert.ok(!focusListText.includes("b-live-remote"));
+  assert.ok(focusListText.includes("b-dead-term"));
+  assert.ok(focusListText.includes("b-human-lead"));
+  assert.ok(findById(focusTree, "inbox-focus-row-4"));
+  assert.equal(findById(focusTree, "inbox-focus-row-5"), null);
+
+  // 4. Floating attention counter shows 5
+  const winView = createView("overlay", env.props, state);
+  const winTree = renderWithGuard(env, () => overlayRegistryMod.renderOverlay(winView, env.createCx(), env.theme, state));
+  assert.equal(collectText(findById(winTree, "ov-attention-counter-count")).join(""), "5");
+
+  // 5. Escalation rules evaluate only against surfaced items (never live-lead reviews)
+  const reviewEscCfg = {
+    enabled: true,
+    quietHours: { enabled: false, start: "22:00", end: "08:00", allowCritical: true },
+    rules: [
+      {
+        id: "rule-review-toast",
+        name: "Stale review alert",
+        enabled: true,
+        categories: ["review"],
+        maxPriority: 2,
+        minAgeSec: 60,
+        action: "toast",
+        cooldownSec: 300,
+        webhookUrl: "",
+      },
+    ],
+  };
+  const escRes = helpersMod.runSidebarEscalations(sbView, state, attention, env.createCx(), {
+    nowMs,
+    config: reviewEscCfg,
+  });
+  assert.deepEqual(
+    escRes.alerts.map((a) => a.item.beadId),
+    ["b-dead-term", "b-gone-term", "b-human-lead", "b-empty-lead", "b-no-run"],
+  );
+
+  // 6. Board Awaiting merge column is unchanged and still shows ALL 7 beads with waits-on chips
+  const bdView = createView("panel", {}, state);
+  const bdTree = renderWithGuard(env, () => boardMod.renderBoard(bdView, env.createCx(), env.theme, state));
+  const awaitingCol = findById(bdTree, "board-col-Awaiting merge");
+  assert.ok(awaitingCol);
+  for (const id of ["b-live-local", "b-live-remote", "b-dead-term", "b-gone-term", "b-human-lead", "b-empty-lead", "b-no-run"]) {
+    assert.ok(findById(awaitingCol, `board-card-${id}`), `expected ${id} on Board Awaiting merge`);
+  }
+  assert.equal(collectText(findById(bdTree, "board-card-b-live-local-chip-waits_on")).join(""), "waits on: Planner Neon");
+  assert.equal(collectText(findById(bdTree, "board-card-b-live-remote-chip-waits_on")).join(""), "waits on: Remote Lead");
+
+  // 7. Assignment-only lead_addr fallback (no runs) also respects live vs human lead
+  const assignOnlyState = makeBaseState({
+    identityStatus: "ready",
+    identityContext: makeBaseIdentityCtx("dev-box-01"),
+    beads: [
+      { id: "b-assign-live", title: "Assign live lead", status: "in_progress", labels: ["stage:review"] },
+      { id: "b-assign-human", title: "Assign human lead", status: "in_progress", labels: ["stage:review"] },
+    ],
+    assignments: [
+      { bead_id: "b-assign-live", column: "Awaiting merge", lead_addr: "core:A-local/t1g" },
+      { bead_id: "b-assign-human", column: "Awaiting merge", lead_addr: "human" },
+    ],
+  });
+  const assignAtt = helpersMod.collectAttentionItems(assignOnlyState, env.agents, env.terminals);
+  assert.deepEqual(assignAtt.map((i) => i.beadId), ["b-assign-human"]);
+});
+
+test("88. herdr-996.12: run-less stage:review child, live-lead review children, and open parent epic stay out of Inbox, Attention Queue, counter, badge, escalations, and waiting-parents while Board stays unchanged", () => {
+  const nowMs = Date.parse("2026-12-03T18:40:00Z");
+  const oldIso = new Date(nowMs - 3600 * 1000).toISOString();
+  const env = resetHerdrTestEnv({
+    props: { role: "overlay", overlayKind: "attention-counter", overlay: "ov-win-996-12" },
+    terminals: [
+      {
+        address: "t1g",
+        state: "live",
+        status: "idle",
+        labels: { "team.agent": "planner", "team.title": "Local Lead", "team.lead": "1" },
+      },
+      {
+        address: "dev-box-01/t1dg",
+        state: "live",
+        status: "idle",
+        labels: { "team.agent": "swe-lead", "team.title": "MDBin Lead", "team.lead": "1", "team.project": "mdbin" },
+      },
+      {
+        address: "dev-box-01/t1dv",
+        state: "live",
+        status: "idle",
+        labels: { "team.agent": "security-reviewer", "team.parent": "dev-box-01/t1dg", "team.project": "mdbin" },
+      },
+      {
+        address: "dev-box-01/t-dead",
+        state: "finished",
+        status: "idle",
+        labels: { "team.agent": "swe-lead", "team.lead": "1" },
+      },
+    ],
+  });
+
+  const parentEpic = {
+    id: "herdr-bz4",
+    title: "MDBin v1.2.0 epic",
+    status: "in_progress",
+    priority: 1,
+    issue_type: "epic",
+    labels: ["project:mdbin", "stage:review"],
+    updated_at: oldIso,
+  };
+  const bz4_22 = {
+    id: "herdr-bz4.22",
+    title: "Open-a-paste form",
+    status: "in_progress",
+    priority: 1,
+    assignee: "impl-open-paste",
+    parent: "herdr-bz4",
+    parent_id: null,
+    labels: ["agent:impl-open-paste", "project:mdbin", "stage:review"],
+    updated_at: oldIso,
+  };
+  const bz4_26 = {
+    id: "herdr-bz4.26",
+    title: "Remediation POST /open",
+    status: "in_progress",
+    priority: 1,
+    assignee: "impl-open-fix",
+    parent: "herdr-bz4",
+    parent_id: null,
+    labels: ["agent:impl-open-fix", "project:mdbin", "stage:review"],
+    updated_at: oldIso,
+  };
+  const bz4_31 = {
+    id: "herdr-bz4.31",
+    title: "Final polish",
+    status: "in_progress",
+    priority: 1,
+    assignee: "impl-final-polish",
+    parent: "herdr-bz4",
+    parent_id: null,
+    labels: ["agent:impl-final-polish", "project:mdbin", "stage:review"],
+    updated_at: oldIso,
+  };
+  const bz4_27 = {
+    id: "herdr-bz4.27",
+    title: "Re-verify (Security)",
+    status: "in_progress",
+    priority: 1,
+    assignee: "security-reviewer",
+    parent: "herdr-bz4",
+    parent_id: null,
+    labels: ["agent:security-reviewer", "project:mdbin", "stage:review"],
+    updated_at: oldIso,
+  };
+  const humanReview = {
+    id: "b-human-ctrl",
+    title: "Human review item",
+    status: "in_progress",
+    priority: 1,
+    labels: ["project:mdbin", "stage:review"],
+    updated_at: oldIso,
+  };
+  const deadLeadReview = {
+    id: "b-dead-ctrl",
+    title: "Dead remote lead review",
+    status: "in_progress",
+    priority: 1,
+    labels: ["project:mdbin", "stage:review"],
+    updated_at: oldIso,
+  };
+  const runlessHuman = {
+    id: "b-runless-human",
+    title: "Run-less human-assigned review",
+    status: "in_progress",
+    priority: 1,
+    assignee: "human",
+    labels: ["project:mdbin", "stage:review"],
+    updated_at: oldIso,
+  };
+
+  const baseRuns = [
+    {
+      id: "r-lead-live",
+      bead_id: "",
+      agent: "swe-lead",
+      status: "running",
+      machine: "core:B-remote",
+      terminal: "core:B-remote/t1dg",
+      lead_addr: "",
+      is_temp: false,
+      identity_state: "canonical",
+      project: "mdbin",
+      started_at: oldIso,
+      updated_at: oldIso,
+    },
+    {
+      id: "r-sec-live",
+      bead_id: "",
+      agent: "security-reviewer",
+      status: "running",
+      machine: "core:B-remote",
+      terminal: "core:B-remote/t1dv",
+      lead_addr: "core:B-remote/t1dg",
+      is_temp: false,
+      identity_state: "canonical",
+      project: "mdbin",
+      started_at: oldIso,
+      updated_at: oldIso,
+    },
+    {
+      id: "r-22",
+      bead_id: "herdr-bz4.22",
+      agent: "impl-open-paste",
+      status: "completed",
+      machine: "core:B-remote",
+      terminal: "core:B-remote/t1fy",
+      lead_addr: "core:B-remote/t1dg",
+      is_temp: true,
+      identity_state: "canonical",
+      project: "mdbin",
+      started_at: oldIso,
+      updated_at: oldIso,
+    },
+    {
+      id: "r-26",
+      bead_id: "herdr-bz4.26",
+      agent: "impl-open-fix",
+      status: "completed",
+      machine: "core:B-remote",
+      terminal: "core:B-remote/t1g0",
+      lead_addr: "core:B-remote/t1dg",
+      is_temp: true,
+      identity_state: "canonical",
+      project: "mdbin",
+      started_at: oldIso,
+      updated_at: oldIso,
+    },
+    {
+      id: "r-31",
+      bead_id: "herdr-bz4.31",
+      agent: "impl-final-polish",
+      status: "completed",
+      machine: "core:B-remote",
+      terminal: "core:B-remote/t1g2",
+      lead_addr: "core:B-remote/t1dg",
+      is_temp: true,
+      identity_state: "canonical",
+      project: "mdbin",
+      started_at: oldIso,
+      updated_at: oldIso,
+    },
+    {
+      id: "r-hum",
+      bead_id: "b-human-ctrl",
+      agent: "coder",
+      status: "completed",
+      machine: "core:B-remote",
+      terminal: "core:B-remote/t1h0",
+      lead_addr: "human",
+      is_temp: true,
+      identity_state: "canonical",
+      project: "mdbin",
+      started_at: oldIso,
+      updated_at: oldIso,
+    },
+    {
+      id: "r-dead",
+      bead_id: "b-dead-ctrl",
+      agent: "coder",
+      status: "completed",
+      machine: "core:B-remote",
+      terminal: "core:B-remote/t1h1",
+      lead_addr: "core:B-remote/t-dead",
+      is_temp: true,
+      identity_state: "canonical",
+      project: "mdbin",
+      started_at: oldIso,
+      updated_at: oldIso,
+    },
+  ];
+
+  const baseAssignments = [
+    { bead_id: "herdr-bz4", project: "mdbin", owner: "", lead_addr: "", column: "Awaiting merge", terminal_live: false, has_open_children: true },
+    { bead_id: "herdr-bz4.22", project: "mdbin", owner: "impl-open-paste", lead_addr: "core:B-remote/t1dg", column: "Awaiting merge", terminal_live: false },
+    { bead_id: "herdr-bz4.26", project: "mdbin", owner: "impl-open-fix", lead_addr: "core:B-remote/t1dg", column: "Awaiting merge", terminal_live: false },
+    { bead_id: "herdr-bz4.31", project: "mdbin", owner: "impl-final-polish", lead_addr: "core:B-remote/t1dg", column: "Awaiting merge", terminal_live: false },
+    { bead_id: "herdr-bz4.27", project: "mdbin", owner: "security-reviewer", owner_source: "bead", lead_addr: "", column: "Awaiting merge", terminal_live: false },
+    { bead_id: "b-human-ctrl", project: "mdbin", owner: "coder", lead_addr: "human", column: "Awaiting merge", terminal_live: false },
+    { bead_id: "b-dead-ctrl", project: "mdbin", owner: "coder", lead_addr: "core:B-remote/t-dead", column: "Awaiting merge", terminal_live: false },
+    { bead_id: "b-runless-human", project: "mdbin", owner: "human", owner_source: "bead", lead_addr: "", column: "Awaiting merge", terminal_live: false },
+  ];
+
+  const state = makeBaseState({
+    hasSynced: true,
+    identityStatus: "ready",
+    identityContext: makeBaseIdentityCtx("dev-box-01"),
+    agentProfiles: [
+      { slug: "swe-lead", display_name: "MDBin Lead", role: "Orchestrator" },
+      { slug: "security-reviewer", display_name: "Security Reviewer", role: "Reviewer" },
+    ],
+    beads: [parentEpic, bz4_22, bz4_26, bz4_31, bz4_27, humanReview, deadLeadReview, runlessHuman],
+    runs: baseRuns,
+    assignments: baseAssignments,
+  });
+
+  // 1. Direct shared predicate checks
+  assert.equal(helpersMod.operatorMustActOnReview(bz4_22, state, { terminals: env.terminals }), false);
+  assert.equal(helpersMod.operatorMustActOnReview(bz4_26, state, { terminals: env.terminals }), false);
+  assert.equal(helpersMod.operatorMustActOnReview(bz4_31, state, { terminals: env.terminals }), false);
+  assert.equal(helpersMod.operatorMustActOnReview(bz4_27, state, { terminals: env.terminals }), false);
+  assert.equal(helpersMod.operatorMustActOnReview(humanReview, state, { terminals: env.terminals }), true);
+  assert.equal(helpersMod.operatorMustActOnReview(deadLeadReview, state, { terminals: env.terminals }), true);
+  assert.equal(helpersMod.operatorMustActOnReview(runlessHuman, state, { terminals: env.terminals }), true);
+  assert.equal(
+    helpersMod.operatorMustActOnWaitingParent(parentEpic, [bz4_22, bz4_26, bz4_27, bz4_31], state, { terminals: env.terminals }),
+    false,
+  );
+
+  // 2. collectAttentionItems & computeCounts see only the 3 human-actionable reviews
+  const att = helpersMod.collectAttentionItems(state, env.agents, env.terminals);
+  assert.deepEqual(att.map((it) => it.beadId), ["b-human-ctrl", "b-dead-ctrl", "b-runless-human"]);
+  assert.equal(helpersMod.computeCounts(state, env.agents, env.terminals).askMe, 3);
+
+  // 3. Sidebar Inbox badge shows 3
+  const sbView = createView("sidebar", {}, state);
+  const sbTree = renderWithGuard(env, () => sidebarMod.renderSidebar(sbView, env.createCx(), env.theme, state));
+  assert.ok(collectText(findById(sbTree, "team-nav-inbox")).includes("3"));
+  assert.deepEqual(env.setBadgeCalls, ["3"]);
+
+  // 4. Split Inbox & WAITING ON OPEN CHILDREN exclude all herdr-bz4* beads
+  const ibView = createView("panel", {}, state);
+  const ibTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  const ibText = collectText(ibTree).join("\n");
+  assert.ok(ibText.includes("Ask me: 3"));
+  assert.equal(findById(ibTree, "inbox-review-herdr-bz4.22"), null);
+  assert.equal(findById(ibTree, "inbox-review-herdr-bz4.26"), null);
+  assert.equal(findById(ibTree, "inbox-review-herdr-bz4.31"), null);
+  assert.equal(findById(ibTree, "inbox-review-herdr-bz4.27"), null);
+  assert.equal(findById(ibTree, "inbox-waiting-parents"), null);
+  assert.ok(findById(ibTree, "inbox-review-b-human-ctrl"));
+  assert.ok(findById(ibTree, "inbox-review-b-dead-ctrl"));
+  assert.ok(findById(ibTree, "inbox-review-b-runless-human"));
+
+  // Also test parent epic with Needs You (stage:needs-human) still owned by live lead
+  const needsParentState = {
+    ...state,
+    beads: [
+      { ...parentEpic, labels: ["project:mdbin", "stage:needs-human"] },
+      bz4_22, bz4_26, bz4_31, bz4_27, humanReview, deadLeadReview, runlessHuman,
+    ],
+    assignments: baseAssignments.map((a) => (a.bead_id === "herdr-bz4" ? { ...a, column: "Needs You" } : a)),
+  };
+  const ibNeedsParentTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, needsParentState));
+  assert.equal(findById(ibNeedsParentTree, "inbox-waiting-parents"), null);
+
+  // 5. Focus mode Attention Queue matches
+  ibView.inbox.focusMode = true;
+  const focusTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  const focusText = collectText(findById(focusTree, "inbox-focus-list-pane")).join("\n");
+  assert.ok(!focusText.includes("herdr-bz4"));
+  assert.ok(focusText.includes("b-human-ctrl"));
+  assert.ok(focusText.includes("b-dead-ctrl"));
+  assert.ok(focusText.includes("b-runless-human"));
+
+  // 6. Floating attention counter shows 3
+  const winView = createView("overlay", env.props, state);
+  const winTree = renderWithGuard(env, () => overlayRegistryMod.renderOverlay(winView, env.createCx(), env.theme, state));
+  assert.equal(collectText(findById(winTree, "ov-attention-counter-count")).join(""), "3");
+
+  // 7. Escalation rules evaluate only against the 3 surfaced beads
+  const escRes = helpersMod.runSidebarEscalations(sbView, state, att, env.createCx(), {
+    nowMs,
+    config: {
+      enabled: true,
+      quietHours: { enabled: false, start: "22:00", end: "08:00", allowCritical: true },
+      rules: [{
+        id: "r-rev",
+        name: "Review SLA",
+        enabled: true,
+        categories: ["review"],
+        maxPriority: 2,
+        minAgeSec: 60,
+        action: "toast",
+        cooldownSec: 300,
+        webhookUrl: "",
+      }],
+    },
+  });
+  assert.deepEqual(escRes.alerts.map((a) => a.item.beadId), ["b-human-ctrl", "b-dead-ctrl", "b-runless-human"]);
+
+  // 8. Overview Needs you filter does not surface Awaiting merge beads
+  const ovView = createView("panel", {}, state);
+  ovView.overview.loadedOnce = true;
+  ovView.overview.filter = "needs_you";
+  const ovTree = renderWithGuard(env, () => overviewMod.renderOverview(ovView, env.createCx(), env.theme, state));
+  const ovText = collectText(ovTree).join("\n");
+  assert.ok(!ovText.includes("herdr-bz4.22"));
+  assert.ok(!ovText.includes("herdr-bz4.27"));
+
+  // 9. Board Awaiting merge column stays unchanged and shows ALL 8 beads
+  const bdView = createView("panel", {}, state);
+  const bdTree = renderWithGuard(env, () => boardMod.renderBoard(bdView, env.createCx(), env.theme, state));
+  const awaitCol = findById(bdTree, "board-col-Awaiting merge");
+  assert.ok(awaitCol);
+  for (const id of ["herdr-bz4", "herdr-bz4.22", "herdr-bz4.26", "herdr-bz4.27", "herdr-bz4.31", "b-human-ctrl", "b-dead-ctrl", "b-runless-human"]) {
+    assert.ok(findById(awaitCol, `board-card-${id}`), `Board Awaiting merge must keep ${id}`);
+  }
+});
+
+test("89. herdr-996.12: remote lead liveness works before remote terminals load, while identityStatus is pending, across canonical/alias/bare forms, and surfaces beads once lead is gone", () => {
+  const nowMs = Date.parse("2026-12-03T18:40:00Z");
+  const oldIso = new Date(nowMs - 3600 * 1000).toISOString();
+
+  const parentEpic = { id: "herdr-bz4", title: "Epic", status: "open", labels: ["project:mdbin", "stage:review"], updated_at: oldIso };
+  const childWithRun = { id: "herdr-bz4.22", title: "Child run", status: "in_progress", parent: "herdr-bz4", labels: ["project:mdbin", "stage:review"], updated_at: oldIso };
+  const childNoRun = { id: "herdr-bz4.27", title: "Runless child", status: "in_progress", parent: "herdr-bz4", assignee: "security-reviewer", labels: ["agent:security-reviewer", "project:mdbin", "stage:review"], updated_at: oldIso };
+  const humanCtrl = { id: "b-human", title: "Human ctrl", status: "in_progress", labels: ["project:mdbin", "stage:review"], updated_at: oldIso };
+
+  const sharedRuns = [
+    { id: "r-lead", bead_id: "", agent: "swe-lead", status: "running", machine: "core:B-remote", terminal: "core:B-remote/t1dg", lead_addr: "", is_temp: false, identity_state: "canonical", project: "mdbin", started_at: oldIso, updated_at: oldIso },
+    { id: "r-22", bead_id: "herdr-bz4.22", agent: "coder", status: "completed", machine: "core:B-remote", terminal: "core:B-remote/t1fy", lead_addr: "core:B-remote/t1dg", is_temp: true, identity_state: "canonical", project: "mdbin", started_at: oldIso, updated_at: oldIso },
+    { id: "r-hum", bead_id: "b-human", agent: "coder", status: "completed", machine: "core:B-remote", terminal: "core:B-remote/t1fz", lead_addr: "human", is_temp: true, identity_state: "canonical", project: "mdbin", started_at: oldIso, updated_at: oldIso },
+  ];
+
+  // 1. Desktop has NOT loaded remote terminals (terminals() = [] or only local t1g), hub has running lead run
+  const envNoRemoteTerms = resetHerdrTestEnv({
+    terminals: [{ address: "t1g", state: "live", status: "idle", labels: { "team.lead": "1" } }],
+  });
+  const unloadedState = makeBaseState({
+    hasSynced: true,
+    identityStatus: "ready",
+    identityContext: makeBaseIdentityCtx("dev-box-01"),
+    beads: [parentEpic, childWithRun, childNoRun, humanCtrl],
+    runs: sharedRuns,
+  });
+  const attUnloaded = helpersMod.collectAttentionItems(unloadedState, [], envNoRemoteTerms.terminals);
+  assert.deepEqual(attUnloaded.map((i) => i.beadId), ["b-human"]);
+  assert.equal(
+    helpersMod.operatorMustActOnWaitingParent(parentEpic, [childWithRun, childNoRun], unloadedState, { terminals: envNoRemoteTerms.terminals }),
+    false,
+  );
+
+  // 2. While identityStatus is still 'pending' (even with no running hub lead run yet), do not fall back to human
+  const pendingState = makeBaseState({
+    hasSynced: true,
+    identityStatus: "pending",
+    identityContext: null,
+    beads: [parentEpic, childWithRun, childNoRun, humanCtrl],
+    runs: sharedRuns.filter((r) => r.id !== "r-lead"),
+  });
+  const attPending = helpersMod.collectAttentionItems(pendingState, [], [{ address: "dev-box-01/t1dg", state: "live" }]);
+  assert.deepEqual(attPending.map((i) => i.beadId), ["b-human"]);
+
+  // 3. Canonical vs alias vs bare terminal matching preserves 3-core isolation:
+  // local bare t1dg is LIVE, remote core:B-remote/t1dg is NOT in terminals and NOT running -> remote lead is dead!
+  const envLocalSameId = resetHerdrTestEnv({
+    terminals: [{ address: "t1dg", state: "live", status: "idle", labels: { "team.lead": "1" } }],
+  });
+  const deadRemoteState = makeBaseState({
+    hasSynced: true,
+    identityStatus: "ready",
+    identityContext: makeBaseIdentityCtx("dev-box-01"),
+    beads: [parentEpic, childWithRun, childNoRun, humanCtrl],
+    runs: sharedRuns.filter((r) => r.id !== "r-lead"),
+  });
+  const attDeadRemote = helpersMod.collectAttentionItems(deadRemoteState, [], envLocalSameId.terminals);
+  assert.deepEqual(attDeadRemote.map((i) => i.beadId), ["herdr-bz4.22", "herdr-bz4.27", "b-human"]);
+  assert.equal(
+    helpersMod.operatorMustActOnWaitingParent(parentEpic, [childWithRun, childNoRun], deadRemoteState, { terminals: envLocalSameId.terminals }),
+    true,
+  );
+
+  // 4. Explicitly finished remote terminal in terminals() overrides stale 'running' hub run
+  const envDeadRemoteTerm = resetHerdrTestEnv({
+    terminals: [{ address: "dev-box-01/t1dg", state: "finished", status: "idle", labels: { "team.lead": "1" } }],
+  });
+  const attExplicitFinished = helpersMod.collectAttentionItems(unloadedState, [], envDeadRemoteTerm.terminals);
+  assert.deepEqual(attExplicitFinished.map((i) => i.beadId), ["herdr-bz4.22", "herdr-bz4.27", "b-human"]);
+
+  // 5. Bare remote lead_addr ('t1dg' with machine='core:B-remote') resolves to remote core, not local
+  const bareRemoteRunState = makeBaseState({
+    hasSynced: true,
+    identityStatus: "ready",
+    identityContext: makeBaseIdentityCtx("dev-box-01"),
+    beads: [childWithRun],
+    runs: [{
+      id: "r-22-bare",
+      bead_id: "herdr-bz4.22",
+      agent: "coder",
+      status: "completed",
+      machine: "core:B-remote",
+      terminal: "core:B-remote/t1fy",
+      lead_addr: "t1dg",
+      is_temp: true,
+      project: "mdbin",
+    }],
+  });
+  assert.equal(helpersMod.operatorMustActOnReview(childWithRun, bareRemoteRunState, { terminals: envLocalSameId.terminals }), true);
+  const envRemoteLive = resetHerdrTestEnv({
+    terminals: [{ address: "dev-box-01/t1dg", state: "live", status: "idle", labels: { "team.lead": "1" } }],
+  });
+  assert.equal(helpersMod.operatorMustActOnReview(childWithRun, bareRemoteRunState, { terminals: envRemoteLive.terminals }), false);
+});

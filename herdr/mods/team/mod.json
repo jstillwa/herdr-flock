@@ -1,0 +1,212 @@
+{
+  "version": "0.2.0",
+  "hub_api_version": 1,
+  "place": "none",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Team: Omnibar",
+      "command": "team.omnibar",
+      "group": "Team",
+      "words": "omnibar command jump send steer open stop spawn filter view saved snooze"
+    },
+    {
+      "title": "Team: Next Attention",
+      "command": "team.next-attention",
+      "group": "Team",
+      "words": "next attention blocked prompt question inbox"
+    },
+    {
+      "title": "Team: Focus Mode (Attention Queue)",
+      "command": "team.focus",
+      "group": "Team",
+      "words": "focus attention queue triage decide review broken snooze"
+    },
+    {
+      "title": "Team: Focus Lead",
+      "command": "team.focus-lead",
+      "group": "Team",
+      "words": "focus lead orchestrator room"
+    },
+    {
+      "title": "Team: Shepherd",
+      "command": "team.shepherd",
+      "group": "Team",
+      "words": "shepherd assistant grill-me summon"
+    },
+    {
+      "title": "Team: Spawn Agent",
+      "command": "team.spawn",
+      "group": "Team",
+      "words": "spawn add agent worker launch"
+    },
+    {
+      "title": "Team: Load Team Preset",
+      "command": "team.load-team",
+      "group": "Team",
+      "words": "load team preset launch"
+    },
+    {
+      "command": "team.runbook",
+      "group": "Team",
+      "title": "Team: Launch Runbook",
+      "words": "runbook template dry-run preview bugfix audit release wave"
+    },
+    {
+      "title": "Team: New Task",
+      "command": "team.new-task",
+      "group": "Team",
+      "words": "new task bead create issue"
+    },
+    {
+      "title": "Team: Refresh",
+      "command": "team.refresh",
+      "group": "Team",
+      "words": "refresh sync reload hub beads"
+    },
+    {
+      "title": "Team: Room",
+      "command": "team.room",
+      "group": "Team",
+      "words": "room view terminal composer drawer"
+    },
+    {
+      "title": "Team: Shells",
+      "command": "team.shells",
+      "group": "Team",
+      "words": "shells terminal zsh bash peek output links"
+    },
+    {
+      "title": "Team: Overview",
+      "command": "team.overview",
+      "group": "Team",
+      "words": "overview fleet summaries agents"
+    },
+    {
+      "title": "Team: Board",
+      "command": "team.board",
+      "group": "Team",
+      "words": "board kanban beads tasks"
+    },
+    {
+      "title": "Team: Inbox",
+      "command": "team.inbox",
+      "group": "Team",
+      "words": "inbox ask questions prompts webhooks"
+    },
+    {
+      "title": "Team: Automations",
+      "command": "team.automations",
+      "group": "Team",
+      "words": "automations schedules rules webhooks"
+    },
+    {
+      "title": "Team: Memory",
+      "command": "team.memory",
+      "group": "Team",
+      "words": "memory notes"
+    },
+    {
+      "title": "Team: Agents Studio",
+      "command": "team.agents",
+      "group": "Team",
+      "words": "agents profiles studio form"
+    },
+    {
+      "title": "Team: Agent Raw Markdown",
+      "command": "team.agents-raw",
+      "group": "Team",
+      "words": "agents raw markdown yaml"
+    },
+    {
+      "title": "Team: Agent Memory",
+      "command": "team.agents-memory",
+      "group": "Team",
+      "words": "agents memory state"
+    },
+    {
+      "title": "Team: Teams Studio",
+      "command": "team.agents-teams",
+      "group": "Team",
+      "words": "teams presets studio"
+    },
+    {
+      "title": "Team: Temps",
+      "command": "team.temps",
+      "group": "Team",
+      "words": "temps runs worktrees diffs"
+    },
+    {
+      "title": "Team: Flock Timeline",
+      "command": "team.timeline",
+      "group": "Team",
+      "words": "timeline thread events"
+    },
+    {
+      "title": "Team: Config",
+      "command": "team.config",
+      "group": "Team",
+      "words": "config settings endpoints shepherd"
+    },
+    {
+      "title": "Team: Agent Drawer",
+      "command": "team.drawer-agent",
+      "group": "Team",
+      "words": "drawer room agent profile"
+    },
+    {
+      "title": "Team: Bead Drawer",
+      "command": "team.drawer-bead",
+      "group": "Team",
+      "words": "drawer room bead diff"
+    },
+    {
+      "title": "Team: Saved Views",
+      "command": "team.saved-views",
+      "group": "Team",
+      "words": "saved views filter preset bookmark"
+    },
+    {
+      "title": "Team: Save Current View",
+      "command": "team.save-view",
+      "group": "Team",
+      "words": "save view preset bookmark filters"
+    },
+    {
+      "title": "Team: Apply Saved View #1",
+      "command": "team.saved-view-1",
+      "group": "Team",
+      "words": "saved view 1 shortcut"
+    },
+    {
+      "title": "Team: Apply Saved View #2",
+      "command": "team.saved-view-2",
+      "group": "Team",
+      "words": "saved view 2 shortcut"
+    },
+    {
+      "title": "Team: Apply Saved View #3",
+      "command": "team.saved-view-3",
+      "group": "Team",
+      "words": "saved view 3 shortcut"
+    },
+    {
+      "title": "Team: Batch Steer Selected Agents",
+      "command": "team.batch-steer",
+      "group": "Team",
+      "words": "batch steer send multi select team"
+    },
+    {
+      "title": "Team: Escalation Rules & Quiet Hours",
+      "command": "team.escalation-rules",
+      "group": "Team",
+      "words": "escalation rules quiet hours snooze webhook sound alert"
+    },
+    {
+      "title": "Team: Floating Attention Counter",
+      "command": "team.attention-window",
+      "group": "Team",
+      "words": "attention counter floating window snooze badge"
+    }
+  ]
+}

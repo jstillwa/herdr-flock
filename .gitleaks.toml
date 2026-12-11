@@ -1,0 +1,12 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allow fake webhook secret test fixtures in tests/test_mod_ui.mjs"
+paths = [
+  '''^tests/test_mod_ui\.mjs$''',
+]
+regexes = [
+  '''whsec_created_once_123''',
+  '''whsec_rotated_once_456''',
+]

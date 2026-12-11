@@ -1,0 +1,9 @@
+{
+  "place": "none",
+  "title": "Voice Agent voices",
+  "overlay": {
+    "kind": "dialog",
+    "width": 640,
+    "height": 0.78
+  }
+}

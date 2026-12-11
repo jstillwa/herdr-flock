@@ -1,0 +1,25 @@
+.venv/
+.project/
+.agent/*
+!.agent/project/
+.agent/project/.lessons-cursor
+.pi/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+jsconfig.json
+gpui-kit.d.ts
+.coverage
+.coverage.*
+
+# Site-specific fleet settings for scripts/deploy.sh
+deploy/fleet.env

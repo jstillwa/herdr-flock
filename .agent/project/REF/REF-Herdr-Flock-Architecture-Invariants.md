@@ -1,0 +1,227 @@
+# Herdr Flock Architecture Invariants
+
+Engineering invariants, platform constraints, and design rules for the Herdr Flock extension (`herdr/mods/team/`) and Python package (`src/herdr_team/`). Consult before modifying the Herdr GPUI mod, `hc` integrations, `team-hub` HTTP routes, or `team` CLI orchestration.
+
+## Table of Contents
+
+- [Platform and Runtime Contracts](#platform-and-runtime-contracts)
+- [GPUI Mod Rendering Rules](#gpui-mod-rendering-rules)
+- [Network, Polling, and Persistence Boundaries](#network-polling-and-persistence-boundaries)
+- [Canonical Module Ownership](#canonical-module-ownership)
+- [Messaging and Delivery Reliability](#messaging-and-delivery-reliability)
+- [UI Component and Scale Rules](#ui-component-and-scale-rules)
+- [File Size, Privacy, and Packaging Hygiene](#file-size-privacy-and-packaging-hygiene)
+- [Harness Integration](#harness-integration)
+- [Cross-Host Session Migration](#cross-host-session-migration)
+- [Git Safety](#git-safety)
+- [Launch Target Precedence](#launch-target-precedence)
+- [UI Testing Rules](#ui-testing-rules)
+- [Voice Agent Plugin (`plugins/voice-agent/`)](#voice-agent-plugin-pluginsvoice-agent)
+
+---
+
+## Platform and Runtime Contracts
+
+1. **`hc ls --all --json` omits terminal `labels` and `local_machine`.**
+   - Query labeled terminals server-side with `--label [KEY]=[VALUE]` (for example `hc ls --all --label team.shepherd=1 --json`), and enrich label metadata via `hc get [ADDR] --json` when needed.
+   - Match local machine-prefixed addresses against bare local terminal IDs by checking `snapshot["machines"]` and local hostname hints rather than assuming `snapshot["local_machine"]` exists.
+   - Unit test fixtures for `hc` MUST mirror real `hc` JSON shapes (omitting `labels` and `local_machine` from `hc ls`, rejecting duplicate live `--name` spawns, and returning full `labels` only from `hc get`).
+
+2. **Herdr `ShellFetch` has no built-in timeout or `AbortSignal`.**
+   - Every `fetch()` and `resp.text()` call in `herdr/mods/team/client_transport.js` (`requestWithTimeout`) MUST race against an explicit timeout (`withTimeout` using GPUI `asyncCx.sleep`, with `setTimeout` fallback only when defined and non-throwing).
+   - Never share a background poll's `asyncCx.sleep` function with unrelated foreground mutations; each async flow supplies its own `asyncCx` timer or uses an independent timeout budget.
+   - Single-flight locks (`client.inFlight`, `view.refreshing`, `view.drawerLoading`) MUST carry monotonic generation counters (`refreshEpoch`, `refreshSeq`, `drawerSeq`) and stale-lock eviction so explicit Refresh recovers from hung sockets.
+
+3. **Only the Room and Shells stages host a live PTY terminal.**
+   - Custom panel views (`panel-stage`) cannot embed a PTY. Any interactive agent session (including Shepherd) MUST focus inside `room-stage` through `focusAgentInRoom(address, cx)` (`layout.select` strictly before `agent.focus`), while Room companion shell tabs focus via `focusRoomShellTab(shell, cx, { ownerAddress })` using `SHARED_KEYS.ROOM_ACTIVE_TERMINAL` while anchoring `SHARED_KEYS.SELECTED_TERMINAL` to the owning agent so Room (`preferSelected: true`) and Sidebar never detach.
+   - Room shell liveness recovery (`maybeRecoverExitedRoomShell`, `restoreRoomTerminalFocus`) MUST check terminal liveness (`state !== "finished"`, with a 2-tick missing-terminal grace window) rather than `program.shell === true`, tag spawned companion shells (`team.shell=1`, `team.parent=<owner>`), and NEVER steal focus when `SHARED_KEYS.COMPOSER_FOCUSED` is true. Pure shell-kind classification lives in the leaf module `views/helpers/terminal_kind.js` to keep `cards.js`, `focus.js`, and `shells/data.js` acyclic.
+   - `herdr/layouts/team.json` runs frameless (`titlebar: "none"`) with `window_drag: true` header blocks at the top of `sidebar`, `room-stage`, `shells-stage`, and `panel-stage`. Interactive controls inside `window_drag` headers MUST stop `mouse_down:left` propagation, and Windows/Linux caption controls (`views/window_controls.js`) render only on the right-hand stage headers when `window()?.buttons === true` and `!checking()`.
+
+4. **Pass `machine: ""` for local `space.new` calls in mods and `hc_exec_python_script` for large remote Python scripts.**
+   - In Herdr 0.1.20+, omitting `machine` in `run("space.new", ...)` from clicks/mods inherits the focused space's machine instead of this computer. Local shell launches (`openAgentShell`, `openCustomShellTarget` in `views/helpers/focus.js`) MUST pass `machine: ""` and `focus: false`.
+   - Windows rejects command lines above `WINDOWS_ARGV_LIMIT` (`32767` chars) with `[WinError 206]`. Remote Python scripts (`summaries.py`, `prompt_parsers/jsonl.py`) MUST run through `hc_exec_python_script()` (`src/herdr_team/herdr.py`), which keeps a small bootstrap in argv and frames the script plus stdin payload over stdin.
+
+---
+
+## GPUI Mod Rendering Rules
+
+1. **Zero synchronous `.set_value(...)` calls during `render()`.**
+   - Retain every `InputState`, `TextareaState`, and `EditorState` inside `init()`.
+   - Schedule value hydrations triggered from `render()` through a shared deferred hydrator (`cx.spawn` guarded by a pending key) so GPUI never hits a synchronous render-timeout interrupt.
+
+2. **Never capture non-async `cx` across `await` or close overlays early.**
+   - Inside `cx.spawn(async (asyncCx) => ...)`, use only `asyncCx` after any `await`.
+   - Call `closeOverlay(...)` strictly after spawned async mutations settle; on failure, keep the overlay open and display the error inline.
+
+3. **Explicit non-zero height inside floating `Popup` and `kind: "popup"` scroll areas.**
+   - In GPUI's Taffy Flexbox engine, `flex_1().min_h(0).overflow_y_scrollbar()` inside an auto-height `max_h(...)` popup (both `Popup.new(...)` dropdowns and `openOverlay({ kind: "popup" })` overlays) collapses to `0px`.
+   - Dropdown menus MUST use `Popup.new(id, triggerEl).anchor("bottom_left")` with a direct `triggerEl.on_click(...)`, `menuEl.on_mouse_down_out(...)` dismissal, and an explicit computed pixel `.h(listHeight)` on the scroll container. Similarly, `kind: "popup"` mod views MUST avoid `size_full()` + `flex_1().min_h(0)` around scrollable lists and instead size the outer container width and give the scroll container an explicit computed `.h(listHeight)`.
+   - Visually verify every new GPUI primitive with `herdr-app shot` before rolling it out across views.
+
+4. **Guard every side effect with `if (checking()) return;`.**
+   - `herdr-app check` executes `init()` and `render()` for real. Timers, `exec`, `hc`, `fetch`, and `writeTextFile` MUST no-op while `checking()` is true.
+
+5. **Keep every frame inside the QuickJS render budget.**
+   - Herdr Desktop runs mod `render()` in QuickJS without a JIT and aborts slow frames with `interrupted`. Live fleets reach hundreds of terminals, messages, handoffs, run events and beads, so per-card or per-lane scans fail.
+   - Build frame-wide indexes once outside card and thread loops (`buildHandoffInFlightIndex` in `views/helpers/timeline.js`, `resolveFleetIndexes` in `views/helpers/fleet_indexes.js`), and cap **Inbox** Everyone feed rendering to `DEFAULT_FEED_LIMIT = 40` with an incremental pager (`views/inbox/everyone_feed.js`).
+   - Use ASCII char-code checks with bounded `Map`/`WeakMap` caches for hot validators, party-name resolution, and timestamp parsing (`views/helpers/identity.js`, `parseTsMs`, `views/inbox/index.js`), and bound `truncateMarkdownPreview` prefix scans (`views/ui.js`).
+
+6. **Call `views/ui.js` helpers with their exact signatures and string IDs.**
+   - `refreshIconBtn(view, t, id, opts)` and `offlineBanner(t, id, message, onRetry)`. GPUI `.id(...)` requires a string, while `tests/_herdr_loader.mjs` accepts any value, so tests must assert that `.id` lookups receive strings.
+
+---
+
+## Network, Polling, and Persistence Boundaries
+
+1. **Prefer one versioned snapshot over N-way poll fan-out.**
+   - Polling individual hub tables in parallel saturates remote WireGuard links and causes non-atomic UI frames. Serve unified hub state from a single `GET /snapshot` route with monotonic revision `ETag` / `304 Not Modified` support, a 5s `bd serve` snapshot TTL cache (with stale-cache fallback on error) so 304s return without blocking on `bd serve`, lock-free `HubDatabase.revision` reads on SSE `/events`, and `uvicorn` `timeout_keep_alive=65`.
+   - On the client (`client_transport.js`, `client_refresh.js`, `client.js`), use a 15s GET timeout with 1 fast retry on transient network/502-504 errors, 2-strike consecutive-failure debounce before flipping `hubOnline`/`bdOnline` offline (preserving `hubEtag` on blip #1), 5s degraded recovery polling regardless of `sseConnected`, and preservation of already-ready `identityContext` across transient `hc` timeouts.
+
+2. **Avoid redundant full-roster subprocess syncs on single-item saves.**
+   - When `PUT /agents/{slug}` or `POST /teams` returns the canonical saved file content, write the single local mirror file directly via `writeTextFile` instead of spawning a Python CLI process to re-download the entire roster. Reserve `team agents sync` and `team teams sync` for full host reconciliation.
+
+3. **Degrade gracefully during rolling upgrades.**
+   - Always deploy backend updates (`team-hub`) before installing frontend mod changes that depend on new routes.
+   - Treat HTTP `404` on optional hub endpoints as empty data without flipping `hubOnline = false`.
+
+4. **Version SQLite schema changes explicitly.**
+   - Track database schema versions in a `schema_version` table with ordered, idempotent migrations rather than ad-hoc `PRAGMA table_info` blocks in `HubStore.__init__`.
+
+---
+
+## Canonical Module Ownership
+
+| Concept | Canonical Owner | Rule |
+| --- | --- | --- |
+| Terminal lookup, name/slug resolution, address normalization | `src/herdr_team/terminals.py` | Single `TerminalIndex` shared by `commands/*.py`, `hub/*.py`, and `shepherd.py` |
+| Agent profile YAML parsing and serialization | `src/herdr_team/agents.py` | Python owns the YAML schema; JS views convert via `POST /agents/convert` and do not maintain a parallel YAML parser |
+| Automation and webhook target dispatch | `src/herdr_team/dispatch.py` | Shared target engine for schedules, webhooks, and CLI assignment |
+| Cross-harness session extraction, materialization, and canonical Turn log | `src/herdr_team/session_conv.py`, `src/herdr_team/session_readers.py`, `src/herdr_team/session_writers.py` | Pure Python port of `agent-swap` adapters; executed locally or remotely over stdin via `hc_exec_python_script()` |
+| Cross-host move, resume, and harness swap orchestration | `src/herdr_team/commands/move.py` (with `_move_*.py` helpers) | Single orchestrator for `team move`, `team resume`, and `team swap` |
+| Move / resume / switch-harness overlay and agent context menu actions | `herdr/mods/team/views/overlays/move_agent.js`, `herdr/mods/team/views/overlays/agent_menu_actions.js` (with `agent_menu_registry.js`) | Unified `move-agent` dialog (`move`, `move-team`, `switch`, `resume`) and clone/menu actions |
+| Two-way Herdr space/tab <-> `team.title` label sync | `herdr/mods/team/views/helpers/window_labels.js`, `window_labels_targets.js` | Multi-tab explicit renames promote to `tab.rename`, shared targets guard `isTargetOwner`, and `syncState` persists on `TeamClient` |
+| Idle turn-0, `/exit` clean-stop recognition, and unanswered Lead request silence watchdog | `src/herdr_team/hub/_reconciler_watchdog.py`, `_reconciler_watchdog_silence.py` | Recognizes explicit `/exit` stops without false `exited_unreported` alerts, suppresses notifications to exited Leads, and fires once per `notified_request_msg_id` (schema v35) for idle/done non-Lead runs |
+| Local queued message target matching and delivery | `herdr/mods/team/views/helpers/queue.js` | Shared `resolveLocalQueuedTarget` and `deliverQueuedMessage` across `lifecycle.js`, Inbox, and Room |
+| GPUI buttons, pills, inputs, banners, async hydration | `herdr/mods/team/views/ui.js` | One primitive library across all views and overlays |
+| Anchored dropdowns | `herdr/mods/team/views/dropdown.js` | Single `Popup`-based dropdown component (`renderDropdown`, `renderProjectDropdown`) |
+| Cross-view `shared()` keys and sentinels | `herdr/mods/team/constants.js` | Typed key registry instead of raw string literals |
+
+---
+
+## Messaging and Delivery Reliability
+
+1. **Never drop messages when a target is `blocked`, `working`, or mid-draft.**
+   - Treat `status_mismatch`, `blocked`, `busy`, and unfinished-draft errors as queueable in `team send` (unless `--no-queue` is passed) while excluding `not_found`, `exited`, and `finished`.
+   - `team complete` MUST fall back to posting a `status="queued"` report directly to `team-hub` if immediate delivery raises an error.
+
+2. **Match queued targets by both address and terminal name.**
+   - Hub delivery loops and status checks MUST match live terminals by `address` and `name` (preferring `state == "live"` over `finished`) and collapse aliases onto one canonical per-target fairness key.
+
+3. **Enforce strict project scoping on friendly target resolution.**
+   - Resolving agent slugs or name prefixes in `team send` MUST restrict matches to the active `project` (or unscoped runs) and never route messages across unrelated projects.
+
+4. **Delete superseded client guards when hub capabilities replace them.**
+   - When a hub queue or Studio replaces an older modal or client-side restriction, remove the obsolete guard or overlay in the same change.
+
+---
+
+## UI Component and Scale Rules
+
+1. **Reserve inline pills strictly for fixed small enums.**
+   - Use pills only for bounded enums of 7 or fewer values (harnesses, thinking levels, launch modes, worktree modes, tool groups, priorities).
+   - User-grown collections (agent profiles, team presets, folders, assignees, projects, worktree roots) MUST use folder-grouped `Popup` dropdowns or searchable scrollable lists.
+
+2. **Keep every overlay and panel self-contained.**
+   - Each overlay kind owns its own `init(props, cx)` state and `render(view, cx, t, state)` view through `views/overlays/registry.js` (rendering a passive placeholder on kind mismatch rather than initializing during `render()`), and each panel isolates its state under `view.{board,inbox,memory,temps}` initialized in `lifecycle.js`.
+
+3. **Isolate Sidebar status/scope filters and Saved Views state.**
+   - Sidebar status (`All`/`Attention`/`Working`/`Idle`) and scope (`All`/`Managed`/`Leads`/`Unmanaged`) filters plus `sidebarSearch` live under dedicated `SHARED_KEYS` (`SIDEBAR_STATUS_FILTER`, `SIDEBAR_SCOPE_FILTER`, `SIDEBAR_SEARCH`) and are captured and applied independently in `views/helpers/saved_views.js` via `PENDING_VIEW_FILTERS` and `cx.spawn` deferred hydration without overwriting panel search inputs or mutating during `render()`.
+
+---
+
+## File Size, Privacy, and Packaging Hygiene
+
+1. **Keep production `.py` and `.js` files under 800 lines and functions under ~150 lines.**
+   - `tests/test_code_hygiene.py` enforces the 800-line ceiling. Decompose views, overlays, hub stores/routes, and CLI command groups into focused submodules before crossing it.
+
+2. **Install scripts MUST sync recursively, prune removed modules, and replace files atomically.**
+   - `scripts/install_mod.sh` MUST copy `mod.json` first, sync nested `views/**` and `icons/**` recursively while pruning stale `.js` files (preserving generated `gpui-kit.d.ts` and `jsconfig.json`), and copy `main.js` last for atomic hot-reload.
+   - Replace every live mod file through a temp file plus `mv -f` (`atomic_copy`); an in-place `cp -f` lets Herdr's file watcher load a partially written module.
+   - Embedded Python in a shell script MUST avoid one-line dict literals with quoted keys inside a heredoc nested in a process substitution. Bash 3.2 (Apple's `/bin/bash`) mangles them, Python receives invalid syntax, and the block is silently skipped while the script still exits 0. Build such maps one key per line, and make every shell script portable to bash 3.2 because `bash` resolves to `/bin/bash` whenever Homebrew is absent from `PATH`.
+
+3. **Keep production code strictly 7-bit ASCII and free of personal defaults.**
+   - Never hardcode personal hostnames, WireGuard IPs, user home paths, or employer names in `src/`, `herdr/`, `docs/`, or `tests/`.
+   - Default all configuration to `local` / `127.0.0.1` and discover remote machines and `[worktree_roots]` dynamically from `config.toml` and `machines()`.
+   - Seal all Bearer and webhook secrets: verify with `hmac.compare_digest`, enforce `0600` file permissions, cap inbound bodies (`256 KiB`), and reveal generated webhook secrets once only.
+
+---
+
+## Harness Integration
+
+1. **Pre-trust every launch path for each harness.**
+   - Call `ensure_harness_trust` (`src/herdr_team/worktrees.py`) with `[repo_path, worktree_root, worktree_path]` before launching any terminal or Shepherd. Each harness checks exact path membership and does not inherit trust from parent directories, so an untrusted new worktree stops at an interactive trust prompt.
+   - `agy`: `~/.gemini/antigravity-cli/settings.json` `"trustedWorkspaces"` plus `~/.gemini/trustedFolders.json` (include the symlink realpath; never downgrade `"TRUST_PARENT"`). Pi: `~/.pi/agent/trust.json` via `ensure_pi_trust`. Claude and Codex have their own writers. Preserve `0600` permissions.
+
+2. **Surface immediate launch crashes.**
+   - `hc run --bg` returns before a fast CLI exit (for example an invalid `--model` crashing in under a second). Launch overlays probe `hc get`/`hc read` through `checkImmediateLaunchCrash` (`views/overlays/shell.js`) and show the non-zero exit inline.
+
+3. **Locate Pi sessions with Pi's own encoding.**
+   - Pi stores sessions under `~/.pi/agent/sessions/--<encoded-cwd>--/`, replacing only `/`, `\` and `:` with `-` and preserving `.` and spaces (Claude Code also replaces `.` and spaces). Use `pi_dir_candidates` (`prompt_parsers/jsonl.py`): dot-preserving first, dot-replaced fallback second.
+   - Check `/run/user/<uid>/herdr-pi` alongside `XDG_RUNTIME_DIR`, because non-login `hc exec` on Linux may not inherit it, and search both `foreground.cwd` and `terminal.cwd`.
+
+4. **End remote POSIX `sh -c` scripts with an explicit `exit 0`.**
+   - A trailing `[ cond ] && break` leaves status `1` and makes `exec(..., { on })` treat valid output as failure. Use `if ...; then break; fi`, end with `exit 0` (see `views/path_picker.js`), and run the real script under `/bin/sh` in unit tests.
+
+---
+
+## Cross-Host Session Migration
+
+1. **Extract canonical turns and materialize destination-`cwd` native sessions over stdin.**
+   - Never copy raw host-specific JSONL files across OSes (`macOS` `/Users/...`, `Linux` `/home/...`, `Windows` `C:\Users\...`), because path slugs (`encode_claude_project_dir`, `pi_dir_candidates`) and recorded `cwd` metadata are host-specific.
+   - Extract normalized `Turn(origin, role, text)` records on the source host through `session_readers.py` and materialize a fresh destination-`cwd` native session (`claude`, `pi`, `codex`) or Markdown `context-<ts>.md` fallback (`agy` or write failure) through `session_writers.py`, running both scripts remotely over stdin via `hc_exec_python_script()` (`WINDOWS_ARGV_LIMIT` safe).
+   - Same-host, same-harness, same-`cwd` moves or resumes with a verified native session bypass rewrite and use `fast_path` (`--resume` / `--session`).
+
+2. **Stop the source run before spawning on the destination, then retarget continuity.**
+   - Extract and materialize sessions before mutating live state. Then stop the active source run/terminal (`stop_run_or_terminal`) before calling `spawn_agent()` on the destination so SQLite `bead_id` uniqueness on `runs` (`409 bead_already_bound`) is released cleanly. (Skip `stop` on `team resume`/`team swap` when the source terminal/run has already exited.)
+   - Immediately after destination spawn succeeds, retarget in-flight queued messages (reclaiming expired `delivering` leases and resetting `next_retry_at`/`bounced_to`) and unanswered pending human questions (`terminal` and `lead_addr`) via `POST /messages/retarget`.
+   - For `--team` migrations, extract all members before stopping any terminal, move the Lead first, and bind every live child to the new Lead terminal. Single-Lead moves and resumes re-parent live children (`team.parent` label and `PATCH /runs/{id}`). Source worktrees and uncommitted files stay on the origin host.
+
+3. **Pass harness-specific resume CLI flags in `_herdr_harness.py`.**
+   - `claude`: `--resume <session_id>` alongside `--model`, `--effort`, capability flags, and `--append-system-prompt`.
+   - `pi`: `--session <session_path>` alongside `--provider`, `--model`, `--thinking`, capability flags, and `--append-system-prompt`.
+   - `codex`: `codex resume --no-daemon -m <model> ... <session_id>` (with `resume` subcommand before `--no-daemon`).
+   - `agy`: `--conversation <conv_id>` when a native ID is passed, or `--prompt-interactive` referencing the generated `context-<ts>.md` fallback file.
+
+---
+
+## Git Safety
+
+1. **Guard merge checks against pseudorefs, flags, and empty bases.**
+   - Reject `HEAD`-style pseudorefs and any ref starting with `-` before calling `git merge-base --is-ancestor`, and verify `refs/heads/<branch>` with `git show-ref --verify --quiet` (`_worktree_removal.py`). Otherwise an unmerged detached worktree can appear merged.
+   - Check `git diff --cached --quiet` before auto-committing, and treat an empty `base_commit` on an unmerged branch as unmerged work.
+
+---
+
+## Launch Target Precedence
+
+1. **Explicit choices beat defaults.**
+   - On the first Load Team sync, an explicit `props().machine` wins over the preset's `default_machine` (`views/overlays/load_team.js`); later preset switches fall back to the preset default unless the user changed the machine.
+   - Per-member `machine` overrides resolve ahead of team-level `--on` during persistent claim and spawn, and per-member `bypass_permissions` takes precedence over team-level bypass (`commands/_teams_launch.py`).
+
+---
+
+## UI Testing Rules
+
+1. **Use real command keys and roles.**
+   - `terminal.peek` takes `{ terminal: addr }`. `main.js` defines separate `room-header`, `room-composer` and `room-drawer` roles (no `room` role); instantiate the real `ROLES` in UI tests.
+2. **Make tree-walk gates non-vacuous.** Assert `visitedClickables > 0` so an uninitialized fallback stub cannot pass.
+3. **Avoid `flushSpawns()` deadlocks.** Tick microtasks and resolve slow mocked promises before `await env.flushSpawns()` in request-sequence race tests.
+4. **Tint SVG icons directly.** Parent `.text_color(...)` colors text children only; chain `.text_color(...)` on every tinted `svg(...)` and verify contrast with a 1:1 `herdr-app shot` crop.
+
+---
+
+## Voice Agent Plugin (`plugins/voice-agent/`)
+
+1. **Normalize Gemini TTS payloads.** On Bifrost's `/genai/v1beta/models/<model>:generateContent` with `responseModalities: ["AUDIO"]`, `gemini-3.8-flash-tts` and `gemini-3.8-flash-lite-tts` return `RIFF` WAV, while `gemini-2.5-*-tts` and `gemini-3.1-flash-tts-preview` return raw 24 kHz 16-bit mono PCM labeled `audio/mp3`. Wrap non-`RIFF` payloads in a 24 kHz mono WAV header (`bifrost_common.py`).
+2. **Send a verbatim-TTS `systemInstruction`.** Short inputs such as `"Hello."` fail with HTTP 400 on `gemini-2.5-flash-preview-tts` without it. Wrap agent text in `<agent_reply>` before passing it to LLM summarizers or extractors.
+3. **Resolve macOS audio input explicitly.** Linux tools (`setsid`, `pw-record`, `pw-play`, `spd-say`, GTK3 `gi`) are absent on macOS, and `ffmpeg -f avfoundation` index `0` is often a virtual device. Pick the physical microphone from `system_profiler SPAudioDataType -json`, skipping virtual devices (`listen.py`).

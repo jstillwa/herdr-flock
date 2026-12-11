@@ -1,0 +1,20 @@
+[Unit]
+Description=Herdr Team Dolt SQL Server
+After=default.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+UMask=0077
+NoNewPrivileges=yes
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStartPre=/bin/mkdir -p %h/.local/state/herdr-team/dolt
+ExecStart=%h/.local/bin/dolt sql-server -H 127.0.0.1 -P 3307 --data-dir %h/.local/state/herdr-team/dolt
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

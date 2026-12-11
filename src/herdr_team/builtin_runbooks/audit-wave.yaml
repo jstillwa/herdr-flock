@@ -1,0 +1,107 @@
+slug: audit-wave
+name: Audit Wave Runbook
+description: Multi-perspective repository audit wave with parallel code, security, and test audits followed by synthesis and verification.
+when_to_use: Use for comprehensive codebase audits, pre-release risk reviews, or architecture/security/test sweeps.
+team: review
+launch_mode: wave
+merge_into: main
+auto_merge: false
+max_concurrent_runs: 4
+phases:
+  - id: plan
+    label: Plan
+  - id: build
+    label: Build
+  - id: review
+    label: Review
+  - id: verify
+    label: Verify
+gates:
+  - name: review
+    kind: review
+    required: true
+  - name: lint
+    kind: lint
+    required: true
+  - name: verify
+    kind: verify
+    required: true
+exit_criteria:
+  - Scope, trust boundaries, and invariants documented
+  - All parallel audit tracks completed with file/line evidence
+  - Findings deduplicated, severity-ranked, and converted into remediation beads
+  - Audit report and verification gates confirmed
+epic:
+  title: "Audit Wave: {{title}}"
+  description: "Multi-track audit wave for {{title}}."
+  priority: 2
+beads:
+  - id: scope
+    title: "Scope audit targets and invariants: {{title}}"
+    description: "Inventory modules, entry points, invariants, and verification commands for the audit wave."
+    issue_type: task
+    priority: 2
+    phase: plan
+    agent: planner
+  - id: audit-quality
+    title: "Audit code quality, bugs, and edge cases: {{title}}"
+    description: "Inspect logic, error handling, state transitions, and complexity hotspots with file:line citations."
+    issue_type: task
+    priority: 2
+    phase: build
+    agent: reviewer
+    depends_on:
+      - scope
+    gates:
+      - review
+  - id: audit-security
+    title: "Audit security, trust boundaries, and hygiene: {{title}}"
+    description: "Review auth, permissions, secrets, input validation, and ASCII/privacy hygiene."
+    issue_type: task
+    priority: 2
+    phase: build
+    agent: reviewer
+    depends_on:
+      - scope
+    gates:
+      - review
+  - id: audit-tests
+    title: "Audit test coverage, realism, and lint gates: {{title}}"
+    description: "Run test suites and linters, inspect mock realism, and identify untested failure paths."
+    issue_type: task
+    priority: 2
+    phase: build
+    agent: coder
+    depends_on:
+      - scope
+    gates:
+      - lint
+      - verify
+  - id: synthesize
+    title: "Synthesize audit findings and rank remediation: {{title}}"
+    description: "Deduplicate findings from all audit tracks, rank by severity, and file concrete remediation beads."
+    issue_type: task
+    priority: 2
+    phase: review
+    agent: planner
+    depends_on:
+      - audit-quality
+      - audit-security
+      - audit-tests
+    gates:
+      - review
+  - id: verify-audit
+    title: "Verify audit deliverables and exit criteria: {{title}}"
+    description: "Confirm all audit findings have cited evidence and follow-up beads are actionable."
+    issue_type: task
+    priority: 2
+    phase: verify
+    agent: reviewer
+    depends_on:
+      - synthesize
+    gates:
+      - verify
+tags:
+  - audit
+  - review
+  - wave

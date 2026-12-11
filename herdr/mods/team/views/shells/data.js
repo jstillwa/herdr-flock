@@ -1,0 +1,598 @@
+// Pure shell classification, collection, grouping, filtering, and hc-read tail state.
+
+import { agents, checking, focused, machines, panes, setShared, shared, spaces } from "herdr";
+import { SHARED_KEYS, SENTINELS } from "../../constants.js";
+import { makeSleepOpts, runHc } from "../../client_transport.js";
+import { collectAgentCards } from "../helpers/cards.js";
+import { resolveAgentShellTarget } from "../helpers/focus.js";
+import { isMachineOffline } from "../helpers/preflight.js";
+import {
+  getIdentityContext,
+  isCanonicalTerminal,
+  machineDisplayLabel,
+  normalizeTerminalAddress,
+  resolveUiTerminalAddress,
+  routeForCanonicalTerminal,
+} from "../helpers/queue.js";
+import { normalizeStatus } from "../helpers/status.js";
+import {
+  SHELL_PROGRAM_KEYS,
+  isTerminalLive,
+  isShellProgram,
+  isShellTerminal,
+  matchesLocalNormalizedAddr,
+  isShellAddress,
+  isRoomShellFocusAddr,
+} from "../helpers/terminal_kind.js";
+import { buildHerdrSpaceIndex, resolveHerdrLabelTarget } from "../helpers/window_labels_targets.js";
+
+export {
+  SHELL_PROGRAM_KEYS,
+  isTerminalLive,
+  isShellProgram,
+  isShellTerminal,
+  matchesLocalNormalizedAddr,
+  isShellAddress,
+  isRoomShellFocusAddr,
+};
+
+export function normalizeFolderPath(raw) {
+  let clean = String(raw || "").trim().replace(/\\/g, "/");
+  if (!clean) return "";
+  while (clean.length > 1 && clean.endsWith("/")) {
+    clean = clean.slice(0, -1);
+  }
+  return clean;
+}
+
+export function normalizeShellSortPath(raw) {
+  return normalizeFolderPath(raw).toLowerCase();
+}
+
+function compareShellStrings(a, b) {
+  const sa = String(a || "");
+  const sb = String(b || "");
+  const la = sa.toLowerCase();
+  const lb = sb.toLowerCase();
+  if (la !== lb) return la < lb ? -1 : 1;
+  if (sa !== sb) return sa < sb ? -1 : 1;
+  return 0;
+}
+
+export function compareRoomShells(a, b) {
+  const pathA = a?.sortCwd ?? normalizeShellSortPath(a?.cwd);
+  const pathB = b?.sortCwd ?? normalizeShellSortPath(b?.cwd);
+  if (!pathA && pathB) return 1;
+  if (pathA && !pathB) return -1;
+  if (pathA !== pathB) return pathA < pathB ? -1 : 1;
+
+  const labelCmp = compareShellStrings(a?.label, b?.label);
+  if (labelCmp !== 0) return labelCmp;
+
+  return compareShellStrings(a?.address, b?.address);
+}
+
+function stripSpaceMachinePrefix(spaceId, machine) {
+  const clean = String(spaceId || "").trim();
+  if (!clean || !machine || machine === "local") return clean;
+  const prefix = `${machine}/`;
+  return clean.startsWith(prefix) ? clean.slice(prefix.length) : clean;
+}
+
+function sameMachineSpaceId(spaceA, spaceB, machine) {
+  const a = String(spaceA || "").trim();
+  const b = String(spaceB || "").trim();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return stripSpaceMachinePrefix(a, machine) === stripSpaceMachinePrefix(b, machine);
+}
+
+function resolveEntrySpaceId({ address = "", canonicalAddress = "", term = null, agentEntry = null }, spaceIndex) {
+  const resolved = resolveHerdrLabelTarget({
+    address,
+    canonicalAddress,
+    agentEntry,
+    term,
+    spaceIndex,
+  });
+  if (resolved?.spaceId) return resolved.spaceId;
+  const rawTab = String(
+    agentEntry?.tab ||
+    (canonicalAddress ? spaceIndex?.paneByTermAddr.get(canonicalAddress)?.tab : "") ||
+    (address ? spaceIndex?.paneByTermAddr.get(address)?.tab : "") ||
+    term?.tab ||
+    term?.labels?.["herdr.tab"] ||
+    "",
+  ).trim();
+  if (rawTab) {
+    const tabHit = spaceIndex?.tabById.get(rawTab);
+    if (tabHit?.space?.id) return String(tabHit.space.id).trim();
+  }
+  return String(
+    agentEntry?.space ||
+    term?.space ||
+    term?.labels?.["herdr.space"] ||
+    "",
+  ).trim();
+}
+
+function resolveContextSpaceId(ctx, allTerminals, spaceIndex) {
+  if (!ctx) return "";
+  const direct = String(
+    ctx.spaceKey ||
+    ctx.herdrTarget?.spaceId ||
+    ctx.space ||
+    ctx.labels?.["herdr.space"] ||
+    "",
+  ).trim();
+  if (direct) return direct;
+  const ctxAddr = String(ctx.address || "").trim();
+  const ctxCanon = String(ctx.canonicalAddress || "").trim();
+  const term = (allTerminals || []).find((t) => t?.address === ctxAddr) || null;
+  const resolved = resolveEntrySpaceId(
+    { address: ctxAddr, canonicalAddress: ctxCanon, term },
+    spaceIndex,
+  );
+  if (resolved) return resolved;
+  const ctxTab = String(ctx.tabKey || ctx.tab || ctx.labels?.["herdr.tab"] || "").trim();
+  return ctxTab ? String(spaceIndex?.tabById.get(ctxTab)?.space?.id || "").trim() : "";
+}
+
+export function countLiveShells(allTerminals = []) {
+  let n = 0;
+  for (const term of allTerminals || []) {
+    if (isShellTerminal(term)) n += 1;
+  }
+  return n;
+}
+
+function shellMatchesParent(shellMeta, card, idCtx) {
+  if (!card) return false;
+  const { parentRaw, parentNorm } = shellMeta;
+  if (!parentRaw) return false;
+  const cAddr = String(card.address || "").trim();
+  let cCanon = String(card.canonicalAddress || "").trim();
+  if (!cCanon && cAddr && idCtx) {
+    const cNorm = normalizeTerminalAddress(cAddr, idCtx);
+    if (cNorm.ok) cCanon = cNorm.canonical;
+  }
+  return Boolean(
+    (cAddr && parentRaw === cAddr) ||
+      (cCanon && (parentRaw === cCanon || parentNorm?.canonical === cCanon)),
+  );
+}
+
+function resolveShellOwner(shellMeta, ctx, getAgentCards, idCtx) {
+  if (!shellMeta?.parentRaw) {
+    return { ownerAddress: "", ownerSlug: "", ownerName: "" };
+  }
+  if (ctx && shellMatchesParent(shellMeta, ctx, idCtx)) {
+    return {
+      ownerAddress: ctx.address || "",
+      ownerSlug: ctx.agentSlug || "",
+      ownerName: ctx.displayName || ctx.agentSlug || ctx.address || "",
+    };
+  }
+  for (const card of getAgentCards() || []) {
+    if (shellMatchesParent(shellMeta, card, idCtx)) {
+      return {
+        ownerAddress: card.address || "",
+        ownerSlug: card.agentSlug || "",
+        ownerName: card.displayName || card.agentSlug || card.address || "",
+      };
+    }
+  }
+  return { ownerAddress: "", ownerSlug: "", ownerName: "" };
+}
+
+function buildRoomShellEntry(term, matchCtx) {
+  const {
+    ctx,
+    idCtx,
+    allTerminals,
+    effMachines,
+    ctxFolders,
+    ctxAddr,
+    ctxCanon,
+    ctxCanonMachine,
+    ctxDisplayMachine,
+    activeRoomAddr,
+    activeRoomUiAddr,
+    spaceIndex,
+    agentSpaceId,
+    getAgentCards,
+  } = matchCtx;
+
+  const address = String(term.address || "").trim();
+  const norm = idCtx ? normalizeTerminalAddress(address, idCtx) : null;
+  const canonicalAddress = norm?.ok
+    ? norm.canonical
+    : (isCanonicalTerminal(address) ? address : "");
+  const canonicalMachine = norm?.ok
+    ? norm.machine
+    : (canonicalAddress ? canonicalAddress.slice(0, canonicalAddress.indexOf("/")) : "");
+  const machine = canonicalMachine
+    ? machineDisplayLabel(canonicalMachine, idCtx)
+    : (address.includes("/") ? address.split("/")[0] : "local");
+  const isLocal = norm ? Boolean(norm.isLocal) : !address.includes("/");
+  const route = canonicalAddress && idCtx
+    ? routeForCanonicalTerminal(canonicalAddress, idCtx, allTerminals)
+    : { ok: true, uiAddress: address };
+  const peekAddress = route.ok && route.uiAddress ? route.uiAddress : address;
+  const offline = Boolean(
+    !isLocal &&
+    isMachineOffline(canonicalMachine || machine, effMachines, idCtx),
+  );
+
+  const cwd = String(term.cwd || "").trim();
+  const cwdNorm = normalizeFolderPath(cwd);
+  const parentRaw = String(term.labels?.["team.parent"] || "").trim();
+  const parentNorm = parentRaw && idCtx ? normalizeTerminalAddress(parentRaw, idCtx) : null;
+  const parentMatch = Boolean(
+    parentRaw &&
+    ((ctxAddr && parentRaw === ctxAddr) ||
+      (ctxCanon && (parentRaw === ctxCanon || parentNorm?.canonical === ctxCanon))),
+  );
+  const machineMatch = Boolean(
+    ctxCanonMachine && canonicalMachine
+      ? ctxCanonMachine === canonicalMachine
+      : (ctxDisplayMachine && ctxDisplayMachine === machine),
+  );
+  const folderMatch = Boolean(
+    ctx &&
+    machineMatch &&
+    cwdNorm &&
+    ctxFolders.some((f) => cwdNorm === f || cwdNorm.startsWith(`${f}/`)),
+  );
+  const shellSpaceId = ctx && machineMatch && agentSpaceId
+    ? resolveEntrySpaceId({ address, canonicalAddress, term }, spaceIndex)
+    : "";
+  const spaceMatch = Boolean(
+    ctx &&
+    machineMatch &&
+    agentSpaceId &&
+    shellSpaceId &&
+    sameMachineSpaceId(agentSpaceId, shellSpaceId, machine),
+  );
+  const activeRoomMatch = Boolean(
+    ctx &&
+    activeRoomAddr &&
+    machineMatch &&
+    (matchesLocalNormalizedAddr(activeRoomAddr, address) ||
+      matchesLocalNormalizedAddr(activeRoomAddr, peekAddress) ||
+      (activeRoomUiAddr &&
+        (matchesLocalNormalizedAddr(activeRoomUiAddr, address) ||
+          matchesLocalNormalizedAddr(activeRoomUiAddr, peekAddress))) ||
+      (canonicalAddress && activeRoomAddr === canonicalAddress)),
+  );
+  const matchesAgent = Boolean(ctx && (parentMatch || spaceMatch || folderMatch || activeRoomMatch));
+
+  const shellKey = String(term.program?.key || term.agent || "shell").trim();
+  const shellName = String(term.program?.name || shellKey || "shell").trim();
+  const label = String(term.name || term.title || shellName || address).trim();
+  const status = normalizeStatus(term.status);
+  const owner = resolveShellOwner(
+    { parentRaw, parentNorm },
+    ctx,
+    getAgentCards,
+    idCtx,
+  );
+
+  return {
+    address,
+    canonicalAddress,
+    canonicalMachine,
+    machine,
+    isLocal,
+    offline,
+    peekAddress,
+    cwd,
+    sortCwd: normalizeShellSortPath(cwd),
+    shellKey,
+    shellName,
+    label,
+    status,
+    matchesAgent,
+    ownerAddress: owner.ownerAddress,
+    ownerSlug: owner.ownerSlug,
+    ownerName: owner.ownerName,
+    spaceName: String(term.space_name || "").trim(),
+  };
+}
+
+export function collectRoomShells(ctx, state, allTerminals = [], connectedMachines = null, opts = {}) {
+  const effMachines = connectedMachines ?? machines();
+  const shellTarget = resolveAgentShellTarget(ctx, state, effMachines);
+  const idCtx = getIdentityContext(state);
+  const ctxAddr = String(ctx?.address || "").trim();
+  const activeRoomAddr = String(shared(SHARED_KEYS.ROOM_ACTIVE_TERMINAL) || "").trim();
+  const activeRoomUiAddr = activeRoomAddr
+    ? (resolveUiTerminalAddress(activeRoomAddr, idCtx, allTerminals) || activeRoomAddr)
+    : "";
+  const isPinnedActiveRoomShell = (term) => {
+    if (!ctx || !activeRoomUiAddr || !term?.address || !isTerminalLive(term)) return false;
+    if (ctxAddr && matchesLocalNormalizedAddr(ctxAddr, term.address)) return false;
+    if (matchesLocalNormalizedAddr(activeRoomUiAddr, term.address)) return true;
+    return activeRoomAddr !== activeRoomUiAddr && matchesLocalNormalizedAddr(activeRoomAddr, term.address);
+  };
+  const shellTerms = [];
+  for (const term of allTerminals || []) {
+    if (isShellTerminal(term) || isPinnedActiveRoomShell(term)) shellTerms.push(term);
+  }
+  if (shellTerms.length === 0) {
+    return { matching: [], others: [], all: [], total: 0, shellTarget };
+  }
+
+  const ctxFolders = Array.from(
+    new Set(
+      [shellTarget.folder, ctx?.cwd, ctx?.run?.worktree]
+        .map(normalizeFolderPath)
+        .filter(Boolean),
+    ),
+  );
+  const ctxCanon = String(ctx?.canonicalAddress || "").trim();
+  const ctxCanonMachine = shellTarget.canonicalMachine || String(ctx?.canonicalMachine || "").trim();
+  const fallbackCtxMachine = ctx ? (ctxAddr.includes("/") ? ctxAddr.split("/")[0] : "local") : "";
+  const ctxDisplayMachine = shellTarget.displayMachine || String(ctx?.machine || fallbackCtxMachine).trim();
+
+  let cachedLiveAgents = null;
+  const getLiveAgents = () => {
+    if (!cachedLiveAgents) cachedLiveAgents = agents() || [];
+    return cachedLiveAgents;
+  };
+  const spaceIndex = ctx
+    ? buildHerdrSpaceIndex(
+        opts?.spaces ?? (typeof spaces === "function" ? spaces() : []),
+        opts?.panes ?? (typeof panes === "function" ? panes() : []),
+        getLiveAgents(),
+        idCtx,
+      )
+    : null;
+  const agentSpaceId = ctx ? resolveContextSpaceId(ctx, allTerminals, spaceIndex) : "";
+
+  let cachedAgentCards = Array.isArray(opts?.agentCards) ? opts.agentCards : null;
+  const getAgentCards = () => {
+    if (!cachedAgentCards) {
+      cachedAgentCards = collectAgentCards(state, getLiveAgents(), allTerminals, focused());
+    }
+    return cachedAgentCards;
+  };
+
+  const matchCtx = {
+    ctx,
+    idCtx,
+    allTerminals,
+    effMachines,
+    ctxFolders,
+    ctxAddr,
+    ctxCanon,
+    ctxCanonMachine,
+    ctxDisplayMachine,
+    activeRoomAddr,
+    activeRoomUiAddr,
+    spaceIndex,
+    agentSpaceId,
+    getAgentCards,
+  };
+
+  const matching = [];
+  const others = [];
+  for (const term of shellTerms) {
+    const entry = buildRoomShellEntry(term, matchCtx);
+    if (entry.matchesAgent) matching.push(entry);
+    else others.push(entry);
+  }
+
+  matching.sort(compareRoomShells);
+  others.sort(compareRoomShells);
+  const all = [...matching, ...others].sort(compareRoomShells);
+
+  return {
+    matching,
+    others,
+    all,
+    total: all.length,
+    shellTarget,
+  };
+}
+
+export function resolveSelectedShell(allShells, selectedAddr = null) {
+  const list = Array.isArray(allShells) ? allShells : [];
+  if (list.length === 0) return null;
+  const clean = String(selectedAddr || "").trim();
+  if (clean) {
+    const exact = list.find(
+      (s) => s.address === clean || (s.canonicalAddress && s.canonicalAddress === clean) || s.peekAddress === clean,
+    );
+    if (exact) return exact;
+  }
+  return list[0];
+}
+
+export function collectShellMachines(allShells) {
+  const seen = new Set();
+  for (const s of allShells || []) {
+    if (s?.machine) seen.add(s.machine);
+  }
+  const list = Array.from(seen);
+  list.sort((a, b) => {
+    if (a === "local" && b !== "local") return -1;
+    if (b === "local" && a !== "local") return 1;
+    return compareShellStrings(a, b);
+  });
+  return [SENTINELS.FILTER_ALL, ...list];
+}
+
+export function filterShells(allShells, { query = "", machineFilter = SENTINELS.FILTER_ALL } = {}) {
+  const q = String(query || "").trim().toLowerCase();
+  const mFilter = String(machineFilter || SENTINELS.FILTER_ALL).trim();
+  return (allShells || []).filter((s) => {
+    if (!s) return false;
+    if (mFilter && mFilter !== SENTINELS.FILTER_ALL && s.machine !== mFilter) return false;
+    if (!q) return true;
+    const hay = [
+      s.label,
+      s.cwd,
+      s.machine,
+      s.address,
+      s.canonicalAddress,
+      s.shellName,
+      s.ownerName,
+      s.ownerSlug,
+      s.ownerAddress,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+export function groupShells(filteredShells, groupMode = "agent", agentCtx = null) {
+  const list = Array.isArray(filteredShells) ? [...filteredShells] : [];
+  if (list.length === 0) return [];
+
+  if (groupMode === "machine") {
+    const byMachine = new Map();
+    for (const s of list) {
+      const key = s.machine || "local";
+      if (!byMachine.has(key)) byMachine.set(key, { machine: key, offline: s.offline, shells: [] });
+      const grp = byMachine.get(key);
+      if (s.offline) grp.offline = true;
+      grp.shells.push(s);
+    }
+    const groups = Array.from(byMachine.values());
+    groups.sort((a, b) => {
+      if (a.machine === "local" && b.machine !== "local") return -1;
+      if (b.machine === "local" && a.machine !== "local") return 1;
+      if (a.offline !== b.offline) return a.offline ? 1 : -1;
+      return compareShellStrings(a.machine, b.machine);
+    });
+    return groups.map((g) => ({
+      id: `machine-${g.machine}`,
+      title: g.offline ? `${g.machine.toUpperCase()} (OFFLINE)` : g.machine.toUpperCase(),
+      shells: g.shells.sort(compareRoomShells),
+      isPrimary: !g.offline,
+      offline: g.offline,
+    }));
+  }
+
+  if (groupMode === "folder") {
+    return [
+      {
+        id: "folder",
+        title: "BY FOLDER",
+        shells: list.sort(compareRoomShells),
+        isPrimary: true,
+        offline: false,
+      },
+    ];
+  }
+
+  const matching = list.filter((s) => s.matchesAgent).sort(compareRoomShells);
+  const others = list.filter((s) => !s.matchesAgent).sort(compareRoomShells);
+  const sections = [];
+  if (agentCtx && matching.length > 0) {
+    const agentLabel = String(agentCtx.displayName || agentCtx.agentSlug || "AGENT").trim().toUpperCase();
+    sections.push({
+      id: "matching",
+      title: `FOR ${agentLabel}`,
+      shells: matching,
+      isPrimary: true,
+      offline: false,
+    });
+  }
+  if (others.length > 0) {
+    sections.push({
+      id: "others",
+      title: matching.length > 0 || agentCtx ? "OTHER LIVE SHELLS" : "LIVE SHELLS",
+      shells: others,
+      isPrimary: matching.length === 0,
+      offline: false,
+    });
+  }
+  return sections;
+}
+
+export function getShellTailStore(view) {
+  if (view?.client) {
+    if (!view.client._shellTailByAddr) view.client._shellTailByAddr = {};
+    if (view && !view.shellTailByAddr) view.shellTailByAddr = view.client._shellTailByAddr;
+    return view.client._shellTailByAddr;
+  }
+  if (view) {
+    if (!view.shellTailByAddr) view.shellTailByAddr = {};
+    return view.shellTailByAddr;
+  }
+  return {};
+}
+
+export function getConfirmKillAddr(view) {
+  const fromShared = shared(SHARED_KEYS.SHELL_CONFIRM_KILL);
+  if (typeof fromShared === "string" && fromShared) return fromShared;
+  return String(view?.shellConfirmKillAddr || "");
+}
+
+export function setConfirmKillAddr(view, addr) {
+  const clean = String(addr || "").trim();
+  if (view) view.shellConfirmKillAddr = clean;
+  setShared(SHARED_KEYS.SHELL_CONFIRM_KILL, clean);
+}
+
+export function shellStatusColor(t, status) {
+  if (status === "working") return t.working;
+  if (status === "blocked" || status === "error") return t.blocked;
+  return status === "done" ? t.done : t.dim;
+}
+
+export function scheduleLoadShellTail(view, cx, shell, { force = false } = {}) {
+  if (checking() || !shell?.peekAddress || shell.offline) return;
+  const store = getShellTailStore(view);
+  const entry = store[shell.address] || {};
+  const now = Date.now();
+  if (entry.loading || (!force && entry.fetchedAt && now - entry.fetchedAt < 5000)) return;
+  const seq = (entry.seq || 0) + 1;
+  store[shell.address] = { ...entry, loading: true, error: "", seq };
+  setShared(SHARED_KEYS.SHELL_TAIL_VERSION, (Number(shared(SHARED_KEYS.SHELL_TAIL_VERSION)) || 0) + 1);
+  cx?.notify?.();
+  if (!cx || typeof cx.spawn !== "function") return;
+
+  cx.spawn(async (asyncCx) => {
+    try {
+      const res = await runHc(["read", shell.peekAddress], makeSleepOpts(asyncCx));
+      const raw = typeof res === "string"
+        ? res
+        : (res?.code === undefined || res.code === 0 ? String(res?.stdout ?? "") : "");
+      const lines = raw
+        .split(/\r?\n/)
+        .map((l) => l.trimEnd())
+        .filter((l) => l.trim().length > 0)
+        .slice(-20);
+      const cur = store[shell.address];
+      if (cur?.seq === seq) {
+        store[shell.address] = {
+          ...cur,
+          loading: false,
+          lines,
+          fetchedAt: Date.now(),
+          error: res && typeof res === "object" && res.code && res.code !== 0
+            ? (res.stderr || `hc read exited ${res.code}`).trim()
+            : "",
+        };
+      }
+    } catch (e) {
+      const cur = store[shell.address];
+      if (cur?.seq === seq) {
+        store[shell.address] = {
+          ...cur,
+          loading: false,
+          error: String(e?.message || e || "Failed to read terminal output"),
+          fetchedAt: Date.now(),
+        };
+      }
+    } finally {
+      setShared(SHARED_KEYS.SHELL_TAIL_VERSION, (Number(shared(SHARED_KEYS.SHELL_TAIL_VERSION)) || 0) + 1);
+      asyncCx?.notify?.();
+    }
+  });
+}

@@ -1,0 +1,27 @@
+{
+  "focusable": true,
+  "link_handlers": [
+    {
+      "kind": "file",
+      "pattern": "."
+    }
+  ],
+  "overlay": {
+    "height": 640,
+    "kind": "window",
+    "width": 840
+  },
+  "palette": [
+    {
+      "args": {
+        "name": "remote-files"
+      },
+      "command": "mod.open",
+      "group": "Mod",
+      "title": "Remote Files: Open Path...",
+      "words": "remote file view edit markdown download upload"
+    }
+  ],
+  "place": "none",
+  "version": "0.1.0"
+}

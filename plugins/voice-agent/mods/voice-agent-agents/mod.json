@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Voice Agent - Agents",
+  "overlay": {
+    "kind": "popup",
+    "width": 440
+  }
+}

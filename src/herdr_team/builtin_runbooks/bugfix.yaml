@@ -1,0 +1,84 @@
+slug: bugfix
+name: Bugfix Runbook
+description: Reproduce a bug, implement the fix with a regression test, review the diff, and verify tests pass.
+when_to_use: Use for reproducible bugs requiring an isolated fix, regression test, review, and merge verification.
+team: coding
+launch_mode: wave
+merge_into: main
+auto_merge: false
+max_concurrent_runs: 2
+phases:
+  - id: plan
+    label: Plan
+  - id: build
+    label: Build
+  - id: review
+    label: Review
+  - id: verify
+    label: Verify
+gates:
+  - name: lint
+    kind: lint
+    required: true
+  - name: verify
+    kind: verify
+    required: true
+  - name: review
+    kind: review
+    required: true
+exit_criteria:
+  - Root cause reproduced with a failing test before the fix
+  - Minimal fix implemented in an isolated worktree with regression tests passing
+  - Reviewer approves diff with zero unresolved blockers
+  - Full verification command exits 0 before merge
+epic:
+  title: "Bugfix: {{title}}"
+  description: "End-to-end bugfix workflow for {{title}}."
+  priority: 1
+beads:
+  - id: reproduce
+    title: "Reproduce and scope bug: {{title}}"
+    description: "Identify root cause, affected files, and minimal reproduction steps or failing test."
+    issue_type: bug
+    priority: 1
+    phase: plan
+    agent: planner
+    gates:
+      - review
+  - id: fix
+    title: "Implement fix and regression test: {{title}}"
+    description: "Fix the root cause with the smallest safe change and add a regression test that fails before and passes after."
+    issue_type: bug
+    priority: 1
+    phase: build
+    agent: coder
+    depends_on:
+      - reproduce
+    gates:
+      - lint
+      - verify
+  - id: review
+    title: "Review bugfix diff and regression tests: {{title}}"
+    description: "Audit the fix diff, edge cases, and regression test evidence."
+    issue_type: task
+    priority: 1
+    phase: review
+    agent: reviewer
+    depends_on:
+      - fix
+    gates:
+      - review
+  - id: verify
+    title: "Verify clean test suite and merge readiness: {{title}}"
+    description: "Confirm lint, unit/integration tests, and merge readiness on target branch {{merge_into}}."
+    issue_type: task
+    priority: 1
+    phase: verify
+    agent: reviewer
+    depends_on:
+      - review
+    gates:
+      - verify
+tags:
+  - bugfix
+  - engineering

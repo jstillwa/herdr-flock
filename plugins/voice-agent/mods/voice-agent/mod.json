@@ -1,0 +1,19 @@
+{
+  "place": "none",
+  "title": "Voice Agent",
+  "overlay": {
+    "kind": "window",
+    "key": "voice-agent",
+    "keep": true,
+    "width": 0.8,
+    "height": 72
+  },
+  "palette": [
+    {
+      "title": "Voice Agent",
+      "command": "mod.open",
+      "args": { "name": "voice-agent" },
+      "words": "voice tts speak audio speech"
+    }
+  ]
+}
