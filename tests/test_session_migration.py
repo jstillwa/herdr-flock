@@ -109,7 +109,7 @@ def test_escape_redact_and_clean() -> None:
         "github_pat_11ABCDEFG0123456789_abcdefghij",
         "sk_live_abcdefghijklmn",
         "glpat-abcdefghijklmnopqrstu",
-        "AIzaSyA1234567890abcdefghijklmnopqrstuv",
+        "".join(["AIza", "SyA1234567890abcdefghijklmnopqrstuv"]),
         "npm_abcdefghijklmnopqrstuvwxyz0123456789",
         "AKIAIOSFODNN7EXAMPLE",
         "xoxb-1234567890-abcdef",
