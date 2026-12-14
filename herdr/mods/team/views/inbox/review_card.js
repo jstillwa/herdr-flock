@@ -52,11 +52,21 @@ function buildReviewCopyText(b, linkedRun, latestHandoff, ver, hasVerCmd, verPas
   return parts.filter(Boolean).join("\n");
 }
 
-function renderReviewCardHeader(t, view, b, ownerLabel, diffCounts, waitsOnLabel, mqItem, mqLabel, mqBounced, runMachineLabel, isUnresolved, reviewCopyText) {
+function renderReviewCardHeader(t, view, b, ownerLabel, diffCounts, waitsOnLabel, mqItem, mqLabel, mqBounced, runMachineLabel, isUnresolved, reviewCopyText, hasMergeBranch) {
   return h_flex()
     .gap(6)
     .items_center()
-    .child(div().px(5).py(1).rounded(4).bg(t.done + "22").text_size(10).font_semibold().text_color(t.done).child("AWAITING MERGE"))
+    .child(
+      div()
+        .px(5)
+        .py(1)
+        .rounded(4)
+        .bg(t.done + "22")
+        .text_size(10)
+        .font_semibold()
+        .text_color(t.done)
+        .child(hasMergeBranch ? "AWAITING MERGE" : "READY FOR REVIEW"),
+    )
     .child(div().text_size(11.5).font_semibold().text_color(t.accent).child(b.id))
     .when(Boolean(ownerLabel), (el) =>
       el.child(div().id(`inbox-review-owner-${b.id}`).px(5).py(1).rounded(4).bg(t.accent + "1E").text_size(10).font_semibold().text_color(t.accent).child(`owner: ${ownerLabel}`)),
@@ -157,9 +167,10 @@ function renderReviewCardDiffBox(t, view, b, evEntry) {
 
 function renderReviewCardActions(view, t, state, connectedMachines, ib, b, linkedRun, flags, openBeadDetail) {
   const {
-    canMerge, canApprove, machineDown, isUnresolved, mergeArmed, approveArmed, diffExpanded, reqChangesOpen,
+    hasMergeBranch, canMerge, canApprove, machineDown, isUnresolved, mergeArmed, approveArmed, diffExpanded, reqChangesOpen,
     hasMergeQueue, mqItem, mqActive, mqBounced, cardBusy, mergePreviewBusy, mergeExecBusy, mergingNow, approvingNow, queuingNow,
   } = flags;
+  const showQueueMerge = (hasMergeBranch || mqActive || mqBounced) && hasMergeQueue && typeof view.client?.enqueueMergeQueue === "function";
   return h_flex()
     .flex_wrap()
     .gap(6)
@@ -169,29 +180,31 @@ function renderReviewCardActions(view, t, state, connectedMachines, ib, b, linke
     .when(Boolean(linkedRun?.worktree), (el) =>
       el.child(btn(t, `inbox-review-diff-${b.id}`, diffExpanded ? "Hide Diff" : "Diff", { disabled: machineDown || isUnresolved, px: 8, py: 4, textSize: 11, tooltip: diffExpanded ? "Hide inline git diff" : "Inspect inline git diff for this review", onClick: (_e, evCx) => toggleReviewDiff(view, evCx, b, linkedRun) })),
     )
-    .child(
-      btn(
-        t,
-        `inbox-review-merge-${b.id}`,
-        mergeExecBusy
-          ? "Merging branch..."
-          : (mergePreviewBusy
-            ? "Checking merge..."
-            : (mergeArmed ? `Confirm merge (${ib.confirmMergeInfo.commitCount})` : "Merge Branch")),
-        {
-          disabled: !canMerge,
-          loading: mergingNow,
-          px: 8,
-          py: 4,
-          textSize: 11,
-          tooltip: mergeArmed
-            ? `Confirm git merge --no-ff ${ib.confirmMergeInfo.branch} into ${ib.confirmMergeInfo.currentBranch} (${ib.confirmMergeInfo.commitCount} commit(s))`
-            : (linkedRun?.branch ? `Preview and confirm merging ${linkedRun.branch} into current branch` : "No branch linked to merge"),
-          onClick: (_e, evCx) => triggerReviewMerge(view, evCx, state, b, linkedRun),
-        },
+    .when(hasMergeBranch, (el) =>
+      el.child(
+        btn(
+          t,
+          `inbox-review-merge-${b.id}`,
+          mergeExecBusy
+            ? "Merging branch..."
+            : (mergePreviewBusy
+              ? "Checking merge..."
+              : (mergeArmed ? `Confirm merge (${ib.confirmMergeInfo.commitCount})` : "Merge Branch")),
+          {
+            disabled: !canMerge,
+            loading: mergingNow,
+            px: 8,
+            py: 4,
+            textSize: 11,
+            tooltip: mergeArmed
+              ? `Confirm git merge --no-ff ${ib.confirmMergeInfo.branch} into ${ib.confirmMergeInfo.currentBranch} (${ib.confirmMergeInfo.commitCount} commit(s))`
+              : `Preview and confirm merging ${linkedRun.branch} into current branch`,
+            onClick: (_e, evCx) => triggerReviewMerge(view, evCx, state, b, linkedRun),
+          },
+        ),
       ),
     )
-    .when(hasMergeQueue && typeof view.client?.enqueueMergeQueue === "function", (el) =>
+    .when(showQueueMerge, (el) =>
       el.child(
         btn(
           t,
@@ -217,7 +230,9 @@ function renderReviewCardActions(view, t, state, connectedMachines, ib, b, linke
         px: 8,
         py: 4,
         textSize: 11,
-        tooltip: "Request changes: comment on bead, return to In Progress, and steer worker",
+        tooltip: linkedRun?.terminal
+          ? "Request changes: comment on bead, return to In Progress, and steer worker"
+          : "Request changes: comment on bead and return to In Progress",
         onClick: (_e, evCx) => {
           openRequestChanges(ib, b.id);
           evCx.notify();
@@ -272,7 +287,8 @@ function renderSingleReviewBeadCard(view, t, state, connectedMachines, b, shared
   const approvingNow = cardBusy && actKind === "approve";
   const reqSendingNow = cardBusy && actKind === "req_changes";
   const queuingNow = cardBusy && actKind === "queue";
-  const canMerge = Boolean(linkedRun?.branch && linkedRun?.repo) && !machineDown && !cardBusy;
+  const hasMergeBranch = Boolean(linkedRun?.branch && linkedRun?.repo);
+  const canMerge = hasMergeBranch && !machineDown && !cardBusy;
   const canApprove = state.hubOnline && state.bdOnline && !cardBusy;
   const mergeArmed = Boolean(linkedRun?.branch && ib.confirmMergeBeadId === b.id && ib.confirmMergeInfo && ib.confirmMergeInfo.branch === linkedRun.branch);
   const approveArmed = ib.confirmApproveBeadId === b.id;
@@ -294,7 +310,7 @@ function renderSingleReviewBeadCard(view, t, state, connectedMachines, b, shared
     .border_1()
     .border_color(t.done + "60")
     .bg(t.surface)
-    .child(renderReviewCardHeader(t, view, b, ownerLabel, diffCounts, waitsOnLabel, mqItem, mqLabel, mqBounced, runMachineLabel, isUnresolved, reviewCopyText))
+    .child(renderReviewCardHeader(t, view, b, ownerLabel, diffCounts, waitsOnLabel, mqItem, mqLabel, mqBounced, runMachineLabel, isUnresolved, reviewCopyText, hasMergeBranch))
     .child(div().text_size(12).font_medium().child(truncateText(b.title || b.id, 90)))
     .when(Boolean(linkedRun), (el) =>
       el.child(div().text_size(10.5).text_color(t.muted).truncate().child(`Branch: ${linkedRun.branch || "none"} | Worktree: ${linkedRun.worktree || "none"}`)),
@@ -364,7 +380,9 @@ function renderSingleReviewBeadCard(view, t, state, connectedMachines, b, shared
               px: 8,
               py: 4,
               textSize: 11,
-              tooltip: "Comment requested changes on bead, return to In Progress, and steer agent",
+              tooltip: linkedRun?.terminal
+                ? "Comment requested changes on bead, return to In Progress, and steer agent"
+                : "Comment requested changes on bead and return to In Progress",
               onClick: (_e, evCx) => submitRequestChanges(view, evCx, state, b, linkedRun),
             }),
           )
@@ -388,7 +406,7 @@ function renderSingleReviewBeadCard(view, t, state, connectedMachines, b, shared
         ib,
         b,
         linkedRun,
-        { canMerge, canApprove, machineDown, isUnresolved, mergeArmed, approveArmed, diffExpanded, reqChangesOpen, hasMergeQueue, mqItem, mqActive, mqBounced, cardBusy, mergePreviewBusy, mergeExecBusy, mergingNow, approvingNow, queuingNow },
+        { hasMergeBranch, canMerge, canApprove, machineDown, isUnresolved, mergeArmed, approveArmed, diffExpanded, reqChangesOpen, hasMergeQueue, mqItem, mqActive, mqBounced, cardBusy, mergePreviewBusy, mergeExecBusy, mergingNow, approvingNow, queuingNow },
         openBeadDetail,
       ),
     );

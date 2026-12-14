@@ -90,7 +90,7 @@ export function workflowChipsForBead(bead, activeRun, openQSet, blockedBeadSet, 
         key: "waits_on",
         label: `waits on: ${target}`,
         tone: "done",
-        tooltip: `Awaiting merge by ${target}`,
+        tooltip: target === "you" ? "Awaiting review by you" : `Awaiting merge by ${target}`,
       });
     }
   }

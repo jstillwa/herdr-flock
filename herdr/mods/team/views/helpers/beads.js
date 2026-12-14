@@ -341,7 +341,7 @@ export function beadMatchesProject(bead, project) {
 
 export function resolveWaitsOnLabel(run, opts = {}) {
   const rawLead = String(run?.lead_addr || "").trim();
-  if (!rawLead || rawLead === "human") return "lead";
+  if (!rawLead || rawLead === "human") return "you";
 
   const idCtx = opts?.idCtx || null;
   const terms = Array.isArray(opts?.terms) ? opts.terms : [];
@@ -399,7 +399,7 @@ export function resolveWaitsOnLabel(run, opts = {}) {
     }
     return termId;
   }
-  if (rawLead.startsWith("local/")) return rawLead.slice(6) || "lead";
+  if (rawLead.startsWith("local/")) return rawLead.slice(6) || "you";
   return rawLead;
 }
 

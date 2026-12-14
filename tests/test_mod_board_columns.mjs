@@ -328,7 +328,7 @@ test("61. renderBoard shows filtered Done counts, excludes closed from Asks me, 
   assert.ok(findById(findById(treeAll, "board-col-Awaiting merge"), "board-card-b-review"));
   assert.equal(
     collectText(findById(findById(treeAll, "board-card-b-review"), "board-card-b-review-chip-waits_on")).join(""),
-    "waits on: lead",
+    "waits on: you",
   );
 
   // Needs You chips: Prompt, Question, Failed, Stalled
@@ -385,7 +385,7 @@ test("61. renderBoard shows filtered Done counts, excludes closed from Asks me, 
   const reviewRow = findById(treeList, "board-list-row-b-review");
   assert.ok(reviewRow);
   assert.ok(collectText(reviewRow).includes("Awaiting merge"));
-  assert.equal(collectText(findById(reviewRow, "board-list-b-review-chip-waits_on")).join(""), "waits on: lead");
+  assert.equal(collectText(findById(reviewRow, "board-list-b-review-chip-waits_on")).join(""), "waits on: you");
 });
 
 test("66. Board Awaiting merge waits-on chip resolves lead_addr, unknown fallback, and Needs You precedence", () => {
@@ -521,14 +521,14 @@ test("66. Board Awaiting merge waits-on chip resolves lead_addr, unknown fallbac
     "waits on: remote-box/t5",
   );
 
-  // 4. Unknown or "human" lead_addr in Awaiting merge falls back to "waits on: lead" (never "you")
+  // 4. Empty or "human" lead_addr in Awaiting merge resolves to "waits on: you"
   assert.equal(
     collectText(findById(tree, "board-card-b-lead-unknown-chip-waits_on")).join(""),
-    "waits on: lead",
+    "waits on: you",
   );
   assert.equal(
     collectText(findById(tree, "board-card-b-lead-human-addr-chip-waits_on")).join(""),
-    "waits on: lead",
+    "waits on: you",
   );
 
   // 5. stage:review + stage:needs-human routes to Needs You (winning precedence) and shows "waits on: you"

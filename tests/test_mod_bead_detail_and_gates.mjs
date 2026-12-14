@@ -292,7 +292,7 @@ test("55. Inbox & Bead Detail enforce two-step Clean, confirmed Merge with '--' 
   const ibTree1 = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, baseInboxState));
   assertVisitedTooltips(ibTree1, "inbox-unarmed");
   assert.ok(collectText(findById(ibTree1, "inbox-review-b-rev")).includes("AWAITING MERGE"));
-  assert.equal(collectText(findById(ibTree1, "inbox-review-waits-on-b-rev")).join(""), "waits on: lead");
+  assert.equal(collectText(findById(ibTree1, "inbox-review-waits-on-b-rev")).join(""), "waits on: you");
 
   // checking() === true blocks clean, merge, approve
   env.checking = true;
@@ -945,4 +945,53 @@ test("63. runBusy and bead_menu runMenuMutation detach onto host bgLoop and noti
     client.stopBgLoop();
     await bgLoopPromise;
   }
+});
+
+test("Branchless stage:review bead renders READY FOR REVIEW, waits on: you, and hides Merge Branch / Queue Merge", () => {
+  const env = resetHerdrTestEnv();
+  const state = makeBaseState({
+    hasSynced: true,
+    hubOnline: true,
+    bdOnline: true,
+    hubFeatures: ["merge_queue"],
+    beads: [
+      {
+        id: "b-plan-only",
+        title: "Review launch plan",
+        status: "open",
+        priority: 0,
+        labels: ["stage:review"],
+      },
+    ],
+    runs: [],
+    handoffs: [
+      {
+        id: "ho-plan",
+        bead_id: "b-plan-only",
+        outcome: "review",
+        next: "Review local launch plan before resuming release.",
+        files: [".project/Plans/PLAN.md"],
+        verification: { cmd: "markdownlint PLAN.md", exit_code: 0 },
+        created_at: "2026-12-14T07:03:27Z",
+      },
+    ],
+  });
+
+  const view = createView("panel", {}, state);
+  view.client.enqueueMergeQueue = async () => ({ ok: true });
+  const tree = renderWithGuard(env, () => inboxMod.renderInbox(view, env.createCx(), env.theme, state));
+  const card = findById(tree, "inbox-review-b-plan-only");
+  assert.ok(card, "expected review card for branchless bead");
+  const cardText = collectText(card);
+  assert.ok(cardText.includes("READY FOR REVIEW"), `expected READY FOR REVIEW badge, got ${JSON.stringify(cardText)}`);
+  assert.ok(!cardText.includes("AWAITING MERGE"), "branchless review card must not say AWAITING MERGE");
+  assert.equal(collectText(findById(card, "inbox-review-waits-on-b-plan-only")).join(""), "waits on: you");
+  assert.equal(findById(card, "inbox-review-merge-b-plan-only"), null, "Merge Branch must be hidden without a branch");
+  assert.equal(findById(card, "inbox-review-queue-b-plan-only"), null, "Queue Merge must be hidden without a branch");
+  assert.ok(findById(card, "inbox-review-approve-b-plan-only"), "Approve & Close must remain visible");
+  assert.ok(findById(card, "inbox-review-detail-b-plan-only"), "Detail must remain visible");
+  const reqBtn = findById(card, "inbox-review-req-changes-b-plan-only");
+  assert.ok(reqBtn, "Request changes must remain visible");
+  const reqTip = reqBtn._calls.find(([m]) => m === "tooltip")?.[1]?.[0] || "";
+  assert.equal(reqTip, "Request changes: comment on bead and return to In Progress");
 });
