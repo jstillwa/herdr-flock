@@ -387,6 +387,11 @@ export function handleSidebarCommand(cmd, view = null, cx = null) {
   if (cmd === "shepherd") return summonShepherd(view, cx);
   if (cmd === "focus-lead") return handleSidebarFocusLeadCommand(view, cx);
   if (cmd === "next-attention") return handleSidebarNextAttentionCommand(view, cx);
+  if (cmd === "group-by-space" || cmd === "team.group-by-space") {
+    setShared(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE, !Boolean(shared(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE)));
+    cx?.notify?.();
+    return;
+  }
 }
 
 export function ensureEventStream(view, cx, opts = {}) {

@@ -33,6 +33,8 @@ export const SHARED_KEYS = Object.freeze({
   SIDEBAR_STATUS_FILTER: "team.sidebarStatusFilter",
   SIDEBAR_SCOPE_FILTER: "team.sidebarScopeFilter",
   SIDEBAR_SEARCH: "team.sidebarSearch",
+  SIDEBAR_GROUP_BY_SPACE: "team.sidebarGroupBySpace",
+  COLLAPSED_SPACES: "team.collapsedSpaces",
   ESCALATION_CONFIG: "team.escalationConfig",
   ESCALATION_SNOOZE_UNTIL: "team.escalationSnoozeUntil",
   TIMELINE_BEAD: "team.timelineBead",

@@ -54,6 +54,7 @@ export function normalizeSavedView(raw, idx = 0) {
 
   const filters = {};
   if (typeof rawFilters.attentionFirst === "boolean") filters.attentionFirst = rawFilters.attentionFirst;
+  if (typeof rawFilters.groupBySpace === "boolean") filters.groupBySpace = rawFilters.groupBySpace;
   if (typeof rawFilters.focusMode === "boolean") filters.focusMode = rawFilters.focusMode;
   if (typeof rawFilters.queueFilter === "string" && rawFilters.queueFilter.trim()) {
     filters.queueFilter = rawFilters.queueFilter.trim();
@@ -177,6 +178,8 @@ export function captureCurrentViewSnapshot(name, view = null) {
   const filters = {};
   const attFirst = shared(SHARED_KEYS.ATTENTION_FIRST);
   if (typeof attFirst === "boolean") filters.attentionFirst = attFirst;
+  const groupBySpace = shared(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE);
+  if (typeof groupBySpace === "boolean") filters.groupBySpace = groupBySpace;
   const focusMode = shared(SHARED_KEYS.FOCUS_MODE);
   if (typeof focusMode === "boolean") filters.focusMode = focusMode;
 
@@ -254,6 +257,9 @@ export function applySavedView(sv, view = null, cx = null) {
   setShared(SHARED_KEYS.ACTIVE_SAVED_VIEW_ID, norm.id);
   if (typeof norm.filters.attentionFirst === "boolean") {
     setShared(SHARED_KEYS.ATTENTION_FIRST, norm.filters.attentionFirst);
+  }
+  if (typeof norm.filters.groupBySpace === "boolean") {
+    setShared(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE, norm.filters.groupBySpace);
   }
   if (typeof norm.filters.focusMode === "boolean") {
     setShared(SHARED_KEYS.FOCUS_MODE, norm.filters.focusMode);
@@ -353,6 +359,9 @@ export function savedViewMatchesCurrentState(sv, view = null) {
   if (typeof f.attentionFirst === "boolean" && f.attentionFirst !== Boolean(shared(SHARED_KEYS.ATTENTION_FIRST))) {
     return false;
   }
+  if (typeof f.groupBySpace === "boolean" && f.groupBySpace !== Boolean(shared(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE))) {
+    return false;
+  }
   return true;
 }
 
@@ -434,6 +443,7 @@ export function formatSavedViewSummary(sv) {
   if (f.sidebarScope && f.sidebarScope !== SENTINELS.FILTER_ALL) parts.push(`scope:${f.sidebarScope}`);
   if (f.sidebarSearch) parts.push(`q:${f.sidebarSearch}`);
   if (f.attentionFirst) parts.push("attn");
+  if (f.groupBySpace) parts.push("by-space");
   if (f.focusMode) parts.push("focus");
   if (f.queueFilter && f.queueFilter !== "all") parts.push(`queue:${f.queueFilter}`);
   if (f.boardFilter && f.boardFilter !== "all") parts.push(`board:${f.boardFilter}`);

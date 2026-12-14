@@ -4,6 +4,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
   agents,
+  spaces,
   terminals,
   focused,
   machines,
@@ -62,6 +63,12 @@ import {
   projectFilteredTree,
 } from "./filter_helpers.js";
 import { renderAgentCard } from "./agent_card.js";
+import {
+  getCollapsedSpacesSet,
+  groupSidebarRowsBySpace,
+  isGroupBySpaceEnabled,
+  renderSpaceGroupHeader,
+} from "./space_groups.js";
 
 export { projectFilteredTree };
 
@@ -206,6 +213,7 @@ function renderAgentsSectionHeader(view, t, {
   countLabel,
   hasActiveFilters,
   attentionFirst,
+  groupBySpace,
 }) {
   return h_flex()
     .id("team-agents-section-header")
@@ -309,6 +317,27 @@ function renderAgentsSectionHeader(view, t, {
     .child(
       pill(
         t,
+        "team-group-by-space-toggle",
+        "By space",
+        groupBySpace,
+        (_e, evCx) => {
+          setShared(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE, !groupBySpace);
+          if (evCx && typeof evCx.notify === "function") evCx.notify();
+        },
+        {
+          px: 6,
+          py: 2,
+          textSize: 10,
+          rounded: 4,
+          tooltip: groupBySpace
+            ? "Grouped by Herdr Space; click to show flat team list"
+            : "Group agent and team cards by Herdr Space",
+        },
+      ),
+    )
+    .child(
+      pill(
+        t,
         "team-sort-attention-toggle",
         "Attention first",
         attentionFirst,
@@ -341,7 +370,40 @@ function renderSidebarAgentList(view, t, state, {
   visibleCards,
   handoffIndex,
   handoffNowMs,
+  groupBySpace,
+  spaceGroups,
+  collapsedSpaces,
+  multiMachine,
 }) {
+  const cardCtx = {
+    collapsedLeads,
+    childrenByLeadAddr,
+    filteredKidsByLeadAddr,
+    selectedAgents,
+    selectedCards,
+    visibleCards,
+    view,
+    state,
+    handoffIndex,
+    handoffNowMs,
+  };
+  const listChildren = [];
+  if (groupBySpace && Array.isArray(spaceGroups) && spaceGroups.length > 0) {
+    for (const group of spaceGroups) {
+      const isCollapsed = collapsedSpaces instanceof Set && collapsedSpaces.has(group.key);
+      listChildren.push(renderSpaceGroupHeader(t, group, { collapsed: isCollapsed, multiMachine }));
+      if (!isCollapsed) {
+        for (const row of group.rows) {
+          listChildren.push(renderAgentCard(t, row, cardCtx));
+        }
+      }
+    }
+  } else {
+    for (const row of visibleRows) {
+      listChildren.push(renderAgentCard(t, row, cardCtx));
+    }
+  }
+
   return v_flex()
     .id("team-agent-list")
     .flex_1()
@@ -385,22 +447,41 @@ function renderSidebarAgentList(view, t, state, {
               ),
       ),
     )
-    .children(
-      visibleRows.map((row) =>
-        renderAgentCard(t, row, {
-          collapsedLeads,
-          childrenByLeadAddr,
-          filteredKidsByLeadAddr,
-          selectedAgents,
-          selectedCards,
-          visibleCards,
-          view,
-          state,
-          handoffIndex,
-          handoffNowMs,
-        }),
-      ),
-    );
+    .children(listChildren);
+}
+
+function resolveSidebarSpaceGrouping(visibleRows, machineOptions, { attentionFirst, t }) {
+  const groupBySpace = isGroupBySpaceEnabled();
+  if (!groupBySpace) {
+    return {
+      groupBySpace: false,
+      collapsedSpaces: new Set(),
+      spaceGroups: [],
+      multiMachine: false,
+      orderedVisibleRows: visibleRows,
+    };
+  }
+  const collapsedSpaces = getCollapsedSpacesSet();
+  const spacesList = (typeof spaces === "function" ? spaces() : []) || [];
+  const spaceGroups = groupSidebarRowsBySpace(visibleRows, spacesList, { attentionFirst, t });
+  const distinctMachines = new Set(machineOptions || []);
+  for (const g of spaceGroups) {
+    if (g.machine) distinctMachines.add(g.machine);
+  }
+  const multiMachine = distinctMachines.size > 1;
+  const orderedVisibleRows = spaceGroups.flatMap((g) => (collapsedSpaces.has(g.key) ? [] : g.rows));
+  return { groupBySpace, collapsedSpaces, spaceGroups, multiMachine, orderedVisibleRows };
+}
+
+function resolveSidebarSpawnStatus(state, machineFilter, connectedMachines) {
+  const isDegraded = !state.hubOnline || !state.bdOnline;
+  const selectedSidebarMachine = machineFilter !== SENTINELS.FILTER_ALL ? machineFilter : "";
+  const sidebarMachineOffline = selectedSidebarMachine ? isMachineOffline(selectedSidebarMachine, connectedMachines) : false;
+  const canSpawnFromSidebar = state.hubOnline && !sidebarMachineOffline;
+  const spawnDisabledReason = !state.hubOnline
+    ? (state.offlineReason || "team-hub is offline")
+    : (sidebarMachineOffline ? `Machine ${selectedSidebarMachine} is offline` : "");
+  return { isDegraded, canSpawnFromSidebar, spawnDisabledReason };
 }
 
 function resolveShepherdDotColor(t, shepherdTerm, liveAgents) {
@@ -494,7 +575,8 @@ function prepareSidebarModel(view, cx, t, state) {
   const visibleRows = treeRows.filter(
     (row) => !(row.depth === 1 && row.parentAddress && collapsedLeads.has(row.parentAddress)),
   );
-  const visibleCards = visibleRows.map((r) => r.card);
+  const spaceGrouping = resolveSidebarSpaceGrouping(visibleRows, machineOptions, { attentionFirst, t });
+  const visibleCards = spaceGrouping.orderedVisibleRows.map((r) => r.card);
   const orphanOnlyRows = treeRows.filter((r) => r.card?.isOrphanedLead && r.childCount === 0).length;
   const matchedCount = filteredCards.length + orphanOnlyRows;
   const countLabel = hasActiveFilters ? `${matchedCount}/${allCards.length}` : String(allCards.length);
@@ -502,7 +584,7 @@ function prepareSidebarModel(view, cx, t, state) {
   const selectedAgents = getSelectedAgentsSet();
   const selectedCards = sortedCards.filter((c) => isCardSelected(selectedAgents, c));
   const handoffNowMs = Date.now();
-  const handoffIndex = visibleRows.length > 0 ? fleetIndexes.getHandoffInFlightIndex() : null;
+  const handoffIndex = spaceGrouping.orderedVisibleRows.length > 0 ? fleetIndexes.getHandoffInFlightIndex() : null;
   setAgentOrder(visibleCards.filter((c) => !c.isOrphanedLead).map((c) => c.address));
 
   const attentionItems = fleetIndexes.getAttentionItems(SENTINELS.FILTER_ALL);
@@ -514,13 +596,7 @@ function prepareSidebarModel(view, cx, t, state) {
     ...fleetIndexes.getCounts(SENTINELS.FILTER_ALL),
     liveAgentCount: allCards.length,
   };
-  const isDegraded = !state.hubOnline || !state.bdOnline;
-  const selectedSidebarMachine = machineFilter !== SENTINELS.FILTER_ALL ? machineFilter : "";
-  const sidebarMachineOffline = selectedSidebarMachine ? isMachineOffline(selectedSidebarMachine, connectedMachines) : false;
-  const canSpawnFromSidebar = state.hubOnline && !sidebarMachineOffline;
-  const spawnDisabledReason = !state.hubOnline
-    ? (state.offlineReason || "team-hub is offline")
-    : (sidebarMachineOffline ? `Machine ${selectedSidebarMachine} is offline` : "");
+  const spawnStatus = resolveSidebarSpawnStatus(state, machineFilter, connectedMachines);
 
   return {
     activeView,
@@ -528,6 +604,7 @@ function prepareSidebarModel(view, cx, t, state) {
     statusFilter,
     scopeFilter,
     attentionFirst,
+    ...spaceGrouping,
     sortedCards,
     shepherdTerm,
     shepherdDotColor,
@@ -549,9 +626,7 @@ function prepareSidebarModel(view, cx, t, state) {
     handoffNowMs,
     handoffIndex,
     counts,
-    isDegraded,
-    canSpawnFromSidebar,
-    spawnDisabledReason,
+    ...spawnStatus,
   };
 }
 
@@ -633,6 +708,7 @@ export function renderSidebar(view, cx, t, state) {
         countLabel: m.countLabel,
         hasActiveFilters: m.hasActiveFilters,
         attentionFirst: m.attentionFirst,
+        groupBySpace: m.groupBySpace,
       }),
     )
     .child(
@@ -648,6 +724,10 @@ export function renderSidebar(view, cx, t, state) {
         visibleCards: m.visibleCards,
         handoffIndex: m.handoffIndex,
         handoffNowMs: m.handoffNowMs,
+        groupBySpace: m.groupBySpace,
+        spaceGroups: m.spaceGroups,
+        collapsedSpaces: m.collapsedSpaces,
+        multiMachine: m.multiMachine,
       }),
     );
 }

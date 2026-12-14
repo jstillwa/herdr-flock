@@ -207,6 +207,12 @@
       "command": "team.attention-window",
       "group": "Team",
       "words": "attention counter floating window snooze badge"
+    },
+    {
+      "title": "Team: Toggle Group by Space",
+      "command": "team.group-by-space",
+      "group": "Team",
+      "words": "group space sidebar spaces organize"
     }
   ]
 }
