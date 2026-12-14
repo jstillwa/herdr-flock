@@ -9,7 +9,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from herdr_team.agents import VALID_HARNESSES, VALID_THINKING_LEVELS, AgentProfile
+from herdr_team._runtime_fingerprint import effective_runtime_settings
+from herdr_team.agents import VALID_HARNESSES, VALID_THINKING_LEVELS, AgentProfile, resolve_capability_policy
 from herdr_team.commands._common import CliError
 from herdr_team.handoffs import format_bead_current_state
 from herdr_team.herdr import HcRunner, HerdrError, hc_exec, hc_get
@@ -271,3 +272,51 @@ def apply_spawn_runtime_overrides(
         thinking=eff_thinking,
         extra_args=eff_extra,
     )
+
+
+def _build_role_labels(
+    ctx: Any,
+    run_id: str,
+    *,
+    enforce_groups: bool = False,
+) -> dict[str, str]:
+    runtime = effective_runtime_settings(ctx.profile)
+    labels: dict[str, str] = {
+        "team.run": run_id,
+        "team.agent": ctx.profile.slug,
+        "team.harness": runtime["harness"],
+        "team.model": runtime["model"],
+        "team.bypass": "1" if runtime["bypass_permissions"] else "0",
+    }
+    if runtime["thinking"]:
+        labels["team.thinking"] = runtime["thinking"]
+    if ctx.profile.role:
+        labels["team.role"] = ctx.profile.role
+    if ctx.bead_id:
+        labels["team.bead"] = ctx.bead_id
+    if ctx.is_lead:
+        labels["team.lead"] = "1"
+        labels["team.persistent"] = "1"
+    elif ctx.is_persistent:
+        labels["team.persistent"] = "1"
+    else:
+        labels["team.temp"] = "1"
+    if ctx.effective_parent:
+        labels["team.parent"] = ctx.effective_parent
+    if ctx.project:
+        labels["team.project"] = ctx.project
+    if ctx.title:
+        labels["team.title"] = ctx.title
+    elif not ctx.bead_id and ctx.profile.display_name and ctx.profile.display_name != ctx.profile.slug:
+        labels["team.title"] = ctx.profile.display_name
+    policy = resolve_capability_policy(ctx.profile.groups)
+    if policy["restricted"]:
+        labels["team.groups"] = ",".join(policy["group_names"]) or "none"
+        labels["team.enforce_groups"] = "1" if enforce_groups else "0"
+        if enforce_groups and not policy["edit"]:
+            labels["team.readonly"] = "1"
+        if policy["edit_file_regex"]:
+            labels["team.edit_regex"] = policy["edit_file_regex"]
+    elif enforce_groups:
+        labels["team.enforce_groups"] = "1"
+    return labels

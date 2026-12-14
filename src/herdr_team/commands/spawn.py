@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from herdr_team._herdr_space_adopt import resolve_herdr_space_labels
 from herdr_team._runtime_fingerprint import (
     effective_runtime_settings,
     strip_bypass_and_sandbox_args,
@@ -36,6 +37,7 @@ from herdr_team.commands._common import (
 from herdr_team.commands._spawn_prompt import (
     _build_agent_state_prompt_sections,
     _build_bead_state_prompt_section,
+    _build_role_labels,
     _check_not_recursive_temp,
     _format_env_header,
     _format_herdr_runtime_override,
@@ -183,54 +185,6 @@ def _assemble_spawn_sections(ctx: _SpawnCtx, extra_sections: list[str] | None) -
     eff.extend(_build_agent_state_prompt_sections(ctx.hub_client, ctx.profile.slug, ctx.project))
     eff.append(_format_state_instructions(ctx.profile.slug, ctx.project))
     return eff
-
-
-def _build_role_labels(
-    ctx: _SpawnCtx,
-    run_id: str,
-    *,
-    enforce_groups: bool = False,
-) -> dict[str, str]:
-    runtime = effective_runtime_settings(ctx.profile)
-    labels: dict[str, str] = {
-        "team.run": run_id,
-        "team.agent": ctx.profile.slug,
-        "team.harness": runtime["harness"],
-        "team.model": runtime["model"],
-        "team.bypass": "1" if runtime["bypass_permissions"] else "0",
-    }
-    if runtime["thinking"]:
-        labels["team.thinking"] = runtime["thinking"]
-    if ctx.profile.role:
-        labels["team.role"] = ctx.profile.role
-    if ctx.bead_id:
-        labels["team.bead"] = ctx.bead_id
-    if ctx.is_lead:
-        labels["team.lead"] = "1"
-        labels["team.persistent"] = "1"
-    elif ctx.is_persistent:
-        labels["team.persistent"] = "1"
-    else:
-        labels["team.temp"] = "1"
-    if ctx.effective_parent:
-        labels["team.parent"] = ctx.effective_parent
-    if ctx.project:
-        labels["team.project"] = ctx.project
-    if ctx.title:
-        labels["team.title"] = ctx.title
-    elif not ctx.bead_id and ctx.profile.display_name and ctx.profile.display_name != ctx.profile.slug:
-        labels["team.title"] = ctx.profile.display_name
-    policy = resolve_capability_policy(ctx.profile.groups)
-    if policy["restricted"]:
-        labels["team.groups"] = ",".join(policy["group_names"]) or "none"
-        labels["team.enforce_groups"] = "1" if enforce_groups else "0"
-        if enforce_groups and not policy["edit"]:
-            labels["team.readonly"] = "1"
-        if policy["edit_file_regex"]:
-            labels["team.edit_regex"] = policy["edit_file_regex"]
-    elif enforce_groups:
-        labels["team.enforce_groups"] = "1"
-    return labels
 
 
 def _ensure_harness_trust(ctx: _SpawnCtx, worktree_path: str | None) -> None:
@@ -558,13 +512,24 @@ def _provision_and_launch_spawn(
             label_added = True
 
         argv = _build_spawn_launch_argv(ctx, preflight, run_id, target_cwd, wt)
+        labels = _build_role_labels(ctx, run_id, enforce_groups=preflight.enforce_groups)
+        labels.update(
+            resolve_herdr_space_labels(
+                is_lead=ctx.is_lead,
+                effective_parent=ctx.effective_parent,
+                repo_path=ctx.repo_path,
+                target_cwd=target_cwd,
+                hc_on=ctx.hc_on,
+                hc_runner=req.hc_runner,
+            )
+        )
         hc_run_attempted = True
         run_res = hc_run(
             argv,
             name=term_name,
             cwd=target_cwd,
             on=ctx.hc_on,
-            labels=_build_role_labels(ctx, run_id, enforce_groups=preflight.enforce_groups),
+            labels=labels,
             bg=True,
             outlive_parent=True,
             no_parent=True,
