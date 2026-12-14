@@ -52,6 +52,11 @@ def _execute_reconcile(
     )
 
 
+def _snapshot_etag(ctx: HubContext, request: Request) -> str:
+    ctx.ensure_build_stamp_revision(str(getattr(request.app, "version", "") or ""))
+    return f'"rev-{ctx.store.revision}"'
+
+
 def build_router(ctx: HubContext) -> APIRouter:
     router = APIRouter()
 
@@ -60,6 +65,7 @@ def build_router(ctx: HubContext) -> APIRouter:
         return {
             "status": "ok",
             "version": str(getattr(request.app, "version", "") or ""),
+            "git_sha": ctx.hub_git_sha,
             "api_version": HUB_API_VERSION,
             "features": ctx.features(),
             "identity_version": IDENTITY_VERSION,
@@ -79,12 +85,12 @@ def build_router(ctx: HubContext) -> APIRouter:
         entries: list[Any] | None = None
         file_teams: dict[str, dict[str, Any]] | None = None
         if if_none_match and bd_fresh:
-            fast_etag = f'"rev-{ctx.store.revision}"'
+            fast_etag = _snapshot_etag(ctx, request)
             if _etag_matches(if_none_match, fast_etag):
                 if ctx.has_watched_roster_dirs():
                     with ctx.snapshot_lock:
                         entries, file_teams = ctx.read_roster_and_sync_revision()
-                    fast_etag = f'"rev-{ctx.store.revision}"'
+                    fast_etag = _snapshot_etag(ctx, request)
                 if _etag_matches(if_none_match, fast_etag):
                     return Response(status_code=304, headers={"ETag": fast_etag, "Cache-Control": "no-cache"})
 
@@ -95,7 +101,7 @@ def build_router(ctx: HubContext) -> APIRouter:
         with ctx.activity_lock:
             if bd_ok:
                 ctx.sync_bd_snapshot_and_revision(beads, ready_ids)
-            etag = f'"rev-{ctx.store.revision}"'
+            etag = _snapshot_etag(ctx, request)
             if _etag_matches(if_none_match, etag):
                 return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
             activity_items = {k: dict(v) for k, v in ctx.activity_cache.items()}
@@ -133,6 +139,8 @@ def build_router(ctx: HubContext) -> APIRouter:
             "identity_version": IDENTITY_VERSION,
             "hub_machine": ctx.hub_machine,
             "hub_display_name": ctx.hub_display_name,
+            "hub_version": str(getattr(request.app, "version", "") or ""),
+            "hub_git_sha": ctx.hub_git_sha,
             "capabilities": ctx.capabilities(),
             "runs": runs,
             "leases": snap["leases"],
@@ -159,6 +167,7 @@ def build_router(ctx: HubContext) -> APIRouter:
             "run_events": snap.get("run_events", []),
             "settings": ctx.settings_payload(snapshot=snap),
             "activity": activity_items,
+            "updates": ctx.updates_payload(),
         }
         return JSONResponse(
             status_code=200,

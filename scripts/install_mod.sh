@@ -112,6 +112,9 @@ install_one_mod() {
     find "${dest_mod}/icons" -mindepth 1 -type d -empty -delete
   fi
 
+  # Remove stale install-meta.json from prior tarball/upgrade installs.
+  rm -f -- "${dest_mod}/install-meta.json"
+
   # Copy main.js LAST so hot-reload loads a complete mod tree.
   if [[ -f "${src_mod}/main.js" ]]; then
     atomic_copy "${src_mod}/main.js" "${dest_mod}/main.js"

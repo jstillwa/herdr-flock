@@ -151,6 +151,8 @@ def test_snapshot_etag_304_monotonic_mutations_and_hub_client(tmp_path: Path) ->
         "identity_version",
         "hub_machine",
         "hub_display_name",
+        "hub_version",
+        "hub_git_sha",
         "capabilities",
         "runs",
         "leases",
@@ -177,6 +179,7 @@ def test_snapshot_etag_304_monotonic_mutations_and_hub_client(tmp_path: Path) ->
         "run_events",
         "settings",
         "activity",
+        "updates",
     }
 
     with _asgi_client(app) as client:

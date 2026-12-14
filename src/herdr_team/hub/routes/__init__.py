@@ -22,6 +22,7 @@ from herdr_team.hub.routes import (
     settings,
     snapshot,
     teams,
+    updates,
     webhooks,
 )
 
@@ -41,6 +42,7 @@ ROUTE_BUILDERS: tuple[Callable[[HubContext], APIRouter], ...] = (
     agents.build_router,
     teams.build_router,
     runbooks.build_router,
+    updates.build_router,
 )
 
 __all__ = ["ROUTE_BUILDERS"]

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from herdr_team import __version__
+from herdr_team._install_meta import read_install_meta
 from herdr_team.core import HUB_API_VERSION
 
 
@@ -74,6 +75,7 @@ def _check_mod(
         "manifest": str(manifest_path),
         "ok": False,
         "version": "",
+        "git_sha": read_install_meta(resolved_dir).get("git_sha", "").strip(),
         "hub_api_version": None,
     }
     if not manifest_path.is_file():

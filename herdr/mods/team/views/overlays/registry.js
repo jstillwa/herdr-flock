@@ -89,6 +89,11 @@ import {
   initMoveAgentOverlayState,
   renderMoveAgentOverlay,
 } from "./move_agent.js";
+import {
+  initUpgradeOverlayState,
+  mountUpgradeOverlay,
+  renderUpgradeOverlay,
+} from "./upgrade.js";
 
 const OVERLAY_REGISTRY = {
   "create-temp": {
@@ -210,6 +215,11 @@ const OVERLAY_REGISTRY = {
     init: initMoveAgentOverlayState,
     render: renderMoveAgentOverlay,
   },
+  upgrade: {
+    init: initUpgradeOverlayState,
+    onMount: mountUpgradeOverlay,
+    render: renderUpgradeOverlay,
+  },
 };
 
 export function initOverlayState(kind, p, cx, view) {
@@ -224,8 +234,9 @@ export function mountOverlay(view, p, cx, makeSleepFn) {
   const kind = p?.overlayKind || p?.modal || "";
   const entry = OVERLAY_REGISTRY[kind];
   if (entry && typeof entry.onMount === "function") {
-    entry.onMount(view, p, cx, makeSleepFn);
+    return entry.onMount(view, p, cx, makeSleepFn) || null;
   }
+  return null;
 }
 
 export function renderOverlay(view, cx, t, state) {

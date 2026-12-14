@@ -1,6 +1,6 @@
 // Data client for the Herdr Team mod (sync engine + re-exports).
 
-import { home, readTextFile, checking } from "herdr";
+import { home, appHome, readTextFile, checking } from "herdr";
 import { expandHome, defaultConfig, parseConfigToml } from "./toml.js";
 import {
   buildIdentityContext,
@@ -135,9 +135,14 @@ export class TeamClient {
       launchFailures: [],
       hubSettings: null,
       hubApiVersion: null,
+      hubVersion: "",
+      hubGitSha: "",
       hubFeatures: null,
       hubIdentityVersion: null,
       hubCapabilities: [],
+      localModMeta: null,
+      updates: null,
+      upgradeProbe: null,
       identityContext: null,
       identityStatus: "pending",
       identityError: "",
@@ -165,6 +170,7 @@ export class TeamClient {
         repos: { ...(this.config.repos || {}) },
         shepherd: { ...(this.config.shepherd || defaultConfig().shepherd) },
         summary: { ...(this.config.summary || defaultConfig().summary) },
+        upgrade: { ...(this.config.upgrade || defaultConfig().upgrade) },
       },
     };
     return projectOptimisticState(this, raw);
@@ -295,14 +301,36 @@ export class TeamClient {
     const sumKeyFile = String(sumCfg.api_key_file || "").trim();
     const sumKeyEnv = String(sumCfg.api_key_env || "").trim();
     const sumAuthProvider = String(sumCfg.auth_provider || "").trim();
-    const [bdTok, hubTok, sumKeyRaw, authJsonRaw] = await Promise.all([
+    const modDir = `${appHome()}/mods/team`;
+    const [bdTok, hubTok, sumKeyRaw, authJsonRaw, modJsonRaw, installMetaRaw] = await Promise.all([
       readTextFile(expandHome(this.config.bd_token_file)).catch(() => null),
       readTextFile(expandHome(this.config.hub_token_file)).catch(() => null),
       sumKeyFile ? readTextFile(expandHome(sumKeyFile)).catch(() => null) : Promise.resolve(null),
       (!sumKeyFile && !sumKeyEnv && sumAuthProvider)
         ? readTextFile(expandHome("~/.pi/agent/auth.json")).catch(() => null)
         : Promise.resolve(null),
+      readTextFile(`${modDir}/mod.json`).catch(() => null),
+      readTextFile(`${modDir}/install-meta.json`).catch(() => null),
     ]);
+    const modJson = parseJsonSafe(modJsonRaw);
+    const installMeta = parseJsonSafe(installMetaRaw);
+    const manifestVer = modJson && typeof modJson === "object" ? String(modJson.version || "").trim() : "";
+    const installVer = installMeta && typeof installMeta === "object" ? String(installMeta.version || "").trim() : "";
+    const installStale = Boolean(manifestVer && installVer && installVer !== manifestVer);
+    const prevCliVer = String(this.state.localModMeta?.cli_version || "").trim();
+    const mergedMeta = {};
+    if (installMeta && typeof installMeta === "object") {
+      if (installStale) {
+        if (installMeta.cli_version) mergedMeta.cli_version = String(installMeta.cli_version).trim();
+      } else {
+        Object.assign(mergedMeta, installMeta);
+      }
+    }
+    const finalVer = (installStale ? manifestVer : String(mergedMeta.version || manifestVer || "")).trim();
+    if (finalVer) mergedMeta.version = finalVer;
+    if (!mergedMeta.cli_version && prevCliVer) mergedMeta.cli_version = prevCliVer;
+    if (mergedMeta.git_sha && !mergedMeta.short_sha) mergedMeta.short_sha = String(mergedMeta.git_sha).slice(0, 7);
+    this.state.localModMeta = Object.keys(mergedMeta).length > 0 ? mergedMeta : null;
     this.bdToken = (bdTok || "").trim();
     this.hubToken = (hubTok || "").trim();
     this.state.bdTokenLoaded = Boolean(this.bdToken);

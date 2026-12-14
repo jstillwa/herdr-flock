@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -220,19 +221,32 @@ def default_hc_runner(
         ) from exc
 
 
+def _runner_accepts_timeout(run_fn: HcRunner) -> bool:
+    if run_fn is default_hc_runner:
+        return True
+    try:
+        params = inspect.signature(run_fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "timeout" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+
+
 def _invoke_hc_runner(
     runner: HcRunner | None,
     cmd: list[str],
     *,
     input_text: str | None = None,
     cwd: str | None = None,
+    timeout: float | None = None,
 ) -> Any:
     run_fn = runner or default_hc_runner
     try:
+        if timeout is not None and _runner_accepts_timeout(run_fn):
+            return run_fn(cmd, input_text=input_text, cwd=cwd, timeout=timeout)
         return run_fn(cmd, input_text=input_text, cwd=cwd)
     except subprocess.TimeoutExpired as exc:
         raise HerdrError(
-            format_timeout_error(exc, cmd=cmd),
+            format_timeout_error(exc, cmd=cmd, timeout=timeout),
             returncode=124,
             kind="timeout",
             stderr=str(exc),
@@ -370,6 +384,7 @@ def hc_exec(
     input_text: str | None = None,
     *,
     runner: HcRunner | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run one non-terminal program locally or on a remote machine via `hc exec`."""
     if not argv:
@@ -385,7 +400,7 @@ def hc_exec(
     cmd.append("--")
     cmd.extend(argv)
 
-    return _invoke_hc_runner(runner, cmd, input_text=input_text, cwd=None)
+    return _invoke_hc_runner(runner, cmd, input_text=input_text, cwd=None, timeout=timeout)
 
 
 # Windows refuses to spawn a process whose command line exceeds 32767 characters
@@ -455,6 +470,7 @@ def hc_exec_python_script(
     *,
     input_text: str | None = None,
     runner: HcRunner | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a generated Python program locally or remotely without putting it in argv.
 
@@ -469,6 +485,7 @@ def hc_exec_python_script(
         on=on,
         input_text=framed,
         runner=runner,
+        timeout=timeout,
     )
     if _is_missing_python3_result(proc):
         return hc_exec(
@@ -476,6 +493,7 @@ def hc_exec_python_script(
             on=on,
             input_text=framed,
             runner=runner,
+            timeout=timeout,
         )
     return proc
 

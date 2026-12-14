@@ -52,6 +52,7 @@ import { initAgentEditorState } from "./views/agent_editor.js";
 import { initStudioState } from "./views/agents_studio/index.js";
 import { initConfigState } from "./views/config/index.js";
 import { initTimelineState } from "./views/timeline/index.js";
+import { UPGRADE_OVERLAY_SPEC, openUpgradeOverlay } from "./views/helpers/updates.js";
 
 export { makeSleepFn, maybeAutoReconcileLocal, maybeDrainLocalQueue, maybeProbeRecentLaunches, scheduleInspectPrompt };
 
@@ -202,6 +203,7 @@ const OVERLAY_COMMAND_SPECS = {
   omnibar: { width: 640, height: 480 },
   "saved-views": { width: 560, height: 480 },
   "escalation-rules": { width: 620, height: 620 },
+  upgrade: UPGRADE_OVERLAY_SPEC,
 };
 
 function handleSidebarBatchSteerCommand(view) {
@@ -364,9 +366,14 @@ export function handleSidebarCommand(cmd, view = null, cx = null) {
     openOverlay({ mod: "team", kind: "dialog", width: meta.width, height: meta.height, props: { role: "overlay", overlayKind: meta.overlayKind, machine, ...meta.extra } });
     return;
   }
-  const simpleOv = OVERLAY_COMMAND_SPECS[cmd === "save-view" ? "saved-views" : cmd];
+  if (cmd === "upgrade" || cmd === "team.upgrade") {
+    openUpgradeOverlay();
+    return;
+  }
+  const normOvCmd = cmd === "save-view" ? "saved-views" : cmd;
+  const simpleOv = OVERLAY_COMMAND_SPECS[normOvCmd];
   if (simpleOv) {
-    openOverlay({ mod: "team", kind: "dialog", width: simpleOv.width, height: simpleOv.height, props: { role: "overlay", overlayKind: cmd === "save-view" ? "saved-views" : cmd } });
+    openOverlay({ mod: "team", kind: "dialog", width: simpleOv.width, height: simpleOv.height, props: { role: "overlay", overlayKind: normOvCmd } });
     return;
   }
   if (cmd === "saved-view-1" || cmd === "saved-view-2" || cmd === "saved-view-3") {

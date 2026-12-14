@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import subprocess
@@ -12,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from herdr_team._config_upgrade import DEFAULT_UPGRADE_REPO, validate_github_repo_slug
 from herdr_team.activity import probe_terminals_activity
 from herdr_team.config import RUNTIME_SETTINGS_SCHEMA, BoolSettingSpec, JsonObjectSettingSpec
 from herdr_team.core import HUB_API_VERSION
@@ -36,6 +38,7 @@ from herdr_team.identity import (
     validate_snapshot_envelope,
 )
 from herdr_team.terminals import TerminalIndex
+from herdr_team.updates import empty_updates_payload, fetch_github_updates, load_updates_cache
 
 logger = logging.getLogger("herdr_team.hub_server")
 
@@ -74,6 +77,7 @@ DEFAULT_HUB_FEATURES: tuple[str, ...] = (
     "runbooks",
     "run_events",
     "message_retarget",
+    "updates",
 )
 
 
@@ -98,6 +102,11 @@ class HubContext:
     cmd_runner: Any = None
     merge_runner: Callable[..., dict[str, Any]] | None = None
     hub_display_name: str = ""
+    hub_version: str = ""
+    hub_git_sha: str = ""
+    updates_repo: str = DEFAULT_UPGRADE_REPO
+    updates_interval_hours: int = 6
+    updates_fetcher: Callable[..., dict[str, Any]] | None = None
     identity_context: IdentityContext | None = None
     strict_identity: bool = False
     discover_identity: bool = False
@@ -112,6 +121,10 @@ class HubContext:
     )
     activity_lock: threading.Lock = field(default_factory=threading.Lock)
     snapshot_lock: threading.Lock = field(default_factory=threading.Lock)
+    _updates_cache: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    _updates_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _updates_refresh_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _last_build_stamp: str = field(default="", init=False, repr=False)
     _terminals_by_machine: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict, init=False, repr=False)
     has_terminal_snapshot: bool = field(default=False, init=False, repr=False)
     _last_bd_snapshot: tuple[list[dict[str, Any]], set[str]] = field(
@@ -146,6 +159,9 @@ class HubContext:
         if self.identity_context is not None:
             self._last_identity_refresh_at = time.monotonic()
             self._last_identity_runner = self.hc_runner
+        self.updates_repo = validate_github_repo_slug(self.updates_repo)
+        self._last_build_stamp = f"{self.hub_version}|{self.hub_git_sha}"
+        self._updates_cache = load_updates_cache(self.updates_cache_path(), self.updates_repo)
 
     def close(self) -> None:
         """Run registered resource cleanup callbacks (watchers, file descriptors)."""
@@ -676,6 +692,84 @@ class HubContext:
             "bd_url": getattr(self.bd_client, "base_url", ""),
             "db_path": str(self.db_path),
         }
+
+    def ensure_build_stamp_revision(self, app_version: str) -> None:
+        """Bump store revision if the running hub version or git SHA changed."""
+        stamp = f"{app_version}|{self.hub_git_sha}"
+        if stamp == self._last_build_stamp:
+            return
+        prev = self._last_build_stamp
+        self._last_build_stamp = stamp
+        if prev and not self.store.is_closed:
+            self.store.bump_revision()
+
+    def updates_cache_path(self) -> Path:
+        return Path(self.db_path).parent / "update-cache.json"
+
+    @staticmethod
+    def _normalize_updates(repo: str, raw: Mapping[str, Any] | None) -> dict[str, Any]:
+        out = empty_updates_payload(repo)
+        if not isinstance(raw, Mapping):
+            return out
+        for key in ("repo", "checked_at", "releases_etag", "main_etag", "unreleased_changelog", "last_error"):
+            if key in raw:
+                out[key] = str(raw.get(key) or "")
+        if not out["repo"]:
+            out["repo"] = repo
+        releases = raw.get("releases")
+        if isinstance(releases, list):
+            out["releases"] = [dict(item) for item in releases if isinstance(item, Mapping)]
+        main_obj = raw.get("main")
+        if isinstance(main_obj, Mapping):
+            main_copy = dict(main_obj)
+            commits = main_copy.get("commits")
+            if isinstance(commits, list):
+                main_copy["commits"] = [dict(c) for c in commits if isinstance(c, Mapping)]
+            out["main"] = main_copy
+        return out
+
+    @staticmethod
+    def _updates_signature(payload: Mapping[str, Any]) -> tuple[str, str, str]:
+        releases = payload.get("releases")
+        latest_tag = ""
+        if isinstance(releases, list) and releases and isinstance(releases[0], Mapping):
+            latest_tag = str(releases[0].get("tag_name") or "").strip()
+        main_obj = payload.get("main")
+        main_sha = str(main_obj.get("sha") or "").strip() if isinstance(main_obj, Mapping) else ""
+        last_error = str(payload.get("last_error") or "").strip()
+        return latest_tag, main_sha, last_error
+
+    def updates_payload(self) -> dict[str, Any]:
+        """Return a thread-safe copy of the cached GitHub updates payload."""
+        with self._updates_lock:
+            return copy.deepcopy(self._updates_cache)
+
+    def refresh_updates(self, force: bool = False) -> dict[str, Any]:
+        """Refresh cached GitHub updates and bump revision when tag, SHA, or error changes."""
+        fetcher = self.updates_fetcher or fetch_github_updates
+        cache_path = self.updates_cache_path()
+        with self._updates_refresh_lock:
+            try:
+                fetched = fetcher(
+                    repo=self.updates_repo,
+                    cache_path=cache_path,
+                    force=bool(force),
+                    interval_hours=self.updates_interval_hours,
+                )
+                normalized = self._normalize_updates(self.updates_repo, fetched)
+            except Exception as exc:
+                logger.debug("Updates refresh failed: %s", exc)
+                with self._updates_lock:
+                    normalized = copy.deepcopy(self._updates_cache)
+                normalized["last_error"] = str(exc)
+
+            with self._updates_lock:
+                changed = self._updates_signature(normalized) != self._updates_signature(self._updates_cache)
+                self._updates_cache = normalized
+                result = copy.deepcopy(normalized)
+            if changed and not self.store.is_closed:
+                self.store.bump_revision()
+            return result
 
 
 __all__ = ["DEFAULT_HUB_FEATURES", "HUB_API_VERSION", "HubContext"]

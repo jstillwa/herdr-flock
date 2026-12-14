@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from herdr_team._config_upgrade import DEFAULT_UPGRADE_REPO
 from herdr_team.agents import VALID_HARNESSES
 from herdr_team.beads import BeadsHttpClient
 from herdr_team.commands._common import (
@@ -26,12 +27,14 @@ from herdr_team.config import (
     ShepherdConfig,
     SummaryConfig,
     TeamConfig,
+    UpgradeConfig,
     config_to_dict,
     load_config,
     save_config,
     shepherd_to_dict,
     validate_shepherd_config,
     validate_summary_config,
+    validate_upgrade_config,
 )
 from herdr_team.herdr import HcRunner, hc_machine_ls
 from herdr_team.hub_client import HubClient, HubError
@@ -107,6 +110,13 @@ def _format_config_show(data: dict[str, Any]) -> str:
         lines.append(f"  api_key_status = {summary.get('api_key_status', 'unconfigured')}")
         lines.append(f"  max_turns = {summary.get('max_turns', 3)}")
         lines.append(f"  timeout_sec = {summary.get('timeout_sec', 25)}")
+    upgrade = data.get("upgrade") or {}
+    if upgrade:
+        lines.append("upgrade:")
+        lines.append(f"  channel = {upgrade.get('channel', 'releases')}")
+        lines.append(f"  repo = {upgrade.get('repo', DEFAULT_UPGRADE_REPO)}")
+        lines.append(f"  auto_check = {upgrade.get('auto_check', True)}")
+        lines.append(f"  check_interval_hours = {upgrade.get('check_interval_hours', 6)}")
     return "\n".join(lines)
 
 
@@ -208,6 +218,21 @@ def _summary_from_args(args: argparse.Namespace, base: SummaryConfig) -> Summary
             ),
             max_turns=(args.summary_max_turns if args.summary_max_turns is not None else base.max_turns),
             timeout_sec=(args.summary_timeout_sec if args.summary_timeout_sec is not None else base.timeout_sec),
+        )
+    )
+
+
+def _upgrade_from_args(args: argparse.Namespace, base: UpgradeConfig) -> UpgradeConfig:
+    return validate_upgrade_config(
+        UpgradeConfig(
+            channel=args.upgrade_channel if args.upgrade_channel is not None else base.channel,
+            repo=args.upgrade_repo if args.upgrade_repo is not None else base.repo,
+            auto_check=args.upgrade_auto_check if args.upgrade_auto_check is not None else base.auto_check,
+            check_interval_hours=(
+                args.upgrade_check_interval_hours
+                if args.upgrade_check_interval_hours is not None
+                else base.check_interval_hours
+            ),
         )
     )
 
@@ -363,6 +388,7 @@ def _cmd_config_set(args: argparse.Namespace, ctx: CliContext) -> int:
     shepherd_changed, new_shepherd = _shepherd_from_args(args, eff_cfg.shepherd)
 
     new_summary = _summary_from_args(args, eff_cfg.summary)
+    new_upgrade = _upgrade_from_args(args, eff_cfg.upgrade)
 
     updated_cfg = replace(
         eff_cfg,
@@ -417,6 +443,7 @@ def _cmd_config_set(args: argparse.Namespace, ctx: CliContext) -> int:
         ),
         shepherd=new_shepherd,
         summary=new_summary,
+        upgrade=new_upgrade,
     )
     saved_path = save_config(updated_cfg, path=ctx.config_path)
 
@@ -661,6 +688,10 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_cfg_set.add_argument("--summary-auth-provider", default=None)
     p_cfg_set.add_argument("--summary-max-turns", type=int, default=None)
     p_cfg_set.add_argument("--summary-timeout-sec", type=int, default=None)
+    p_cfg_set.add_argument("--upgrade-channel", choices=["releases", "main"], default=None)
+    p_cfg_set.add_argument("--upgrade-repo", default=None)
+    p_cfg_set.add_argument("--upgrade-auto-check", action=argparse.BooleanOptionalAction, default=None)
+    p_cfg_set.add_argument("--upgrade-check-interval-hours", type=int, default=None)
     p_cfg_set.add_argument("--sync-hub", action="store_true")
     p_cfg_set.add_argument("--json", action="store_true")
     p_cfg_set.set_defaults(func=_cmd_config_set)

@@ -164,6 +164,12 @@ class HubClient:
     def get_snapshot(self) -> dict[str, Any]:
         return self._request("GET", "/snapshot")
 
+    def get_updates(self) -> dict[str, Any]:
+        return self._request("GET", "/updates")
+
+    def check_updates(self, *, force: bool = False) -> dict[str, Any]:
+        return self._request("POST", "/updates/check", json_body={"force": bool(force)})
+
     def get_activity(self) -> dict[str, Any]:
         return self._request("GET", "/activity")
 

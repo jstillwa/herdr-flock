@@ -29,6 +29,7 @@ from herdr_team.commands import (
     stop,
     summary,
     teams,
+    upgrade,
     webhooks,
 )
 
@@ -52,6 +53,7 @@ COMMAND_MODULES = (
     beads,
     config,
     doctor,
+    upgrade,
     inbox,
     shepherd,
     models,

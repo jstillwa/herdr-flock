@@ -5,6 +5,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { run, setShared, openOverlay } from "herdr";
 import { SHARED_KEYS, SENTINELS } from "../../constants.js";
 import { iconPath, summonShepherd, isShepherdBusy, openRoomView, openShellsView } from "../helpers.js";
+import { computeUpdateBannerState, openUpgradeOverlay } from "../helpers/updates.js";
 
 const NAV_VIEWS = [
   { id: "room", label: "Room", icon: "room", tooltip: "Room: live terminal, composer, and bead/agent drawer" },
@@ -36,6 +37,7 @@ function badgeForView(id, counts, state) {
 }
 
 export function renderSidebarHeader(view, t, state, { topPad = 10, leftPad = 12, isDegraded = false, fillHeight = false } = {}) {
+  const updateBanner = computeUpdateBannerState(state, state?.config || view?.client?.config, undefined, { includeChangelog: false });
   const base = fillHeight
     ? h_flex().id("team-sidebar-header").size_full().pl(leftPad).pr(12).bg(t.chrome).text_color(t.foreground)
     : h_flex().id("team-sidebar-header").flex_none().pt(topPad).pb(6).pl(leftPad).pr(12);
@@ -53,6 +55,29 @@ export function renderSidebarHeader(view, t, state, { topPad = 10, leftPad = 12,
         .tooltip(isDegraded ? (state.offlineReason || "Hub or Beads offline") : "Connected to team-hub and bd serve"),
     )
     .child(div().flex_1().truncate().text_size(13.5).font_semibold().child("Herdr Team"))
+    .when(updateBanner.available && !updateBanner.skipped, (el) =>
+      el.child(
+        h_flex()
+          .id("team-sidebar-upgrade")
+          .h(20)
+          .px(6)
+          .flex_none()
+          .items_center()
+          .rounded(10)
+          .border_1()
+          .border_color(`${t.accent}66`)
+          .bg(`${t.accent}22`)
+          .text_size(10)
+          .font_semibold()
+          .text_color(t.accent)
+          .cursor_pointer()
+          .hover((s) => s.bg(`${t.accent}33`))
+          .tooltip(`Open Upgrade dialog and changelog (${updateBanner.label} available)`)
+          .on_mouse_down("left", (_e, evCx) => evCx.stop_propagation())
+          .on_click(() => openUpgradeOverlay())
+          .child(updateBanner.badgeText),
+      ),
+    )
     .child(
       div()
         .id("team-sidebar-omnibar")

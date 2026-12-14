@@ -213,6 +213,12 @@
       "command": "team.group-by-space",
       "group": "Team",
       "words": "group space sidebar spaces organize"
+    },
+    {
+      "title": "Team: Check & Upgrade",
+      "command": "team.upgrade",
+      "group": "Team",
+      "words": "upgrade update release changelog version check"
     }
   ]
 }

@@ -1,0 +1,1197 @@
+"""CLI integration tests for `team upgrade` (check, status, client, server, --all) and `team doctor` git SHAs."""
+
+from __future__ import annotations
+
+import io
+import json
+import sqlite3
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from herdr_team import __version__, cli
+from herdr_team.config import TeamConfig
+from herdr_team.hub.context import HUB_API_VERSION
+from herdr_team.hub_client import HubClient
+from herdr_team.hub_server import create_app
+from herdr_team.identity import IDENTITY_VERSION
+from tests._asgi import SyncASGITransport
+from tests._hc_fixtures import RealisticHcRunner
+
+HUB_TOKEN = "test-upgrade-hub-token-9999"
+
+
+def _make_release_tarball_bytes(version: str = "0.3.0") -> bytes:
+    """Build an in-memory `.tar.gz` matching GitHub's repo archive layout."""
+    buf = io.BytesIO()
+    prefix = f"herdr-flock-{version}"
+    files = {
+        f"{prefix}/pyproject.toml": (f'[project]\nname = "herdr-team"\nversion = "{version}"\n'),
+        f"{prefix}/src/herdr_team/__init__.py": f'__version__ = "{version}"\n',
+        f"{prefix}/herdr/mods/team/mod.json": json.dumps(
+            {"name": "team", "version": version, "hub_api_version": HUB_API_VERSION, "place": "none"}
+        ),
+        f"{prefix}/herdr/mods/team/main.js": f"// team main {version}\n",
+        f"{prefix}/herdr/mods/team/client.js": "// client\n",
+        f"{prefix}/herdr/layouts/team.json": json.dumps({"name": "team", "link_handlers": []}) + "\n",
+        f"{prefix}/herdr/layouts/team.svg": "<svg>team</svg>\n",
+    }
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel, content in files.items():
+            raw = content.encode("utf-8")
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(raw)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(raw))
+    return buf.getvalue()
+
+
+def _make_fake_repo_checkout(root: Path, *, version: str = "0.3.0") -> Path:
+    (root / ".git").mkdir(parents=True, exist_ok=True)
+    (root / "pyproject.toml").write_text(f'[project]\nname = "herdr-team"\nversion = "{version}"\n', encoding="utf-8")
+    mod_dir = root / "herdr" / "mods" / "team"
+    mod_dir.mkdir(parents=True, exist_ok=True)
+    (mod_dir / "mod.json").write_text(
+        json.dumps({"name": "team", "version": version, "hub_api_version": HUB_API_VERSION, "place": "none"}),
+        encoding="utf-8",
+    )
+    (mod_dir / "main.js").write_text(f"// synced main {version}\n", encoding="utf-8")
+    layouts_dir = root / "herdr" / "layouts"
+    layouts_dir.mkdir(parents=True, exist_ok=True)
+    (layouts_dir / "team.json").write_text('{"name":"team","link_handlers":[]}\n', encoding="utf-8")
+    (layouts_dir / "team.svg").write_text("<svg>team</svg>\n", encoding="utf-8")
+    return root
+
+
+def _sample_cached_updates(*, tag: str = "v0.3.0", main_sha: str = "bbbb2223333444455556666") -> dict[str, Any]:
+    return {
+        "repo": "jstillwa/herdr-flock",
+        "checked_at": "2026-12-14T12:00:00+00:00",
+        "releases_etag": '"rel-etag-1"',
+        "main_etag": '"main-etag-1"',
+        "releases": [
+            {
+                "tag_name": tag,
+                "name": tag,
+                "body": f"- Release {tag}",
+                "published_at": "2026-12-14T00:00:00Z",
+                "html_url": f"https://github.com/jstillwa/herdr-flock/releases/tag/{tag}",
+                "tarball_url": f"https://github.com/jstillwa/herdr-flock/archive/refs/tags/{tag}.tar.gz",
+            }
+        ],
+        "main": {
+            "sha": main_sha,
+            "short_sha": main_sha[:7],
+            "message": "feat: upgrade support",
+            "date": "2026-12-14T10:00:00Z",
+            "html_url": f"https://github.com/jstillwa/herdr-flock/commit/{main_sha}",
+            "commits": [
+                {
+                    "sha": main_sha,
+                    "short_sha": main_sha[:7],
+                    "message": "feat: upgrade support",
+                    "author": "Dev",
+                    "date": "2026-12-14T10:00:00Z",
+                },
+            ],
+        },
+        "unreleased_changelog": "- Added team upgrade command",
+        "last_error": "",
+    }
+
+
+def _install_fake_local_mod(
+    herdr_home: Path,
+    *,
+    version: str = "0.2.0",
+    git_sha: str = "aaaa111",
+    tag: str = "v0.2.0",
+) -> Path:
+    mod_dir = herdr_home / "mods" / "team"
+    mod_dir.mkdir(parents=True, exist_ok=True)
+    (mod_dir / "mod.json").write_text(
+        json.dumps({"name": "team", "version": version, "hub_api_version": HUB_API_VERSION, "place": "none"}),
+        encoding="utf-8",
+    )
+    (mod_dir / "main.js").write_text(f"// existing mod {version}\n", encoding="utf-8")
+    (mod_dir / "install-meta.json").write_text(
+        json.dumps(
+            {
+                "version": version,
+                "git_sha": git_sha,
+                "channel": "releases",
+                "tag": tag,
+                "source": "tarball",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return mod_dir
+
+
+def _patch_upgrade_symbols(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cli_info: dict[str, Any] | None = None,
+    cached_updates: dict[str, Any] | None = None,
+    tarball_bytes: bytes | None = None,
+) -> dict[str, Any]:
+    """Patch public update/install-meta/HTTP seams cleanly without touching real network."""
+    import herdr_team._install_meta as install_meta_mod
+    import herdr_team.commands.upgrade as upgrade_mod
+    import herdr_team.updates as updates_mod
+
+    recorded: dict[str, Any] = {"fetch_calls": [], "download_urls": []}
+
+    if cli_info is not None:
+
+        def fake_detect_cli(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return dict(cli_info)
+
+        monkeypatch.setattr(install_meta_mod, "detect_local_cli_install", fake_detect_cli)
+        if hasattr(upgrade_mod, "detect_local_cli_install"):
+            monkeypatch.setattr(upgrade_mod, "detect_local_cli_install", fake_detect_cli)
+
+    if cached_updates is not None:
+
+        def fake_fetch(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            recorded["fetch_calls"].append({"args": args, "kwargs": dict(kwargs)})
+            return dict(cached_updates)
+
+        monkeypatch.setattr(updates_mod, "fetch_github_updates", fake_fetch)
+        if hasattr(upgrade_mod, "fetch_github_updates"):
+            monkeypatch.setattr(upgrade_mod, "fetch_github_updates", fake_fetch)
+
+    if tarball_bytes is not None:
+
+        class _FakeUrlopenResp(io.BytesIO):
+            status = 200
+
+            def __enter__(self) -> _FakeUrlopenResp:
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                self.close()
+
+        import urllib.request
+
+        def fake_urlopen(req: Any, *_args: Any, **_kwargs: Any) -> _FakeUrlopenResp:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            recorded["download_urls"].append(url)
+            return _FakeUrlopenResp(tarball_bytes)
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+        real_httpx_client = httpx.Client
+
+        def fake_httpx_client(*args: Any, **kwargs: Any) -> httpx.Client:
+            if kwargs.get("transport") is not None:
+                return real_httpx_client(*args, **kwargs)
+
+            def _handler(request: httpx.Request) -> httpx.Response:
+                recorded["download_urls"].append(str(request.url))
+                return httpx.Response(200, content=tarball_bytes)
+
+            kwargs["transport"] = httpx.MockTransport(_handler)
+            return real_httpx_client(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, "Client", fake_httpx_client)
+        monkeypatch.setattr(
+            httpx,
+            "get",
+            lambda url, *a, **kw: (
+                recorded["download_urls"].append(str(url)) or httpx.Response(200, content=tarball_bytes)
+            ),
+        )
+
+    return recorded
+
+
+def _make_mock_hub_client(
+    *,
+    version: str = "0.2.0",
+    git_sha: str = "aaaa111",
+    health_ok: bool = True,
+    offline: bool = False,
+    cached_updates: dict[str, Any] | None = None,
+) -> tuple[HubClient, list[dict[str, Any]]]:
+    requests_log: list[dict[str, Any]] = []
+    updates_payload = cached_updates if cached_updates is not None else _sample_cached_updates()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body: Any = None
+        if request.content:
+            try:
+                body = json.loads(request.content.decode("utf-8"))
+            except ValueError:
+                body = request.content.decode("utf-8", errors="replace")
+        requests_log.append({"method": request.method, "path": request.url.path, "body": body})
+        if offline:
+            raise httpx.ConnectError("connection refused")
+        if request.url.path == "/healthz":
+            if not health_ok:
+                return httpx.Response(503, json={"detail": "service unavailable"})
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "version": version,
+                    "git_sha": git_sha,
+                    "api_version": HUB_API_VERSION,
+                    "identity_version": IDENTITY_VERSION,
+                    "features": ["snapshot", "updates"],
+                },
+            )
+        if request.url.path in ("/updates", "/updates/check"):
+            return httpx.Response(
+                200,
+                json={
+                    "hub_version": version,
+                    "hub_git_sha": git_sha,
+                    "updates": updates_payload,
+                },
+            )
+        return httpx.Response(200, json={})
+
+    client = HubClient("http://198.51.100.10:8421", HUB_TOKEN, transport=httpx.MockTransport(_handler))
+    return client, requests_log
+
+
+def _make_macos_unsupported_hc_runner(machine: str = "mac-hub") -> RealisticHcRunner:
+    hc = RealisticHcRunner(
+        machines=[{"id": f"{machine}-core", "name": machine, "state": "connected"}],
+        core_id="local-core-1",
+        core_name="laptop",
+    )
+
+    def _macos_exec(argv: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        inner = argv[argv.index("--") + 1 :] if "--" in argv else list(argv)
+        joined = " ".join(inner)
+        if inner == ["uname", "-s"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="Darwin\n", stderr="")
+        if "systemctl" in joined:
+            return subprocess.CompletedProcess(argv, 127, stdout="", stderr="systemctl: command not found")
+        if "python" in joined and input_text:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps({"os": "Darwin", "layout": "unsupported"}),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unsupported")
+
+    hc.exec_handler = _macos_exec
+    return hc
+
+
+def test_upgrade_check_cli_json_canonical_contract_force_and_non_systemd_support(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    herdr_home = tmp_path / "herdr-home"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("HERDR_APP_HOME", str(herdr_home))
+    _install_fake_local_mod(herdr_home, version="0.2.0", git_sha="aaaa111")
+
+    sample = _sample_cached_updates(tag="v0.3.0", main_sha="bbbb2223333444455556666")
+    recorded = _patch_upgrade_symbols(
+        monkeypatch,
+        cli_info={
+            "mode": "uv_tool",
+            "repo_root": "",
+            "version": "0.2.0",
+            "git_sha": "aaaa111",
+            "dirty": False,
+            "branch": "",
+        },
+        cached_updates=sample,
+    )
+    hc_systemd, _ = _make_systemd_hub_hc_runner(healthy_after_restart=True)
+    hub, hub_requests = _make_mock_hub_client(version="0.2.0", git_sha="aaaa111", cached_updates=sample)
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        rc = cli.main(["upgrade", "check", "--json"], cfg=cfg, hub_client=hub, hc_runner=hc_systemd)
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+
+        # Full canonical `team upgrade check --json` payload assertions
+        assert out["ok"] is True
+        assert out["channel"] == "releases"
+        assert out["update_available"] is True
+        assert out["target_id"] == "v0.3.0"
+        assert isinstance(out["target_label"], str) and out["target_label"]
+        assert out["client_behind"] is True
+        assert out["mod_behind"] is True
+        assert out["cli_behind"] is True
+        assert out["hub_behind"] is True
+        assert out["skew_only"] is False
+        assert out["skipped"] is False
+        assert isinstance(out["checked_at"], str) and out["checked_at"]
+        assert isinstance(out["releases"], list) and len(out["releases"]) == 1
+        assert isinstance(out["main"], dict) and out["main"]["short_sha"] == "bbbb222"
+        assert isinstance(out["unreleased_changelog"], str)
+        assert isinstance(out["changelog"], list) and len(out["changelog"]) == 1
+
+        client_info = out["client"]
+        assert client_info["mode"] == "uv_tool"
+        assert client_info["repo_root"] == ""
+        assert client_info["mod_version"] == "0.2.0"
+        assert client_info["cli_version"] == "0.2.0"
+        assert client_info["dirty"] is False
+        assert client_info["behind"] is True
+        assert set(client_info.keys()) >= {
+            "mode",
+            "repo_root",
+            "version",
+            "mod_version",
+            "cli_version",
+            "git_sha",
+            "short_sha",
+            "dirty",
+            "branch",
+            "behind",
+        }
+
+        server_info = out["server"]
+        assert server_info["version"] == "0.2.0"
+        assert server_info["git_sha"] == "aaaa111"
+        assert server_info["short_sha"] == "aaaa111"
+        assert server_info["behind"] is True
+        assert server_info["reachable"] is True
+        assert server_info["machine"] == "dev-box-01"
+
+        hub_support = out["hub_support"]
+        assert set(hub_support.keys()) >= {"supported", "mode", "reason", "manual_steps"}
+        assert isinstance(hub_support["supported"], bool)
+        assert isinstance(hub_support["manual_steps"], list)
+
+        # --force --channel main MUST propagate force=True either to POST /updates/check or fetch_github_updates
+        hub_requests.clear()
+        recorded["fetch_calls"].clear()
+        rc_main = cli.main(
+            ["upgrade", "check", "--force", "--channel", "main", "--json"],
+            cfg=cfg,
+            hub_client=hub,
+            hc_runner=hc_systemd,
+        )
+        assert rc_main == 0
+        out_main = json.loads(capsys.readouterr().out)
+        assert out_main["channel"] == "main"
+        assert out_main["target_id"] == "bbbb222"
+        assert isinstance(out_main["changelog"], list) and len(out_main["changelog"]) >= 1
+        assert out_main["changelog"][0]["short_sha"] == "bbbb222"
+
+        hub_forced = any(
+            req["method"] == "POST"
+            and req["path"] == "/updates/check"
+            and isinstance(req["body"], dict)
+            and req["body"].get("force") is True
+            for req in hub_requests
+        )
+        local_forced = any(call["kwargs"].get("force") is True for call in recorded["fetch_calls"])
+        assert hub_forced or local_forced, (
+            f"Expected --force to trigger POST /updates/check {{force: true}} or fetch_github_updates(force=True); "
+            f"hub_requests={hub_requests!r}, fetch_calls={recorded['fetch_calls']!r}"
+        )
+
+        # Non-systemd hub check MUST report hub_support.supported is False with non-empty manual_steps
+        hc_mac = _make_macos_unsupported_hc_runner("mac-hub")
+        cfg_mac = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="mac-hub")
+        rc_mac = cli.main(["upgrade", "check", "--json"], cfg=cfg_mac, hub_client=hub, hc_runner=hc_mac)
+        assert rc_mac == 0
+        out_mac = json.loads(capsys.readouterr().out)
+        assert out_mac["hub_support"]["supported"] is False
+        assert isinstance(out_mac["hub_support"]["manual_steps"], list)
+        assert len(out_mac["hub_support"]["manual_steps"]) > 0
+    finally:
+        hub.close()
+
+
+def test_upgrade_check_offline_hub_falls_back_to_direct_github_fetch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    herdr_home = tmp_path / "herdr-home"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("HERDR_APP_HOME", str(herdr_home))
+    _install_fake_local_mod(herdr_home, version="0.2.0", git_sha="aaaa111")
+
+    recorded = _patch_upgrade_symbols(
+        monkeypatch,
+        cli_info={
+            "mode": "uv_tool",
+            "repo_root": "",
+            "version": "0.2.0",
+            "git_sha": "aaaa111",
+            "dirty": False,
+            "branch": "",
+        },
+        cached_updates=_sample_cached_updates(tag="v0.3.0"),
+    )
+    offline_hub, _ = _make_mock_hub_client(offline=True)
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        rc = cli.main(["upgrade", "check", "--json"], cfg=cfg, hub_client=offline_hub)
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is True
+        assert out["server"]["reachable"] is False
+        assert out["target_id"] == "v0.3.0"
+        assert out["client_behind"] is True
+        assert len(recorded["fetch_calls"]) >= 1
+    finally:
+        offline_hub.close()
+
+
+def test_upgrade_dry_run_makes_no_mutations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    herdr_home = tmp_path / "herdr-home"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("HERDR_APP_HOME", str(herdr_home))
+    mod_dir = _install_fake_local_mod(herdr_home, version="0.2.0")
+
+    repo_dir = _make_fake_repo_checkout(tmp_path / "repo", version="0.3.0")
+    _patch_upgrade_symbols(
+        monkeypatch,
+        cli_info={
+            "mode": "editable_git",
+            "repo_root": str(repo_dir),
+            "version": "0.2.0",
+            "git_sha": "aaaa111",
+            "dirty": False,
+            "branch": "main",
+        },
+        cached_updates=_sample_cached_updates(tag="v0.3.0"),
+    )
+
+    cmd_calls: list[list[str]] = []
+
+    def fake_cmd(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        cmd_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    hub, _ = _make_mock_hub_client()
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        rc = cli.main(
+            ["upgrade", "--client", "--dry-run", "--ref", "v0.3.0", "--json"],
+            cfg=cfg,
+            hub_client=hub,
+            cmd_runner=fake_cmd,
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out.get("dry_run") is True
+        assert not any("merge" in argv or "install" in argv for argv in cmd_calls)
+        assert (mod_dir / "main.js").read_text(encoding="utf-8") == "// existing mod 0.2.0\n"
+    finally:
+        hub.close()
+
+
+def test_upgrade_client_editable_git_dirty_checkout_aborts_and_touches_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    herdr_home = tmp_path / "herdr-home"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("HERDR_APP_HOME", str(herdr_home))
+    mod_dir = _install_fake_local_mod(herdr_home, version="0.2.0")
+
+    repo_dir = _make_fake_repo_checkout(tmp_path / "dirty-repo", version="0.3.0")
+    _patch_upgrade_symbols(
+        monkeypatch,
+        cli_info={
+            "mode": "editable_git",
+            "repo_root": str(repo_dir),
+            "version": "0.2.0",
+            "git_sha": "aaaa111",
+            "dirty": True,
+            "branch": "main",
+        },
+        cached_updates=_sample_cached_updates(tag="v0.3.0"),
+    )
+
+    cmd_calls: list[list[str]] = []
+
+    def fake_cmd(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        cmd_calls.append(list(argv))
+        if "status" in argv and "--porcelain" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=" M src/herdr_team/cli.py\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    hub, _ = _make_mock_hub_client()
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        rc = cli.main(
+            ["upgrade", "--client", "--ref", "v0.3.0", "--json"],
+            cfg=cfg,
+            hub_client=hub,
+            cmd_runner=fake_cmd,
+        )
+        assert rc != 0
+        out = json.loads(capsys.readouterr().out)
+        assert out.get("error") == "dirty_checkout"
+        assert not any("merge" in argv for argv in cmd_calls)
+        assert not any(argv and argv[0] == "uv" for argv in cmd_calls)
+        assert (mod_dir / "main.js").read_text(encoding="utf-8") == "// existing mod 0.2.0\n"
+    finally:
+        hub.close()
+
+
+def test_upgrade_client_editable_git_clean_skips_uv_syncs_mods_and_restarts_drain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    home_dir = tmp_path / "home"
+    drain_unit = home_dir / ".config" / "systemd" / "user" / "herdr-team-drain.service"
+    drain_unit.parent.mkdir(parents=True)
+    drain_unit.write_text("[Unit]\nDescription=Herdr Team Drain\n", encoding="utf-8")
+
+    herdr_home = tmp_path / "herdr-home"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("HERDR_APP_HOME", str(herdr_home))
+    _install_fake_local_mod(herdr_home, version="0.2.0")
+
+    repo_dir = _make_fake_repo_checkout(tmp_path / "clean-repo", version="0.3.0")
+    _patch_upgrade_symbols(
+        monkeypatch,
+        cli_info={
+            "mode": "editable_git",
+            "repo_root": str(repo_dir),
+            "version": "0.2.0",
+            "git_sha": "aaaa111",
+            "dirty": False,
+            "branch": "main",
+        },
+        cached_updates=_sample_cached_updates(tag="v0.3.0", main_sha="bbbb22233334444"),
+    )
+
+    cmd_calls: list[list[str]] = []
+
+    def fake_cmd(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        cmd_calls.append(list(argv))
+        joined = " ".join(argv)
+        if "git" in argv[0] and "status" in joined and "--porcelain" in joined:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if "git" in argv[0] and "diff" in joined and "--name-only" in joined:
+            return subprocess.CompletedProcess(argv, 0, stdout="herdr/mods/team/main.js\n", stderr="")
+        if "git" in argv[0] and "rev-parse" in joined and "HEAD" in joined:
+            return subprocess.CompletedProcess(argv, 0, stdout="bbbb22233334444\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    hub, _ = _make_mock_hub_client()
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        rc = cli.main(
+            ["upgrade", "--client", "--channel", "main", "--json"],
+            cfg=cfg,
+            hub_client=hub,
+            cmd_runner=fake_cmd,
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is True
+
+        joined_calls = [" ".join(c) for c in cmd_calls]
+        assert any("git" in c and "fetch" in c for c in joined_calls), joined_calls
+        assert any("git" in c and "merge" in c and "--ff-only" in c for c in joined_calls), joined_calls
+        assert not any("uv" in c and "tool" in c and "install" in c for c in joined_calls), joined_calls
+        assert (herdr_home / "mods" / "team" / "main.js").read_text(encoding="utf-8") == "// synced main 0.3.0\n"
+        assert any("drain" in c for c in joined_calls), joined_calls
+    finally:
+        hub.close()
+
+
+def test_upgrade_client_standalone_extracts_tarball_runs_uv_and_stamps_meta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    herdr_home = tmp_path / "herdr-home"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("HERDR_APP_HOME", str(herdr_home))
+    _install_fake_local_mod(herdr_home, version="0.2.0")
+
+    tar_bytes = _make_release_tarball_bytes(version="0.3.0")
+    _patch_upgrade_symbols(
+        monkeypatch,
+        cli_info={
+            "mode": "uv_tool",
+            "repo_root": "",
+            "version": "0.2.0",
+            "git_sha": "aaaa111",
+            "dirty": False,
+            "branch": "",
+        },
+        cached_updates=_sample_cached_updates(tag="v0.3.0"),
+        tarball_bytes=tar_bytes,
+    )
+
+    cmd_calls: list[list[str]] = []
+
+    def fake_cmd(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        cmd_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    hub, _ = _make_mock_hub_client()
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        rc = cli.main(
+            ["upgrade", "--client", "--ref", "v0.3.0", "--json"],
+            cfg=cfg,
+            hub_client=hub,
+            cmd_runner=fake_cmd,
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is True
+
+        joined_calls = [" ".join(c) for c in cmd_calls]
+        assert any("uv" in c and "tool" in c and "install" in c for c in joined_calls), joined_calls
+        assert (herdr_home / "mods" / "team" / "main.js").read_text(encoding="utf-8") == "// team main 0.3.0\n"
+        meta_path = herdr_home / "mods" / "team" / "install-meta.json"
+        assert meta_path.is_file()
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert meta["version"] == "0.3.0"
+        assert meta["tag"] == "v0.3.0"
+    finally:
+        hub.close()
+
+
+def test_upgrade_client_windows_handoff_spawns_powershell_and_status_reads_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    herdr_home = tmp_path / "herdr-home"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("USERPROFILE", str(home_dir))
+    monkeypatch.setenv("LOCALAPPDATA", str(home_dir / "AppData" / "Local"))
+    monkeypatch.setenv("HERDR_APP_HOME", str(herdr_home))
+    _install_fake_local_mod(herdr_home, version="0.2.0")
+
+    tar_bytes = _make_release_tarball_bytes(version="0.3.0")
+    _patch_upgrade_symbols(
+        monkeypatch,
+        cli_info={
+            "mode": "uv_tool",
+            "repo_root": "",
+            "version": "0.2.0",
+            "git_sha": "aaaa111",
+            "dirty": False,
+            "branch": "",
+        },
+        cached_updates=_sample_cached_updates(tag="v0.3.0"),
+        tarball_bytes=tar_bytes,
+    )
+
+    spawned: list[dict[str, Any]] = []
+
+    class _FakePopen:
+        def __init__(self, argv: list[str], **kwargs: Any) -> None:
+            self.pid = 42424
+            spawned.append({"argv": list(argv), "kwargs": dict(kwargs)})
+
+    monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+
+    def fake_cmd(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    hub, _ = _make_mock_hub_client()
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        rc = cli.main(
+            ["upgrade", "--client", "--ref", "v0.3.0", "--json"],
+            cfg=cfg,
+            hub_client=hub,
+            cmd_runner=fake_cmd,
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out.get("handed_off") is True
+        status_file_raw = out.get("status_file")
+        assert isinstance(status_file_raw, str) and status_file_raw
+        assert len(spawned) >= 1
+
+        spawn_argv = [str(x) for x in spawned[0]["argv"]]
+        ps_argv = " ".join(spawn_argv).lower()
+        assert "powershell" in ps_argv or "pwsh" in ps_argv
+
+        # Assert detached process creation flags
+        spawn_kwargs = spawned[0]["kwargs"]
+        creationflags = int(spawn_kwargs.get("creationflags") or 0)
+        start_new_session = bool(spawn_kwargs.get("start_new_session"))
+        assert creationflags > 0 or start_new_session, f"Expected detached process flags, got {spawn_kwargs!r}"
+
+        # Assert the generated .ps1 script exists on disk
+        ps1_args = [arg for arg in spawn_argv if arg.lower().endswith(".ps1")]
+        assert len(ps1_args) >= 1, f"Expected a .ps1 script path in {spawn_argv!r}"
+        assert Path(ps1_args[0]).is_file(), f"Generated PowerShell helper missing: {ps1_args[0]}"
+
+        # Verify initial status file if created, then overwrite with canonical completed schema
+        status_path = Path(status_file_raw)
+        if status_path.is_file():
+            initial_status = json.loads(status_path.read_text(encoding="utf-8"))
+            assert isinstance(initial_status, dict)
+            assert initial_status.get("status") in ("running", "completed", "failed")
+        else:
+            status_path.parent.mkdir(parents=True, exist_ok=True)
+
+        completed_payload = {
+            "status": "completed",
+            "ok": True,
+            "target": "v0.3.0",
+            "steps": [{"name": "install_cli", "ok": True}],
+            "error": "",
+        }
+        status_path.write_text(json.dumps(completed_payload), encoding="utf-8")
+
+        rc_status = cli.main(["upgrade", "status", "--json"], cfg=cfg, hub_client=hub)
+        assert rc_status == 0
+        status_out = json.loads(capsys.readouterr().out)
+        assert status_out["status"] == "completed"
+        assert status_out["ok"] is True
+        assert status_out["target"] == "v0.3.0"
+        assert status_out["steps"] == [{"name": "install_cli", "ok": True}]
+        assert status_out["error"] == ""
+        assert status_out["status_file"] == status_file_raw
+    finally:
+        hub.close()
+
+
+def _make_systemd_hub_hc_runner(*, healthy_after_restart: bool = True) -> tuple[RealisticHcRunner, list[str]]:
+    """Build a RealisticHcRunner simulating a Linux systemd_src hub on dev-box-01."""
+    hc = RealisticHcRunner(
+        machines=[{"id": "dev-box-01-core", "name": "dev-box-01", "state": "connected"}],
+        core_id="local-core-1",
+        core_name="laptop",
+    )
+    remote_ops: list[str] = []
+
+    def _exec_handler(argv: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        inner = argv[argv.index("--") + 1 :] if "--" in argv else list(argv)
+        joined = " ".join(inner)
+        payload_text = f"{joined}\n{input_text or ''}"
+        remote_ops.append(payload_text)
+
+        if inner == ["uname", "-s"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="Linux\n", stderr="")
+        if "systemctl" in joined and ("show" in joined or "cat" in joined or "status" in joined):
+            unit_info = (
+                "LoadState=loaded\n"
+                "ActiveState=active\n"
+                "WorkingDirectory=/srv/herdr-flock\n"
+                "ExecStart=/srv/herdr-flock/.venv/bin/team-hub\n"
+                "FragmentPath=/home/remote/.config/systemd/user/herdr-team-hub.service\n"
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout=unit_info, stderr="")
+        if "healthz" in payload_text and not healthy_after_restart:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="healthz failed: 503")
+        if "python" in joined and input_text:
+            if "detect" in payload_text.lower() or "systemd" in payload_text.lower():
+                if (
+                    "rollback" in payload_text.lower()
+                    or "swap" in payload_text.lower()
+                    or "backup" in payload_text.lower()
+                ):
+                    if not healthy_after_restart:
+                        return subprocess.CompletedProcess(
+                            argv,
+                            1,
+                            stdout=json.dumps(
+                                {
+                                    "ok": False,
+                                    "error": "healthz_failed",
+                                    "rolled_back": True,
+                                    "rollback": {"ok": True, "restored": "/srv/herdr-flock.prev"},
+                                }
+                            ),
+                            stderr="post-restart /healthz failed; rolled back",
+                        )
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "ok": True,
+                                "layout": "systemd_src",
+                                "backed_up_db": "/home/remote/.local/state/herdr-team/hub.db.bak",
+                                "cold_import_ok": True,
+                                "restarted": True,
+                                "healthz_ok": True,
+                            }
+                        ),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "os": "Linux",
+                            "layout": "systemd_src",
+                            "unit": "herdr-team-hub.service",
+                            "src_dir": "/srv/herdr-flock",
+                            "venv_dir": "/srv/herdr-flock/.venv",
+                            "db_path": "/home/remote/.local/state/herdr-team/hub.db",
+                        }
+                    ),
+                    stderr="",
+                )
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+    hc.exec_handler = _exec_handler
+    return hc, remote_ops
+
+
+def test_upgrade_server_linux_systemd_hub_succeeds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home_dir))
+    _patch_upgrade_symbols(
+        monkeypatch,
+        cached_updates=_sample_cached_updates(tag="v0.3.0"),
+        tarball_bytes=_make_release_tarball_bytes(version="0.3.0"),
+    )
+
+    hc, remote_ops = _make_systemd_hub_hc_runner(healthy_after_restart=True)
+    hub, _ = _make_mock_hub_client(version="0.3.0", git_sha="bbbb222", health_ok=True)
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        rc = cli.main(
+            ["upgrade", "--server", "--ref", "v0.3.0", "--json"],
+            cfg=cfg,
+            hub_client=hub,
+            hc_runner=hc,
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out.get("ok") is True
+        assert any("--on" in call and "dev-box-01" in call for call in hc.calls)
+        assert len(remote_ops) >= 1
+    finally:
+        hub.close()
+
+
+def test_upgrade_server_rolls_back_when_healthz_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home_dir))
+    _patch_upgrade_symbols(
+        monkeypatch,
+        cached_updates=_sample_cached_updates(tag="v0.3.0"),
+        tarball_bytes=_make_release_tarball_bytes(version="0.3.0"),
+    )
+
+    hc, _remote_ops = _make_systemd_hub_hc_runner(healthy_after_restart=False)
+    hub, _ = _make_mock_hub_client(version="0.2.0", git_sha="aaaa111", health_ok=False)
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        rc = cli.main(
+            ["upgrade", "--server", "--ref", "v0.3.0", "--json"],
+            cfg=cfg,
+            hub_client=hub,
+            hc_runner=hc,
+        )
+        assert rc != 0
+        out = json.loads(capsys.readouterr().out)
+        assert out.get("ok") is False
+        dumped = json.dumps(out).lower()
+        assert "rollback" in dumped or "rolled_back" in dumped
+    finally:
+        hub.close()
+
+
+def test_upgrade_server_unsupported_non_systemd_hub_returns_manual_steps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home_dir))
+    _patch_upgrade_symbols(
+        monkeypatch,
+        cached_updates=_sample_cached_updates(tag="v0.3.0"),
+    )
+
+    hc = _make_macos_unsupported_hc_runner("mac-hub")
+    hub, _ = _make_mock_hub_client()
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="mac-hub")
+    try:
+        rc = cli.main(
+            ["upgrade", "--server", "--ref", "v0.3.0", "--json"],
+            cfg=cfg,
+            hub_client=hub,
+            hc_runner=hc,
+        )
+        assert rc != 0
+        out = json.loads(capsys.readouterr().out)
+        assert out.get("error") == "unsupported_hub_layout" or out.get("layout") == "unsupported_hub_layout"
+        manual_steps = out.get("manual_steps")
+        assert isinstance(manual_steps, list) and len(manual_steps) > 0
+    finally:
+        hub.close()
+
+
+def test_upgrade_all_runs_server_first_and_aborts_before_client_on_server_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    herdr_home = tmp_path / "herdr-home"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("HERDR_APP_HOME", str(herdr_home))
+    mod_dir = _install_fake_local_mod(herdr_home, version="0.2.0")
+
+    repo_dir = _make_fake_repo_checkout(tmp_path / "repo", version="0.3.0")
+    _patch_upgrade_symbols(
+        monkeypatch,
+        cli_info={
+            "mode": "editable_git",
+            "repo_root": str(repo_dir),
+            "version": "0.2.0",
+            "git_sha": "aaaa111",
+            "dirty": False,
+            "branch": "main",
+        },
+        cached_updates=_sample_cached_updates(tag="v0.3.0"),
+        tarball_bytes=_make_release_tarball_bytes(version="0.3.0"),
+    )
+
+    # Server fails healthz -> rollback & fail
+    hc, _ = _make_systemd_hub_hc_runner(healthy_after_restart=False)
+    hub, _ = _make_mock_hub_client(version="0.2.0", git_sha="aaaa111", health_ok=False)
+    client_cmd_calls: list[list[str]] = []
+
+    def tracking_cmd(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        client_cmd_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        rc = cli.main(
+            ["upgrade", "--all", "--ref", "v0.3.0", "--json"],
+            cfg=cfg,
+            hub_client=hub,
+            hc_runner=hc,
+            cmd_runner=tracking_cmd,
+        )
+        assert rc != 0
+        out = json.loads(capsys.readouterr().out)
+        assert out.get("ok") is False
+        # Client upgrade MUST NOT have executed after server failure!
+        assert not any("merge" in argv or "fetch" in argv or (argv and argv[0] == "uv") for argv in client_cmd_calls)
+        assert (mod_dir / "main.js").read_text(encoding="utf-8") == "// existing mod 0.2.0\n"
+    finally:
+        hub.close()
+
+
+def _setup_local_hub_swap_fixture(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Create real SQLite hub.db, live_dir (v1), staged_dir (v2), and fake venv python path."""
+    db_path = tmp_path / "state" / "hub.db"
+    db_path.parent.mkdir(parents=True)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE runs (id TEXT PRIMARY KEY, status TEXT NOT NULL)")
+        conn.execute("INSERT INTO runs (id, status) VALUES ('run-1', 'running')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    live_dir = tmp_path / "herdr-flock"
+    (live_dir / "src" / "herdr_team").mkdir(parents=True)
+    (live_dir / "src" / "herdr_team" / "__init__.py").write_text('__version__ = "0.2.0"\n', encoding="utf-8")
+    (live_dir / "MARKER").write_text("v1-live\n", encoding="utf-8")
+
+    staged_dir = tmp_path / "staged-v2"
+    (staged_dir / "src" / "herdr_team").mkdir(parents=True)
+    (staged_dir / "src" / "herdr_team" / "__init__.py").write_text('__version__ = "0.3.0"\n', encoding="utf-8")
+    (staged_dir / "MARKER").write_text("v2-staged\n", encoding="utf-8")
+
+    venv_python = tmp_path / ".venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    return live_dir, staged_dir, db_path, venv_python
+
+
+def test_execute_systemd_hub_swap_real_sqlite_backup_atomic_swap_and_prev_retention(tmp_path: Path) -> None:
+    from herdr_team._upgrade_server import execute_systemd_hub_swap
+
+    live_dir, staged_dir, db_path, venv_python = _setup_local_hub_swap_fixture(tmp_path)
+    cmd_calls: list[list[str]] = []
+
+    def fake_cmd(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        cmd_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+    res = execute_systemd_hub_swap(
+        live_dir,
+        staged_dir,
+        db_path=db_path,
+        venv_python=venv_python,
+        unit_name="herdr-team-hub.service",
+        cmd_runner=fake_cmd,
+        health_check=lambda: True,
+    )
+    assert res["ok"] is True
+    assert res.get("rolled_back") is False
+
+    # (a) SQLite .backup() produced a real, readable SQLite backup copy with intact rows
+    backup_db = Path(str(res["backup_db"]))
+    assert backup_db.is_file()
+    bconn = sqlite3.connect(str(backup_db))
+    try:
+        rows = bconn.execute("SELECT id, status FROM runs").fetchall()
+    finally:
+        bconn.close()
+    assert rows == [("run-1", "running")]
+
+    # (c) Atomic swap replaced live_dir with staged v2 and retained .prev-* sibling with v1
+    assert (live_dir / "MARKER").read_text(encoding="utf-8") == "v2-staged\n"
+    prev_dirs = [p for p in tmp_path.iterdir() if p.is_dir() and p.name.startswith(f"{live_dir.name}.prev")]
+    assert len(prev_dirs) == 1
+    assert (prev_dirs[0] / "MARKER").read_text(encoding="utf-8") == "v1-live\n"
+    assert any("systemctl" in " ".join(c) and "restart" in " ".join(c) for c in cmd_calls)
+
+
+def test_execute_systemd_hub_swap_cold_import_failure_aborts_before_swap(tmp_path: Path) -> None:
+    from herdr_team._upgrade_server import execute_systemd_hub_swap
+
+    live_dir, staged_dir, db_path, venv_python = _setup_local_hub_swap_fixture(tmp_path)
+    cmd_calls: list[list[str]] = []
+
+    def failing_cold_import(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        cmd_calls.append(list(argv))
+        if str(venv_python) in argv[0] or "python" in argv[0]:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="ImportError: broken wheel")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    res = execute_systemd_hub_swap(
+        live_dir,
+        staged_dir,
+        db_path=db_path,
+        venv_python=venv_python,
+        unit_name="herdr-team-hub.service",
+        cmd_runner=failing_cold_import,
+        health_check=lambda: True,
+    )
+    assert res["ok"] is False
+    # (b) Live tree MUST remain completely untouched and systemctl restart MUST NOT run
+    assert (live_dir / "MARKER").read_text(encoding="utf-8") == "v1-live\n"
+    assert not any("systemctl" in " ".join(c) and "restart" in " ".join(c) for c in cmd_calls)
+
+
+def test_execute_systemd_hub_swap_healthz_failure_restores_prev_and_restarts(tmp_path: Path) -> None:
+    from herdr_team._upgrade_server import execute_systemd_hub_swap
+
+    live_dir, staged_dir, db_path, venv_python = _setup_local_hub_swap_fixture(tmp_path)
+    restart_calls: list[list[str]] = []
+
+    def fake_cmd(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(argv)
+        if "systemctl" in joined and "restart" in joined:
+            restart_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    res = execute_systemd_hub_swap(
+        live_dir,
+        staged_dir,
+        db_path=db_path,
+        venv_python=venv_python,
+        unit_name="herdr-team-hub.service",
+        cmd_runner=fake_cmd,
+        health_check=lambda: False,
+    )
+    assert res["ok"] is False
+    assert res.get("rolled_back") is True
+    # (d) Failed post-restart /healthz MUST genuinely restore .prev-* back to live_dir and restart unit again
+    assert (live_dir / "MARKER").read_text(encoding="utf-8") == "v1-live\n"
+    assert len(restart_calls) >= 2, f"Expected initial restart + rollback restart, got {restart_calls!r}"
+
+
+def test_doctor_json_includes_cli_hub_and_mod_git_shas(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    herdr_home = tmp_path / "herdr-home"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("HERDR_APP_HOME", str(herdr_home))
+
+    hub_tok = tmp_path / "hub-token"
+    hub_tok.write_text(f"{HUB_TOKEN}\n", encoding="utf-8")
+    hub_tok.chmod(0o600)
+    _install_fake_local_mod(herdr_home, version=__version__, git_sha="mod9876", tag=f"v{__version__}")
+
+    app = create_app(
+        db_path=tmp_path / "hub.db",
+        hub_token=HUB_TOKEN,
+        start_scheduler=False,
+        discover_identity=False,
+        hub_git_sha="hub5432",
+        agents_dir=tmp_path / "agents",
+        teams_dir=tmp_path / "teams",
+    )
+    transport = SyncASGITransport(app)
+    hub = HubClient("http://127.0.0.1:8421", HUB_TOKEN, transport=transport)
+    hc = RealisticHcRunner(core_id="local-core-1", core_name="laptop")
+    cfg = TeamConfig(
+        bd_url="http://127.0.0.1:8420",
+        hub_url="http://127.0.0.1:8421",
+        hub_token_file=str(hub_tok),
+        bd_token_file=str(tmp_path / "missing-bd-token"),
+        default_machine="local",
+    )
+    try:
+        rc = cli.main(["doctor", "--json"], cfg=cfg, hub_client=hub, hc_runner=hc)
+        assert rc in (0, 1)
+        out = json.loads(capsys.readouterr().out)
+        versions = out["versions"]
+        assert "cli_git_sha" in versions
+        assert "hub_git_sha" in versions
+        assert "mod_git_sha" in versions
+        assert versions["hub_git_sha"] == "hub5432"
+        assert versions["mod_git_sha"] == "mod9876"
+    finally:
+        hub.close()
+        app.state.store.close()

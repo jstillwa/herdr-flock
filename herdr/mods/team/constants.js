@@ -39,6 +39,8 @@ export const SHARED_KEYS = Object.freeze({
   ESCALATION_SNOOZE_UNTIL: "team.escalationSnoozeUntil",
   TIMELINE_BEAD: "team.timelineBead",
   DISMISSED_STALL_RUNS: "team.dismissedStallRuns",
+  SKIPPED_UPDATE_ID: "team.skippedUpdateId",
+  UPGRADE_CHANNEL: "team.upgradeChannel",
 });
 
 export const SENTINELS = Object.freeze({

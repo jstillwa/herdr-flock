@@ -2,6 +2,18 @@
 
 import { home } from "herdr";
 
+export const DEFAULT_UPGRADE_REPO = "jstillwa/herdr-flock";
+const UPGRADE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+function isValidUpgradeRepo(raw) {
+  const clean = String(raw || "").trim();
+  if (!UPGRADE_REPO_RE.test(clean)) return false;
+  const [owner, name] = clean.split("/", 2);
+  if (!owner || !name) return false;
+  if (owner === "." || owner === ".." || name === "." || name === "..") return false;
+  return !owner.includes("..") && !name.includes("..");
+}
+
 export function expandHome(path) {
   if (!path) return "";
   const s = String(path).trim();
@@ -59,6 +71,12 @@ export function defaultConfig() {
       auth_provider: "",
       max_turns: 3,
       timeout_sec: 25,
+    },
+    upgrade: {
+      channel: "releases",
+      repo: DEFAULT_UPGRADE_REPO,
+      auto_check: true,
+      check_interval_hours: 6,
     },
   };
 }
@@ -270,6 +288,57 @@ function applyRootTomlKey(cfg, key, val, supportedStr) {
   }
 }
 
+function applyTomlSectionKey(cfg, section, key, val) {
+  if (section === "worktree_roots") {
+    if (val) cfg.worktree_roots[key] = val;
+  } else if (section === "repos") {
+    if (val) cfg.repos[key] = val;
+  } else if (section === "repo_main_branches") {
+    if (val) cfg.repo_main_branches[key] = val;
+  } else if (section === "shepherd") {
+    if (key === "enabled") cfg.shepherd.enabled = val !== "false";
+    else if (key === "bypass_permissions") cfg.shepherd.bypass_permissions = val === "true";
+    else if (key === "harness" && val) cfg.shepherd.harness = val;
+    else if (key === "model" && val) cfg.shepherd.model = val;
+    else if (key === "thinking") cfg.shepherd.thinking = val;
+    else if (key === "machine") cfg.shepherd.machine = val;
+    else if (key === "custom_prompt") cfg.shepherd.custom_prompt = val;
+  } else if (section === "summary") {
+    if (key === "enabled") cfg.summary.enabled = val !== "false";
+    else if (key === "background_journal") cfg.summary.background_journal = val !== "false";
+    else if (key === "api_url") cfg.summary.api_url = val;
+    else if (key === "model") cfg.summary.model = val;
+    else if (key === "api_key_file") cfg.summary.api_key_file = val;
+    else if (key === "api_key_env") cfg.summary.api_key_env = val;
+    else if (key === "auth_provider") cfg.summary.auth_provider = val;
+    else if (key === "max_turns" && /^\d+$/.test(val)) {
+      const parsedTurns = Number.parseInt(val, 10);
+      if (Number.isFinite(parsedTurns) && parsedTurns >= 1 && parsedTurns <= 10) {
+        cfg.summary.max_turns = parsedTurns;
+      }
+    } else if (key === "timeout_sec" && /^\d+$/.test(val)) {
+      const parsedTimeout = Number.parseInt(val, 10);
+      if (Number.isFinite(parsedTimeout) && parsedTimeout >= 5 && parsedTimeout <= 120) {
+        cfg.summary.timeout_sec = parsedTimeout;
+      }
+    }
+  } else if (section === "upgrade") {
+    if (key === "channel" && (val === "releases" || val === "main")) {
+      cfg.upgrade.channel = val;
+    } else if (key === "repo" && isValidUpgradeRepo(val)) {
+      cfg.upgrade.repo = val.trim();
+    } else if (key === "auto_check") {
+      if (val === "true") cfg.upgrade.auto_check = true;
+      else if (val === "false") cfg.upgrade.auto_check = false;
+    } else if (key === "check_interval_hours" && /^\d+$/.test(val)) {
+      const parsedHours = Number.parseInt(val, 10);
+      if (Number.isFinite(parsedHours) && parsedHours >= 1 && parsedHours <= 168) {
+        cfg.upgrade.check_interval_hours = parsedHours;
+      }
+    }
+  }
+}
+
 export function parseConfigToml(text) {
   const cfg = defaultConfig();
   if (!text) return cfg;
@@ -363,58 +432,8 @@ export function parseConfigToml(text) {
 
     if (!section) {
       applyRootTomlKey(cfg, key, val, supportedStr);
-    } else if (section === "worktree_roots") {
-      if (val) cfg.worktree_roots[key] = val;
-    } else if (section === "repos") {
-      if (val) cfg.repos[key] = val;
-    } else if (section === "repo_main_branches") {
-      if (val) cfg.repo_main_branches[key] = val;
-    } else if (section === "shepherd") {
-      if (key === "enabled") {
-        cfg.shepherd.enabled = val !== "false";
-      } else if (key === "bypass_permissions") {
-        cfg.shepherd.bypass_permissions = val === "true";
-      } else if (key === "harness" && val) {
-        cfg.shepherd.harness = val;
-      } else if (key === "model" && val) {
-        cfg.shepherd.model = val;
-      } else if (key === "thinking") {
-        cfg.shepherd.thinking = val;
-      } else if (key === "machine") {
-        cfg.shepherd.machine = val;
-      } else if (key === "custom_prompt") {
-        cfg.shepherd.custom_prompt = val;
-      }
-    } else if (section === "summary") {
-      if (key === "enabled") {
-        cfg.summary.enabled = val !== "false";
-      } else if (key === "background_journal") {
-        cfg.summary.background_journal = val !== "false";
-      } else if (key === "api_url") {
-        cfg.summary.api_url = val;
-      } else if (key === "model") {
-        cfg.summary.model = val;
-      } else if (key === "api_key_file") {
-        cfg.summary.api_key_file = val;
-      } else if (key === "api_key_env") {
-        cfg.summary.api_key_env = val;
-      } else if (key === "auth_provider") {
-        cfg.summary.auth_provider = val;
-      } else if (key === "max_turns") {
-        if (/^\d+$/.test(val)) {
-          const parsedTurns = Number.parseInt(val, 10);
-          if (Number.isFinite(parsedTurns) && parsedTurns >= 1 && parsedTurns <= 10) {
-            cfg.summary.max_turns = parsedTurns;
-          }
-        }
-      } else if (key === "timeout_sec") {
-        if (/^\d+$/.test(val)) {
-          const parsedTimeout = Number.parseInt(val, 10);
-          if (Number.isFinite(parsedTimeout) && parsedTimeout >= 5 && parsedTimeout <= 120) {
-            cfg.summary.timeout_sec = parsedTimeout;
-          }
-        }
-      }
+    } else {
+      applyTomlSectionKey(cfg, section, key, val);
     }
   }
   return cfg;

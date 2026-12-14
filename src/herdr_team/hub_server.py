@@ -89,6 +89,9 @@ def main(
             agents_dir=args.agents_dir,
             teams_dir=args.teams_dir,
             runbooks_dir=args.runbooks_dir,
+            updates_repo=cfg.upgrade.repo,
+            updates_interval_hours=cfg.upgrade.check_interval_hours,
+            updates_auto_check=cfg.upgrade.auto_check,
         ),
         deps=HubDeps(bd_client=bd_client),
     )

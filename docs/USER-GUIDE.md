@@ -60,6 +60,7 @@ The nav bar is a compact icon rail with count badges and hover tooltips. It hold
 | `team.batch-steer` | Open **Batch Steer** for selected agents |
 | `team.escalation-rules` | Open **Escalation Rules & Quiet Hours** |
 | `team.attention-window` | Open the floating keep-on-screen **Attention Counter** window |
+| `team.upgrade` | Open the **Upgrade** dialog to inspect release notes and upgrade This Desktop or Hub Server |
 
 Installing the mod never edits `~/.config/herdr-app/keys.json`. To add shortcuts scoped to the `team` layout, merge these bindings into the `"layout:team"` section of `~/.config/herdr-app/keys.json`. On Linux and Windows, replace `cmd-` with `ctrl-`. Put bindings in `"global"` if you want key badges inside the Command Palette.
 
@@ -542,6 +543,11 @@ Click **Automations** in the left rail to open this view. The left pane lists **
 ### Config
 
 - **Live Connections & Status**: Shows `Online` or `Offline` status, `bd serve` version and backend, active temp slots, watchdog setting, and `loaded` or `missing` token status. It never prints raw token secrets. Click **Test Connections** to run `team config test --json`.
+- **Updates and In-App Upgrades**:
+  - **Sidebar Upgrade Pill**: `team-hub` checks GitHub every 6 hours with ETag caching and includes update status in `/snapshot`. When a newer release, `main` commit, or client/hub version mismatch exists, the Sidebar header shows an **`Upgrade`** pill (`Upgrade vX.Y.Z`, `Upgrade <sha>`, or `Upgrade Hub`). Click the pill, or run **Team: Check & Upgrade** (`team.upgrade`) from the Command Palette, to open the **Upgrade** dialog.
+  - **Updates Card**: Shows installed **Mod**, **CLI**, and **Hub** versions and short SHAs. Switch per-Desktop tracking between **`Releases (Recommended)`** (tagged non-prerelease GitHub Releases) and **`main (Bleeding edge)`** (every commit on `main`). Click **Check now** to run `POST /updates/check` (or `team upgrade check` when Hub is offline), click **Open Upgrade...**, or click **Clear skipped** to restore a hidden update pill.
+  - **Upgrade Dialog**: Lists all newer release notes on `releases`, or recent commits plus `[Unreleased]` notes on `main`. Check **This Desktop** and/or **Hub Server**, or click **Skip this release** / **Skip this commit** to hide the pill until a newer version arrives. The dialog disables **This Desktop** when a local editable git checkout has uncommitted tracked changes, and shows copyable manual steps when the Hub Server uses an unmanaged layout. When you select both targets, Herdr upgrades **Hub Server** first and stops before changing **This Desktop** if `/healthz` fails or rolls back. On Windows, CLI reinstalls hand off to a detached helper, and the dialog polls its status file for live step progress.
+  - **CLI**: Run `team upgrade check [--force] [--channel releases|main] [--json]` to inspect versions, or run `team upgrade --client`, `team upgrade --server`, or `team upgrade --all` from a terminal.
 - **Endpoints, Defaults & Worktree Roots**: Edit `BD SERVE URL`, `TEAM HUB URL`, `DEFAULT MACHINE`, and `DEFAULT REPO` (with **Browse**). Set `MAX CONCURRENT RUNS` (`1`-`64`), `IDLE WATCHDOG SEC` (`0`-`3600`, `0` disables), and `[worktree_roots]` (with **Browse**). Click **Save & Apply** to write `~/.config/herdr-team/config.toml` and sync live settings to `team-hub`.
 - **Shepherd Assistant**: Shows Shepherd `Online` or `Offline` status with **Open Shepherd** and **Restart** buttons. Set `HARNESS`, **Model**, **Thinking / Effort**, `MACHINE`, `PERMISSIONS / SANDBOX`, and `EXTRA SHEPHERD INSTRUCTIONS (OPTIONAL)`. Click **Save Shepherd** to save `[shepherd]` in `config.toml` and sync to `team-hub` via `POST /settings`.
 - **Fleet Summary (Overview)**: Shows the key status pill (`Key loaded`, `Key via env`, `Key missing`, or `Heuristic mode`).

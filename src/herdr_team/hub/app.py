@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hmac
 import re
 import subprocess
@@ -18,7 +19,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from herdr_team import __version__ as _FALLBACK_VERSION
+from herdr_team._install_meta import detect_local_cli_install
 from herdr_team.core.errors import _BadRequest, _Conflict
+from herdr_team.core.time import _utc_iso
 from herdr_team.herdr import (
     default_json_hc_runner as _default_hc_runner,
 )
@@ -49,10 +52,20 @@ from herdr_team.identity import (
 
 
 def _hub_version() -> str:
+    if _FALLBACK_VERSION:
+        return _FALLBACK_VERSION
     try:
         return _package_version("herdr-team")
     except PackageNotFoundError:
-        return _FALLBACK_VERSION
+        return ""
+
+
+@functools.cache
+def _default_hub_git_sha() -> str:
+    try:
+        return str(detect_local_cli_install().get("git_sha") or "").strip()
+    except Exception:
+        return ""
 
 
 def _register_exception_handlers(app: FastAPI) -> None:
@@ -170,11 +183,32 @@ def create_app(
         webhook_admission_limit=eff_options.webhook_admission_limit,
         webhook_admission_window_sec=eff_options.webhook_admission_window_sec,
     )
+    app_version = _hub_version()
+    eff_hub_git_sha = str(eff_options.hub_git_sha or "").strip() or _default_hub_git_sha()
+    build_stamp = f"{app_version}|{eff_hub_git_sha}"
+    prev_stamp = store.get_setting("hub_version_stamp")
+    if prev_stamp is None:
+        with store.db.tx(bump_revision=False) as conn:
+            conn.execute(
+                """
+                INSERT INTO hub_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                ("hub_version_stamp", build_stamp, _utc_iso()),
+            )
+    elif prev_stamp != build_stamp:
+        store.set_setting("hub_version_stamp", build_stamp)
     ctx = HubContext(
         store=store,
         db_path=db_path,
         hub_machine=eff_hub_machine,
         hub_display_name=eff_display_name,
+        hub_version=app_version,
+        hub_git_sha=eff_hub_git_sha,
+        updates_repo=eff_options.updates_repo,
+        updates_interval_hours=eff_options.updates_interval_hours,
+        updates_fetcher=eff_deps.updates_fetcher,
         identity_context=eff_identity_ctx,
         strict_identity=eff_strict,
         discover_identity=bool(eff_options.discover_identity),
@@ -205,7 +239,7 @@ def create_app(
         finally:
             await supervisor.shutdown()
 
-    app = FastAPI(title="herdr-team-hub", version=_hub_version(), lifespan=lifespan)
+    app = FastAPI(title="herdr-team-hub", version=app_version, lifespan=lifespan)
     app.state.store = ctx.store
     app.state.ctx = ctx
     app.state.supervisor = supervisor

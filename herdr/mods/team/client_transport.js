@@ -314,6 +314,7 @@ function defaultTeamCliTimeoutMs(args) {
   if (
     (cmd === "teams" && sub === "launch") ||
     (cmd === "runbooks" && sub === "run") ||
+    (cmd === "upgrade" && sub !== "check" && sub !== "status") ||
     cmd === "move" ||
     cmd === "resume" ||
     cmd === "swap"

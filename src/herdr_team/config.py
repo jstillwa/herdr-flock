@@ -13,6 +13,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from herdr_team._config_upgrade import (
+    UpgradeConfig,
+    _req_bool,
+    _req_str,
+    _section_from_dict,
+    upgrade_from_dict,
+    upgrade_to_dict,
+    validate_upgrade_config,
+)
 from herdr_team.agents import VALID_HARNESSES, VALID_THINKING_LEVELS, FileParseError
 from herdr_team.core.atomic_io import atomic_write_text
 
@@ -40,28 +49,6 @@ class ShepherdConfig:
     machine: str = ""
     bypass_permissions: bool = False
     custom_prompt: str = ""
-
-
-def _req_bool(val: Any, prefix: str, name: str) -> bool:
-    if not isinstance(val, bool):
-        raise ValueError(f"{prefix} '{name}' must be a boolean")
-    return val
-
-
-def _req_str(val: Any, prefix: str, name: str, *, strip: bool = False, non_empty: bool = False) -> str:
-    if not isinstance(val, str):
-        raise ValueError(f"{prefix} '{name}' must be a{' non-empty' if non_empty else ''} string")
-    out = val.strip() if strip else val
-    if non_empty and not out:
-        raise ValueError(f"{prefix} '{name}' must be a non-empty string")
-    return out
-
-
-def _section_from_dict(cls: type[Any], validate_fn: Any, data: dict[str, Any], base: Any, label: str) -> Any:
-    if not isinstance(data, dict):
-        raise ValueError(f"Config '{label}' must be a table/object")
-    cur = base or cls()
-    return validate_fn(cls(**{f.name: data.get(f.name, getattr(cur, f.name)) for f in fields(cls)}))
 
 
 def validate_shepherd_config(shepherd: ShepherdConfig) -> ShepherdConfig:
@@ -472,6 +459,7 @@ class TeamConfig:
     enforce_capability_groups: bool = False
     shepherd: ShepherdConfig = field(default_factory=ShepherdConfig)
     summary: SummaryConfig = field(default_factory=SummaryConfig)
+    upgrade: UpgradeConfig = field(default_factory=UpgradeConfig)
 
     def resolve_repo(
         self,
@@ -560,6 +548,7 @@ def validate_team_config(cfg: TeamConfig) -> TeamConfig:
         validated[name] = _validate_str_map(getattr(cfg, name), name, desc)
     validated["shepherd"] = validate_shepherd_config(cfg.shepherd)
     validated["summary"] = validate_summary_config(cfg.summary)
+    validated["upgrade"] = validate_upgrade_config(cfg.upgrade)
     return TeamConfig(**validated)
 
 
@@ -583,6 +572,7 @@ def apply_env_overrides(cfg: TeamConfig) -> TeamConfig:
         **{name: dict(getattr(cfg, name)) for name, _ in _TEAM_STR_MAP_FIELDS},
         shepherd=replace(cfg.shepherd),
         summary=replace(cfg.summary),
+        upgrade=replace(cfg.upgrade),
     )
     env_str_fields = (
         ("HERDR_TEAM_BD_URL", "bd_url"),
@@ -649,6 +639,9 @@ def load_config(path: str | Path | None = None, *, apply_env: bool = True) -> Te
 
         summary_raw = data.get("summary")
         raw_kwargs["summary"] = SummaryConfig() if summary_raw is None else summary_from_dict(summary_raw)
+
+        upgrade_raw = data.get("upgrade")
+        raw_kwargs["upgrade"] = UpgradeConfig() if upgrade_raw is None else upgrade_from_dict(upgrade_raw)
 
         file_cfg = validate_team_config(TeamConfig(**raw_kwargs))
     except ValueError as exc:
@@ -743,6 +736,7 @@ def config_to_dict(cfg: TeamConfig, *, include_token_status: bool = True) -> dic
         out[name] = bool(getattr(cfg, name))
     out["shepherd"] = shepherd_to_dict(cfg.shepherd)
     out["summary"] = summary_dict
+    out["upgrade"] = upgrade_to_dict(cfg.upgrade)
     if include_token_status:
         out["bd_token_loaded"] = _token_is_loaded(cfg.bd_token_file)
         out["hub_token_loaded"] = _token_is_loaded(cfg.hub_token_file)
@@ -769,7 +763,7 @@ def save_config(cfg: TeamConfig, path: str | Path | None = None) -> Path:
     )
     lines = [_toml_assign(name, getattr(clean, name), raw_key=True) for name in scalar_names]
 
-    for sec_name, sec_obj in (("shepherd", clean.shepherd), ("summary", clean.summary)):
+    for sec_name, sec_obj in (("shepherd", clean.shepherd), ("summary", clean.summary), ("upgrade", clean.upgrade)):
         lines.extend(["", f"[{sec_name}]"])
         for f in fields(sec_obj):
             lines.append(_toml_assign(f.name, getattr(sec_obj, f.name), raw_key=True))

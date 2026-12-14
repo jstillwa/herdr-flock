@@ -9,6 +9,9 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Add GitHub update checking with 6-hour ETag caching in `team-hub` (`GET /updates`, `POST /updates/check`, `/snapshot` `updates` feature) and `team upgrade check`.
+- Add Sidebar `Upgrade` pill, **Config -> Updates** card (`Releases` and `main` channels, skip controls), and **Upgrade** dialog (`team.upgrade`) with changelogs and live progress.
+- Add `team upgrade` (`--client`, `--server`, `--all`, `status`) with Server-first ordering, Linux systemd `/healthz` rollback, dirty-checkout guards, and Windows detached handoff.
 - Add automatic Herdr Space adoption at spawn time (`src/herdr_team/_herdr_space_adopt.py`, `src/herdr_team/commands/spawn.py`, `src/herdr_team/commands/_spawn_prompt.py`): newly spawned Team Leads and standalone single agents automatically receive `--label herdr.space=<id> --label herdr.tab=<id>`, reusing an existing live Space on the target machine when a terminal shares the same repo/workspace path (or creating a fresh local `sp...` / `tb...` ID), while subordinate team workers remain headless under their Lead's Space.
 - Add **Group by Space** (`By space` pill next to `Attention first`, `team.group-by-space` Command Palette command, and Saved Views persistence) in the Sidebar (`herdr/mods/team/views/sidebar/space_groups.js`, `index.js`, `filter_helpers.js`, `views/helpers/saved_views.js`, `lifecycle.js`, `mod.json`): groups each Team (Lead + nested workers) under its Lead's Herdr Space, places unspaced/headless sessions under `No space`, adds collapsible space headers with agent counts, remote host badges, and collapsed urgency badges, and aligns `setAgentOrder` with expanded space order.
 

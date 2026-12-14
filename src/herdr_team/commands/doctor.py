@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import httpx
 
 from herdr_team import __version__
+from herdr_team._install_meta import detect_local_cli_install
 from herdr_team.commands._common import CliContext, _print_output, _resolve_config_path
 from herdr_team.commands._doctor_checks import (
     _add_problem,
@@ -201,6 +202,18 @@ def _check_tokens(
     return results, hub_token
 
 
+def _apply_hub_healthz_fields(info: dict[str, Any], health: dict[str, Any]) -> tuple[str, Any, Any]:
+    hub_ver = str(health.get("version") or "").strip()
+    hub_api_ver = health.get("api_version")
+    hub_id_ver = health.get("identity_version")
+    info["version"] = hub_ver
+    info["git_sha"] = str(health.get("git_sha") or "").strip()
+    info["api_version"] = hub_api_ver
+    info["identity_version"] = hub_id_ver
+    info["ok"] = True
+    return hub_ver, hub_api_ver, hub_id_ver
+
+
 def _check_hub(
     cfg: TeamConfig,
     *,
@@ -215,6 +228,7 @@ def _check_hub(
         "url": raw_url,
         "ok": False,
         "version": "",
+        "git_sha": "",
         "api_version": None,
         "identity_version": None,
     }
@@ -332,13 +346,7 @@ def _check_hub(
         )
         return info
 
-    hub_ver = str(health.get("version") or "").strip()
-    hub_api_ver = health.get("api_version")
-    hub_id_ver = health.get("identity_version")
-    info["version"] = hub_ver
-    info["api_version"] = hub_api_ver
-    info["identity_version"] = hub_id_ver
-    info["ok"] = True
+    hub_ver, hub_api_ver, hub_id_ver = _apply_hub_healthz_fields(info, health)
 
     if not hub_ver:
         info["ok"] = False
@@ -538,6 +546,7 @@ def run_doctor(
     *,
     hub_client: HubClient | None = None,
     hc_runner: HcRunner | None = None,
+    cmd_runner: HcRunner | None = None,
     config_path: str | Path | None = None,
     mod_dir: str | Path | None = None,
     home_dir: str | Path | None = None,
@@ -563,6 +572,7 @@ def run_doctor(
     )
     trust_files = _check_trust_files(home_dir=eff_home, problems=problems)
     hc_info = _check_hc(cfg, hc_runner=hc_runner, problems=problems)
+    cli_info = detect_local_cli_install(cmd_runner=cmd_runner)
 
     return {
         "ok": len(problems) == 0,
@@ -571,12 +581,15 @@ def run_doctor(
         "config_path": str(_resolve_config_path(config_path)),
         "versions": {
             "cli": __version__,
+            "cli_git_sha": str(cli_info.get("git_sha") or ""),
             "cli_api_version": HUB_API_VERSION,
             "cli_identity_version": IDENTITY_VERSION,
             "hub": hub_info.get("version") or None,
+            "hub_git_sha": str(hub_info.get("git_sha") or ""),
             "hub_api_version": hub_info.get("api_version"),
             "hub_identity_version": hub_info.get("identity_version"),
             "mod": mod_info.get("version") or None,
+            "mod_git_sha": str(mod_info.get("git_sha") or ""),
             "mod_hub_api_version": mod_info.get("hub_api_version"),
             "mod_dir": mod_info.get("dir"),
         },
@@ -609,6 +622,7 @@ def _cmd_doctor(args: argparse.Namespace, ctx: CliContext) -> int:
         ctx.cfg,
         hub_client=ctx.hub_client,
         hc_runner=ctx.hc_runner,
+        cmd_runner=ctx.cmd_runner,
         config_path=ctx.config_path,
     )
     _print_output(res, as_json, _format_doctor)

@@ -41,7 +41,11 @@ export const teamClientRefreshMethods = {
       offlineReason: this.state.offlineReason,
       localMutationSeq: this.localMutationSeq || 0,
       hubApiVersion: this.state.hubApiVersion,
+      hubVersion: this.state.hubVersion || "",
+      hubGitSha: this.state.hubGitSha || "",
       hubFeatures: this.state.hubFeatures,
+      localModMeta: this.state.localModMeta ? [this.state.localModMeta.version || "", this.state.localModMeta.git_sha || ""] : null,
+      updatesKey: this.state.updates ? [this.state.updates.checked_at || "", this.state.updates.releases?.[0]?.tag_name || "", this.state.updates.main?.sha || "", this.state.updates.last_error || ""] : null,
       beads: this.state.beads.map((b) => [
         b.id,
         b.status,
@@ -123,7 +127,12 @@ export const teamClientRefreshMethods = {
     const apiVerRaw = snap.api_version;
     const apiVer = apiVerRaw !== undefined && apiVerRaw !== null ? Number(apiVerRaw) : null;
     this.state.hubApiVersion = Number.isFinite(apiVer) ? apiVer : null;
+    this.state.hubVersion = String(snap.hub_version || "").trim();
+    this.state.hubGitSha = String(snap.hub_git_sha || "").trim();
     this.state.hubFeatures = Array.isArray(snap.features) ? snap.features : [];
+    if (this.hasFeature("updates")) {
+      this.state.updates = snap.updates && typeof snap.updates === "object" && !Array.isArray(snap.updates) ? snap.updates : null;
+    }
     const revRaw = snap.revision;
     if (revRaw !== undefined && revRaw !== null && Number.isFinite(Number(revRaw))) {
       this.hubRevision = Number(revRaw);
@@ -186,14 +195,7 @@ export const teamClientRefreshMethods = {
     this.state.hubSettings = snap.settings ?? null;
     this.state.hubIdentityVersion = snap.identity_version ?? null;
     this.state.hubCapabilities = Array.isArray(snap.capabilities) ? snap.capabilities : [];
-    this.state.terminalActivity = (
-      hasActivity &&
-      snap.activity &&
-      typeof snap.activity === "object" &&
-      !Array.isArray(snap.activity)
-    )
-      ? snap.activity
-      : {};
+    this.state.terminalActivity = hasActivity && snap.activity && typeof snap.activity === "object" && !Array.isArray(snap.activity) ? snap.activity : {};
     this._stateSyncSeq += 1;
     reconcilePendingOverlays(this, HUB_ENTITY_TYPES);
     return { stale: false };

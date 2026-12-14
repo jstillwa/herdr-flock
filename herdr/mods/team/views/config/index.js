@@ -25,6 +25,7 @@ import {
 } from "./summary_card.js";
 import { renderMaintenanceCard } from "./maintenance_card.js";
 import { renderMergeQueueCard } from "./merge_queue_card.js";
+import { renderUpdatesCard } from "./updates_card.js";
 import { initEscalationEditorState, renderEscalationCard } from "./escalation_card.js";
 import { createPathBrowseState } from "../path_picker.js";
 import { createModelPickerState } from "../model_picker.js";
@@ -259,6 +260,8 @@ export function initConfigState(view) {
     importing: false,
     shepherdBusy: false,
     summaryBusy: false,
+    upgradeBusy: false,
+    upgradeChecking: false,
 
     error: "",
     status: "",
@@ -272,6 +275,8 @@ export function initConfigState(view) {
     shepherdStatus: "",
     summaryError: "",
     summaryStatus: "",
+    upgradeError: "",
+    upgradeStatus: "",
 
     bdUrl: "http://127.0.0.1:8420",
     hubUrl: "http://127.0.0.1:8421",
@@ -557,6 +562,7 @@ export function renderConfig(view, cx, t, state) {
         .gap(14)
         .overflow_y_scrollbar()
         .child(renderConnectionsCard(view, t, state, sharedCtx))
+        .child(renderUpdatesCard(view, t, state, sharedCtx))
         .child(renderEndpointsCard(view, t, state, sharedCtx))
         .child(renderShepherdCard(view, t, state, sharedCtx))
         .child(renderSummaryCard(view, t, state, sharedCtx))

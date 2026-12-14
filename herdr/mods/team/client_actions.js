@@ -1,5 +1,7 @@
 // Domain mutation and query methods attached to TeamClient.prototype.
 
+import { readTextFile } from "herdr";
+import { DEFAULT_UPGRADE_REPO } from "./toml.js";
 import {
   hasHubFeature,
   isCanonicalMachine,
@@ -7,7 +9,7 @@ import {
   normalizeMachineId,
   normalizeTerminalAddress,
 } from "./views/helpers/queue.js";
-import { requireHubFeature } from "./client_transport.js";
+import { parseJsonSafe, requireHubFeature } from "./client_transport.js";
 import { teamClientStudioActions } from "./client_actions_studio.js";
 import { teamClientInboxActions } from "./client_actions_inbox.js";
 import { applyBeadProjectMutation } from "./views/helpers/preflight.js";
@@ -99,6 +101,40 @@ async function hubDurableRequest(client, method, path, payload, { feature = "", 
   if (feature) requireHubFeature(client.state, feature);
   const body = await normalizeDurableTargetBody(client, payload, opts);
   return client.hubRequest(method, path, { body, feature, opts });
+}
+
+function extractUpdatesPayload(data, defaultRepo = DEFAULT_UPGRADE_REPO) {
+  if (!data || typeof data !== "object") return null;
+  if (data.updates && typeof data.updates === "object" && !Array.isArray(data.updates)) {
+    return data.updates;
+  }
+  if (Array.isArray(data.releases) || data.main || data.checked_at) {
+    return {
+      repo: data.repo || defaultRepo,
+      checked_at: data.checked_at || "",
+      releases: Array.isArray(data.releases) ? data.releases : [],
+      main: data.main && typeof data.main === "object" ? data.main : null,
+      unreleased_changelog: data.unreleased_changelog || "",
+      last_error: data.last_error || "",
+    };
+  }
+  return null;
+}
+
+function applyCliUpdateProbe(client, data) {
+  const defaultRepo = client.config?.upgrade?.repo || DEFAULT_UPGRADE_REPO;
+  const obj = data && typeof data === "object" ? data : null;
+  if (obj) client.state.upgradeProbe = obj;
+  const payload = extractUpdatesPayload(obj, defaultRepo);
+  if (payload) client.state.updates = payload;
+  if (obj?.server?.version) client.state.hubVersion = String(obj.server.version).trim();
+  if (obj?.server?.git_sha) client.state.hubGitSha = String(obj.server.git_sha).trim();
+  const cliVer = String(obj?.client?.cli_version || obj?.client?.version || "").trim();
+  if (cliVer) {
+    client.state.localModMeta = { ...(client.state.localModMeta || {}), cli_version: cliVer };
+  }
+  client.localMutationSeq += 1;
+  return payload;
 }
 
 export const teamClientActions = {
@@ -650,6 +686,81 @@ export const teamClientActions = {
       if (err?.status === 404) return [];
       throw err;
     }
+  },
+
+  async checkForUpdates(force = true, opts = {}) {
+    if (this.state.hubOnline && hasHubFeature(this.state, "updates")) {
+      const reqOpts = { ...opts, timeoutMs: Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : 45000 };
+      const res = await this.hubRequest("POST", "/updates/check", {
+        body: { force: Boolean(force) },
+        feature: "updates",
+        opts: reqOpts,
+      });
+      if (res && typeof res === "object") {
+        if (res.hub_version) this.state.hubVersion = String(res.hub_version).trim();
+        if (res.hub_git_sha) this.state.hubGitSha = String(res.hub_git_sha).trim();
+        const payload = res.updates && typeof res.updates === "object" && !Array.isArray(res.updates)
+          ? res.updates
+          : res;
+        this.state.updates = payload;
+        this.localMutationSeq += 1;
+        return payload;
+      }
+      return this.state.updates;
+    }
+    const args = ["upgrade", "check", "--json", ...(force ? ["--force"] : [])];
+    const res = await this.runTeamCli(args, opts);
+    if (!res.ok) {
+      throw new Error(res.error || "Update check failed");
+    }
+    const payload = applyCliUpdateProbe(this, res.data) || {
+      repo: this.config?.upgrade?.repo || DEFAULT_UPGRADE_REPO,
+      checked_at: "",
+      releases: [],
+      main: null,
+      unreleased_changelog: "",
+      last_error: "",
+    };
+    this.state.updates = payload;
+    return payload;
+  },
+
+  async probeUpgradeDetails(opts = {}) {
+    const args = ["upgrade", "check", "--json"];
+    if (opts?.force) args.push("--force");
+    if (opts?.channel) args.push("--channel", String(opts.channel));
+    const res = await this.runTeamCli(args, opts);
+    if (res.ok && res.data && typeof res.data === "object") {
+      applyCliUpdateProbe(this, res.data);
+    }
+    return res;
+  },
+
+  async runUpgrade(req = {}, opts = {}) {
+    const { client = false, server = false, channel = "", ref = "", dryRun = false } = req || {};
+    const args = ["upgrade"];
+    if (client && server) args.push("--all");
+    else if (server) args.push("--server");
+    else if (client) args.push("--client");
+    if (channel) args.push("--channel", String(channel));
+    if (ref) args.push("--ref", String(ref));
+    if (dryRun) args.push("--dry-run");
+    args.push("--json");
+    return this.runTeamCli(args, opts);
+  },
+
+  async pollUpgradeStatus(opts = {}) {
+    const statusFile = String(opts?.statusFile || "").trim();
+    if (statusFile) {
+      const raw = await readTextFile(statusFile).catch(() => null);
+      const parsed = parseJsonSafe(raw);
+      if (parsed && typeof parsed === "object" && typeof parsed.status === "string" && parsed.status.trim()) {
+        return { ok: true, code: 0, data: parsed, stdout: raw || "", stderr: "" };
+      }
+    }
+    const args = ["upgrade", "status", "--json"];
+    if (statusFile) args.push("--status-file", statusFile);
+    return this.runTeamCli(args, opts);
   },
 
   ...teamClientStudioActions,

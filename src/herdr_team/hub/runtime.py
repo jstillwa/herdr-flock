@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from herdr_team._config_upgrade import DEFAULT_UPGRADE_REPO
 from herdr_team.chains import dispatch_chain_step
 from herdr_team.core.stage_labels import STAGE_NEEDS_HUMAN
 from herdr_team.core.time import _utc_iso
@@ -57,6 +58,10 @@ class HubOptions:
     reconcile_interval_sec: float = 30.0
     delivery_interval_sec: float = 5.0
     sse_heartbeat_sec: float = 15.0
+    hub_git_sha: str = ""
+    updates_repo: str = DEFAULT_UPGRADE_REPO
+    updates_interval_hours: int = 6
+    updates_auto_check: bool = True
 
 
 @dataclass
@@ -76,6 +81,7 @@ class HubDeps:
     reconcile_fn: Callable[..., dict[str, Any]] | None = None
     deliver_fn: Callable[..., dict[str, Any]] | None = None
     flush_acks_fn: Callable[..., Any] | None = None
+    updates_fetcher: Callable[..., dict[str, Any]] | None = None
 
 
 _OPTION_FIELDS = frozenset(f.name for f in fields(HubOptions))
@@ -135,6 +141,7 @@ class HubSupervisor:
         self._stopping: bool = False
         self.poller_task: asyncio.Task[None] | None = None
         self.automation_task: asyncio.Task[None] | None = None
+        self.updates_task: asyncio.Task[None] | None = None
         self.automation_tasks: set[asyncio.Task[None]] = set()
         self.webhook_tasks: set[asyncio.Task[None]] = set()
         self.chain_tasks: set[asyncio.Task[None]] = set()
@@ -621,6 +628,25 @@ class HubSupervisor:
             except Exception:
                 logger.exception("Scheduler automation loop failed")
 
+    async def _updates_loop(self) -> None:
+        stop_event = self.stop_event
+        assert stop_event is not None
+        period_sec = max(60.0, float(self.options.updates_interval_hours) * 3600.0)
+        delay_sec = 15.0
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=delay_sec)
+                break
+            except TimeoutError:
+                pass
+            if stop_event.is_set():
+                break
+            try:
+                await asyncio.to_thread(self.ctx.refresh_updates, force=False)
+            except Exception:
+                logger.exception("Scheduler updates check failed")
+            delay_sec = period_sec
+
     async def startup(self) -> None:
         """Recover orphaned tasks and start background scheduler loops when enabled."""
         self._loop = asyncio.get_running_loop()
@@ -662,6 +688,8 @@ class HubSupervisor:
                 logger.exception("Failed to start merge queue workers on startup")
             self.poller_task = asyncio.create_task(self._terminal_poller_loop())
             self.automation_task = asyncio.create_task(self._automation_loop())
+            if self.options.updates_auto_check:
+                self.updates_task = asyncio.create_task(self._updates_loop())
 
     async def shutdown(self) -> None:
         """Signal shutdown, cancel and await all tracked tasks, and close context/store."""
@@ -672,6 +700,7 @@ class HubSupervisor:
         self.ctx.mark_shutting_down()
         self.ctx.store.notify_revision_listeners()
 
+        updates_task = self.updates_task
         bg_tasks: list[asyncio.Task[None] | None] = [
             self.poller_task,
             self.automation_task,
@@ -681,6 +710,8 @@ class HubSupervisor:
             *list(self.question_tasks),
             *list(self.merge_queue_tasks.values()),
         ]
+        if updates_task is not None:
+            updates_task.cancel()
         for bg_task in bg_tasks:
             if bg_task is not None:
                 bg_task.cancel()
@@ -690,7 +721,13 @@ class HubSupervisor:
                     await bg_task
                 except asyncio.CancelledError:
                     pass
+        if updates_task is not None:
+            try:
+                await asyncio.wait_for(updates_task, timeout=1.5)
+            except (asyncio.CancelledError, TimeoutError):
+                pass
         self.poller_task = None
         self.automation_task = None
+        self.updates_task = None
         self.ctx.close()
         self.ctx.store.close()
