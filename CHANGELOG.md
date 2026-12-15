@@ -7,6 +7,8 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
 ### Added
 
 - Add universal `hc` agent-done auto-read (`working -> done` / `working -> blocked` status watcher with local-hook and flicker deduplication) and full Windows + macOS + Linux support (`winsound`/`System.Speech`, DirectShow mic, PowerShell clipboard, and `install.ps1`) to `plugins/voice-agent/`.
