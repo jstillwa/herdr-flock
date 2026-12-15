@@ -9,6 +9,7 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Add universal `hc` agent-done auto-read (`working -> done` / `working -> blocked` status watcher with local-hook and flicker deduplication) and full Windows + macOS + Linux support (`winsound`/`System.Speech`, DirectShow mic, PowerShell clipboard, and `install.ps1`) to `plugins/voice-agent/`.
 - Add GitHub update checking with 6-hour ETag caching in `team-hub` (`GET /updates`, `POST /updates/check`, `/snapshot` `updates` feature) and `team upgrade check`.
 - Add Sidebar `Upgrade` pill, **Config -> Updates** card (`Releases` and `main` channels, skip controls), and **Upgrade** dialog (`team.upgrade`) with changelogs and live progress.
 - Add `team upgrade` (`--client`, `--server`, `--all`, `status`) with Server-first ordering, Linux systemd `/healthz` rollback, dirty-checkout guards, and Windows detached handoff.

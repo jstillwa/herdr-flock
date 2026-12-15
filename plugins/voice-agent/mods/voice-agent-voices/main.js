@@ -70,6 +70,11 @@ const SYSTEM_VOICES_LINUX = [
   { name: "female2", about: "Speech Dispatcher built-in" },
 ];
 
+const SYSTEM_VOICES_WINDOWS = [
+  { name: "David", about: "Windows built-in \u00b7 US English" },
+  { name: "Zira", about: "Windows built-in \u00b7 US English" },
+];
+
 const nice = (id) => {
   const [engine, ...rest] = id.split(":");
   const name = rest.join(":");
@@ -90,14 +95,17 @@ export default class VoiceAgentVoices extends View {
     if (checking()) return;
 
     cx.spawn(async (cx) => {
-      for (const cand of ["python3", "/opt/homebrew/bin/python3", "/usr/bin/python3"]) {
+      const cands = window()?.platform === "windows"
+        ? ["python", "python3", "py"]
+        : ["python3", "/opt/homebrew/bin/python3", "/usr/bin/python3", "python"];
+      for (const cand of cands) {
         const probe = await exec(cand, ["--version"]).catch(() => null);
         if (probe?.code === 0) {
           this.py = cand;
           break;
         }
       }
-      await exec("mkdir", ["-p", `${DATA}/voices`]).catch(() => {});
+      await exec(this.py, ["-c", "import os, sys; os.makedirs(sys.argv[1], exist_ok=True)", `${DATA}/voices`]).catch(() => {});
       try {
         for (;;) {
           await this.load();
@@ -126,13 +134,14 @@ export default class VoiceAgentVoices extends View {
     const model = String(shared("voice-agent.tts_model") ?? DEFAULT_TTS_MODEL);
     const speed = String(shared("voice-agent.speed") ?? 1);
     cx.spawn(async (cx) => {
-      await exec("env", [
-        `SPEED=${speed}`,
-        `TTS_MODEL=${model}`,
-        this.py,
+      await exec(this.py, [
         `${BIN}/say.py`,
         "--preview",
         id,
+        "--model",
+        model,
+        "--speed",
+        speed,
       ]).catch(() => {});
       if (this.playing === id) this.playing = null;
       cx.notify();
@@ -254,7 +263,10 @@ export default class VoiceAgentVoices extends View {
     const current = voices[this.target] ?? fallback;
     const own = this.target !== "default" && Boolean(voices[this.target]);
     const speed = Number(shared("voice-agent.speed") ?? 1);
-    const sysVoices = window()?.platform === "macos" ? SYSTEM_VOICES_MACOS : SYSTEM_VOICES_LINUX;
+    const plat = window()?.platform;
+    const sysVoices = plat === "windows"
+      ? SYSTEM_VOICES_WINDOWS
+      : (plat === "macos" ? SYSTEM_VOICES_MACOS : SYSTEM_VOICES_LINUX);
 
     const button = (id, label, icon, onClick, primary) => h_flex().id(id).flex_shrink_0().gap(6).items_center().px(10).h(26).rounded(6)
       .cursor_pointer().border(1).border_color(primary ? t.solid : t.border)

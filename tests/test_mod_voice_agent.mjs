@@ -307,3 +307,169 @@ test("Read last times out cleanly via cx.sleep when hc read hangs", async () => 
   assert.equal(view.readingLast, null);
   assert.match(view.heard?.text || "", /Nothing to read/);
 });
+
+test("Universal hc watcher auto-reads enabled agent on working -> done and working -> blocked", async () => {
+  const liveAgents = sampleAgents();
+  // Seed t1 as already done at startup (must stay silent) and remote-1/t2 as working
+  liveAgents[0].status = "done";
+  liveAgents[1].status = "working";
+  let replyCount = 0;
+
+  const env = resetHerdrTestEnv({
+    agents: liveAgents,
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    hcImpl: async (args) => {
+      if (args[0] === "read") {
+        return { code: 0, stdout: `Reply #${replyCount} from ${args[1]}`, stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    execImpl: async (cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("read_last.py")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            summary: `Summary ${replyCount}.`,
+            full: `Full reply ${replyCount}. ` + "Extra context. ".repeat(35),
+          }),
+          stderr: "",
+        };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  // Enable both agents via "all" scope
+  env.sharedMap.set("voice-agent.scope", "all");
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  // Startup already-done agent t1 must NOT have triggered hc read
+  assert.equal(env.hcCalls.length, 0);
+  assert.equal(view.current, null);
+
+  // Transition remote-1/t2 from working -> done
+  replyCount = 1;
+  liveAgents[1].status = "done";
+  view.pollAgentTransitions(env.createCx());
+  await env.flushSpawns();
+
+  assert.equal(env.hcCalls.some((c) => c.args[0] === "read" && c.args[1] === "remote-1/t2"), true);
+  assert.ok(view.current);
+  assert.equal(view.current.terminal, "remote-1/t2");
+  assert.equal(view.current.sentences[0], "Summary 1.");
+  assert.equal(view.lastReply?.summarized, true);
+
+  // Status flicker with identical reply text must NOT re-read
+  view.current = null;
+  liveAgents[1].status = "working";
+  view.pollAgentTransitions(env.createCx());
+  liveAgents[1].status = "done";
+  view.pollAgentTransitions(env.createCx());
+  await env.flushSpawns();
+  assert.equal(view.current, null);
+
+  // New reply on working -> blocked MUST trigger auto-read
+  replyCount = 2;
+  liveAgents[1].status = "working";
+  view.pollAgentTransitions(env.createCx());
+  liveAgents[1].status = "blocked";
+  view.pollAgentTransitions(env.createCx());
+  await env.flushSpawns();
+  assert.ok(view.current);
+  assert.equal(view.current.sentences[0], "Summary 2.");
+});
+
+test("Universal hc watcher skips disabled agents and deduplicates against local Claude spool hooks", async () => {
+  const liveAgents = sampleAgents();
+  liveAgents[0].status = "working";
+  liveAgents[1].status = "working";
+
+  const env = resetHerdrTestEnv({
+    agents: liveAgents,
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    hcImpl: async () => ({ code: 0, stdout: "Terminal scrollback", stderr: "" }),
+    execImpl: async (cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("read_last.py")) {
+        return { code: 0, stdout: JSON.stringify({ summary: "Auto read", full: "Auto read" }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  // Only t1 enabled; remote-1/t2 disabled
+  env.sharedMap.set("voice-agent.on", { t1: true });
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  // Disabled remote-1/t2 transitions working -> done: zero hc read calls
+  liveAgents[1].status = "done";
+  view.pollAgentTransitions(env.createCx());
+  await env.flushSpawns();
+  assert.equal(env.hcCalls.length, 0);
+
+  // Enabled t1 receives a local hook spool event just before working -> done: watcher must skip (no double-speak)
+  view.lastHookAt.t1 = Date.now();
+  liveAgents[0].status = "done";
+  view.pollAgentTransitions(env.createCx());
+  await env.flushSpawns();
+  assert.equal(env.hcCalls.length, 0);
+});
+
+test("Windows platform selects python, Windows system voices, and env-free preview CLI", async () => {
+  const env = resetHerdrTestEnv({
+    window: { platform: "windows", titlebar: "none", buttons: true, maximized: false, fullscreen: false, active: true, visible: true },
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    execImpl: async (cmd, args) => {
+      if (cmd === "python" && args?.[0] === "--version") {
+        return { code: 0, stdout: "Python 3.13.0", stderr: "" };
+      }
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: false, player: true, system_voice: true }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+  assert.equal(view.py, "python");
+  assert.equal(view.voiceFor("t1"), "system:Zira");
+  assert.equal(env.execCalls.some((c) => c.cmd === "touch" || c.cmd === "mkdir" || c.cmd === "rm"), false);
+
+  const voicesView = new VoiceAgentVoices();
+  voicesView.init({}, env.createCx());
+  await env.flushSpawns();
+  const tree = voicesView.render(env.createCx());
+  assert.ok(findById(tree, "use-system:David"));
+  assert.ok(findById(tree, "use-system:Zira"));
+
+  voicesView.preview("gemini:Kore", env.createCx());
+  await env.flushSpawns();
+  assert.equal(env.execCalls.some((c) => c.cmd === "env"), false);
+  assert.equal(
+    env.execCalls.some((c) => c.cmd === "python" && c.args?.includes("--preview") && c.args?.includes("--speed")),
+    true,
+  );
+});

@@ -125,7 +125,60 @@ def linux_microphone() -> str | None:
     raise NoMicrophone("No microphone is connected")
 
 
+def windows_audio_devices() -> list[str]:
+    if not shutil.which("ffmpeg"):
+        raise NoMicrophone("ffmpeg is required on Windows for microphone recording (winget install Gyan.FFmpeg)")
+    proc = subprocess.run(
+        ["ffmpeg", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+        check=False,
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+    )
+    devices: list[str] = []
+    for line in proc.stderr.splitlines():
+        if "(audio)" not in line:
+            continue
+        m = re.search(r'"([^"]+)"\s*\(audio\)', line)
+        if m:
+            devices.append(m.group(1))
+    return devices
+
+
+def windows_microphone() -> str:
+    override = os.environ.get("HERDR_VOICE_MIC", "").strip()
+    if override:
+        return override
+    devices = windows_audio_devices()
+    if not devices:
+        raise NoMicrophone("No Windows microphone input device found")
+    for dev in devices:
+        if not VIRTUAL_AUDIO_RE.search(dev):
+            return dev
+    return devices[0]
+
+
 def recorder() -> tuple[list[str], str | None]:
+    if sys.platform == "win32":
+        dev_name = windows_microphone()
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "dshow",
+            "-i",
+            f"audio={dev_name}",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            WAV,
+        ]
+        return cmd, dev_name
     if sys.platform == "darwin":
         dev_idx, dev_name = macos_microphone()
         cmd = [
@@ -166,7 +219,11 @@ def end_recording(sig: int) -> bool:
     except (OSError, ValueError):
         return False
     try:
-        os.kill(pid, sig)
+        if sys.platform == "win32":
+            win_sig = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM) if sig == signal.SIGINT else signal.SIGTERM
+            os.kill(pid, win_sig)
+        else:
+            os.kill(pid, sig)
         for _ in range(60):
             os.kill(pid, 0)
             time.sleep(0.05)
@@ -176,7 +233,8 @@ def end_recording(sig: int) -> bool:
 
 
 def start() -> None:
-    os.umask(0o077)
+    if sys.platform != "win32":
+        os.umask(0o077)
     os.makedirs(STATE, exist_ok=True)
     end_recording(signal.SIGINT)
     try:
@@ -184,9 +242,18 @@ def start() -> None:
     except NoMicrophone as e:
         print(json.dumps({"error": str(e)}))
         sys.exit(1)
-    proc = subprocess.Popen(
-        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
-    )
+    popen_kw: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if sys.platform == "win32":
+        popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+        )
+    else:
+        popen_kw["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kw)
     with open(PID, "w") as f:
         f.write(str(proc.pid))
     print(json.dumps({"mic": mic_label}))
@@ -235,7 +302,9 @@ def cancel() -> None:
 
 
 def warmup() -> None:
-    if sys.platform == "darwin":
+    if sys.platform == "win32":
+        print(f"microphone ready: {windows_microphone()}")
+    elif sys.platform == "darwin":
         idx, name = macos_microphone()
         print(f"microphone ready: [{idx}] {name}")
     else:

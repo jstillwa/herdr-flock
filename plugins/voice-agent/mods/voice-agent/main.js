@@ -1,10 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import * as fs from "fs/promises";
-import { agents, checking, focused, panes, window, theme, exec, hc, home, readTextFile, watchFolder, shared, setShared, nextCommand, props, closeOverlay, openOverlay } from "herdr";
+import { agents, checking, focused, panes, window, theme, exec, home, readTextFile, watchFolder, shared, setShared, nextCommand, props, closeOverlay, openOverlay } from "herdr";
+import { findPython, detach, ensureDirs, touchFile, removeFile, chunks, looksSecret, makeSleepFn, runHc } from "./platform.js";
 
 // Scripts and runtime state live in ~/.local/share/herdr-voice-agent:
-//   spool/<terminal>.json  replies from hooks ({kind: "say" | "stop", id, text})
+//   spool/<terminal>.json  replies from optional local Claude hooks ({kind: "say" | "stop", id, text})
 //   spool/.heartbeat       touched while this mod runs, so hooks hand replies to it
 //   state/now.json         what say.py is reading ({job, index, done})
 //   voices/*.onnx          optional local Piper voice packs
@@ -13,83 +14,12 @@ const BIN = `${DATA}/bin`;
 const DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 const SYSTEM_VOICES_LINUX = ["male1", "female1", "male2", "female2", "male3", "female3"];
 const SYSTEM_VOICES_MACOS = ["Samantha", "Daniel", "Karen", "Rishi", "Reed", "Eddy"];
+const SYSTEM_VOICES_WINDOWS = ["David", "Zira"];
 const ICON = (name) => `mods/voice-agent/${name}.svg`;
 const MAX_CHARS = 6000;
 const SHORT = 400; // characters; shorter replies are read as they are
-
-// One sentence at a time (very short ones joined), so the banner shows what is being read
-// and Stop lands quickly.
-function chunks(text) {
-  const out = [];
-  for (const s of text.match(/[^.!?]+[.!?]*\s*/g) ?? [text]) {
-    const last = out.length - 1;
-    if (last >= 0 && out[last].trim().length < 40) out[last] += s;
-    else out.push(s);
-  }
-  return out.map((s) => s.trim()).filter(Boolean);
-}
-
-// Copied text that looks like a password, token or key: one "word" mixing letter cases with digits
-// or symbols. Read selection never says it aloud.
-function looksSecret(text) {
-  if (/\s/.test(text) || text.length < 8 || text.length > 200) return false;
-  if (/^(sk-|ghp_|gho_|github_pat_|xox[bpa]-|AKIA|eyJ)/.test(text)) return true;
-  const kinds = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((r) => r.test(text)).length;
-  return kinds >= 3 && !/^https?:\/\//.test(text);
-}
-
-// Starts a program that outlives exec's 30 s limit (cross-platform: works on macOS and Linux).
-const detach = (py, args) => exec(py, [
-  "-c",
-  "import subprocess, sys; subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)",
-  ...args,
-]);
-
-function makeSleepFn(asyncCx) {
-  return asyncCx && typeof asyncCx.sleep === "function" ? (ms) => asyncCx.sleep(ms) : null;
-}
-
-function withTimeout(promise, ms, label = "Request", sleepFn = null) {
-  const timeoutMs = Number(ms);
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
-  if (typeof sleepFn === "function") {
-    const timeoutPromise = Promise.resolve()
-      .then(() => sleepFn(timeoutMs))
-      .then(() => {
-        throw new Error(`${label} timed out after ${timeoutMs}ms`);
-      });
-    return Promise.race([promise, timeoutPromise]);
-  }
-  if (typeof setTimeout !== "function") return promise;
-  let timerId = null;
-  let resolveTimer;
-  const delayPromise = new Promise((resolve) => {
-    resolveTimer = resolve;
-  });
-  try {
-    timerId = setTimeout(() => resolveTimer(), timeoutMs);
-    if (timeoutMs >= 500 && timerId && typeof timerId.unref === "function") timerId.unref();
-  } catch {
-    return promise;
-  }
-  const timeoutPromise = delayPromise.then(() => {
-    throw new Error(`${label} timed out after ${timeoutMs}ms`);
-  });
-  const settled = Promise.resolve(promise).finally(() => {
-    if (timerId !== null && typeof clearTimeout === "function") {
-      try { clearTimeout(timerId); } catch {}
-    }
-  });
-  return Promise.race([settled, timeoutPromise]);
-}
-
-async function runHc(args, opts = {}) {
-  if (checking()) return { code: 0, stdout: "", stderr: "", skipped: true };
-  const timeoutMs = Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : 10000;
-  const sleepFn = typeof opts?.sleep === "function" ? opts.sleep : null;
-  const label = `hc ${Array.isArray(args) ? args.join(" ") : String(args || "")}`;
-  return await withTimeout(hc(args), timeoutMs, label, sleepFn);
-}
+const AUTO_SETTLE_MS = 800; // let output flush and local hooks land before reading scrollback
+const HOOK_DEDUPE_WINDOW_MS = 3000;
 
 export default class VoiceAgent extends View {
   init(_props, cx) {
@@ -110,20 +40,19 @@ export default class VoiceAgent extends View {
     this.lastReply = null;   // { terminal, text, summarized } for Read all
     this.lastReplies = {};   // terminal -> { text, raw, full } from latest hook reply
     this.pending = {};       // terminal -> reply id being summarized
+    this.agentStatuses = {}; // terminal -> last observed status for working -> done/blocked detection
+    this.agentStatusSeeded = false;
+    this.autoReading = {};   // terminal -> active auto-read token
+    this.lastHookAt = {};    // terminal -> ms timestamp of last local hook spool event
+    this.lastAutoSpoken = {}; // terminal -> last extracted reply text to ignore status flicker
     this.hasBifrost = true;
     this.ready = true;
 
     if (checking()) return;
 
     cx.spawn(async (cx) => {
-      for (const cand of ["python3", "/opt/homebrew/bin/python3", "/usr/bin/python3"]) {
-        const probe = await exec(cand, ["--version"]).catch(() => null);
-        if (probe?.code === 0) {
-          this.py = cand;
-          break;
-        }
-      }
-      await exec("mkdir", ["-p", `${DATA}/spool`, `${DATA}/state`, `${DATA}/voices`]).catch(() => null);
+      this.py = await findPython();
+      await ensureDirs(this.py, [`${DATA}/spool`, `${DATA}/state`, `${DATA}/voices`]);
       const chk = await exec(this.py, [`${BIN}/say.py`, "--check"]).catch(() => null);
       let info = null;
       try { info = JSON.parse(chk?.stdout ?? ""); } catch {}
@@ -134,6 +63,7 @@ export default class VoiceAgent extends View {
       await this.beat();
       await this.loadPacks();
       await this.scan(cx, false); // what was waiting before Herdr started stays unsaid
+      this.seedAgentStatuses();
       cx.spawn(async (cx) => {
         try {
           for (;;) {
@@ -151,6 +81,7 @@ export default class VoiceAgent extends View {
     });
     cx.timer.every(20000, () => { this.beat(); });
     cx.timer.every(1000, (cx) => {
+      this.pollAgentTransitions(cx);
       if (shared("voice-agent.select") && !this.polling) cx.spawn(async (cx) => this.pollSelection(cx));
     });
     cx.spawn(async (cx) => {
@@ -173,13 +104,13 @@ export default class VoiceAgent extends View {
   }
 
   async close() {
-    await exec("rm", ["-f", `${DATA}/spool/.heartbeat`]).catch(() => {});
+    await removeFile(this.py, `${DATA}/spool/.heartbeat`);
     if (this.current) await exec(this.py, [`${BIN}/say.py`, "--stop"]).catch(() => {});
     if (this.mic === "recording") await exec(this.py, [`${BIN}/listen.py`, "cancel"]).catch(() => {});
   }
 
   beat() {
-    return exec("touch", [`${DATA}/spool/.heartbeat`]).catch(() => {});
+    return touchFile(this.py, `${DATA}/spool/.heartbeat`);
   }
 
   async loadPacks() {
@@ -242,10 +173,92 @@ export default class VoiceAgent extends View {
       if (!speak) continue;
       if (ev.kind === "stop") this.stop(cx, ev.terminal);
       else if (ev.kind === "say" && ev.text) {
+        this.lastHookAt[ev.terminal] = Date.now();
         this.lastReplies[ev.terminal] = { text: ev.full || ev.text, raw: ev.raw || "" };
         this.reply(ev, cx);
       }
     }
+  }
+
+  // ---- universal hc agent status watcher (working -> done / blocked) ----
+
+  seedAgentStatuses() {
+    this.agentStatuses = {};
+    for (const a of agents() || []) {
+      if (a?.address) this.agentStatuses[a.address] = String(a.status || "").toLowerCase();
+    }
+    this.agentStatusSeeded = true;
+  }
+
+  pollAgentTransitions(cx) {
+    if (!this.agentStatusSeeded) return this.seedAgentStatuses();
+    const list = agents() || [];
+    const alive = new Set();
+    for (const a of list) {
+      const addr = a?.address;
+      if (!addr) continue;
+      alive.add(addr);
+      const prev = this.agentStatuses[addr];
+      const cur = String(a.status || "").toLowerCase();
+      this.agentStatuses[addr] = cur;
+      if (prev === "working" && (cur === "done" || cur === "blocked")) {
+        if (this.isEnabled(addr) && !this.autoReading[addr]) {
+          this.autoReadAgent(addr, cx);
+        }
+      }
+    }
+    for (const addr of Object.keys(this.agentStatuses)) {
+      if (!alive.has(addr)) {
+        delete this.agentStatuses[addr];
+        delete this.lastAutoSpoken[addr];
+      }
+    }
+  }
+
+  autoReadAgent(terminal, cx) {
+    const token = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const startedAt = Date.now();
+    this.autoReading[terminal] = token;
+    cx.spawn(async (asyncCx) => {
+      try {
+        if (typeof asyncCx?.sleep === "function") {
+          await asyncCx.sleep(AUTO_SETTLE_MS);
+        }
+        if (this.autoReading[terminal] !== token) return;
+        if ((this.lastHookAt[terminal] || 0) >= startedAt - HOOK_DEDUPE_WINDOW_MS) return;
+        if (!this.isEnabled(terminal) || this.readingLast === terminal) return;
+
+        const cap = await runHc(["read", terminal, "--lines", "350"], {
+          timeoutMs: 10000,
+          sleep: makeSleepFn(asyncCx),
+        }).catch(() => null);
+        if (this.autoReading[terminal] !== token) return;
+        const rawCapture = cap?.code === 0 ? (cap.stdout ?? "") : "";
+        if (!rawCapture.trim()) return;
+
+        const ext = await exec(this.py, [`${BIN}/read_last.py`, rawCapture.slice(-16000)]).catch(() => null);
+        if (this.autoReading[terminal] !== token) return;
+        if ((this.lastHookAt[terminal] || 0) >= startedAt - HOOK_DEDUPE_WINDOW_MS) return;
+        if (!this.isEnabled(terminal)) return;
+
+        let parsed = null;
+        try { parsed = JSON.parse(ext?.stdout ?? ""); } catch {}
+        const fullText = String(parsed?.full ?? "").trim();
+        const summaryText = String(parsed?.summary ?? "").trim();
+        const fullOrFallback = fullText || summaryText;
+        if (!fullOrFallback) return;
+        if (this.lastAutoSpoken[terminal] === fullOrFallback) return;
+        this.lastAutoSpoken[terminal] = fullOrFallback;
+
+        const wantSummary = (shared("voice-agent.mode") ?? "summary") === "summary";
+        const useSummary = wantSummary && Boolean(summaryText) && fullOrFallback.length > SHORT;
+        const spoken = useSummary ? summaryText : fullOrFallback;
+        this.lastReply = { terminal, text: fullOrFallback, summarized: useSummary };
+        this.say(terminal, spoken, asyncCx, useSummary, false);
+      } finally {
+        if (this.autoReading[terminal] === token) delete this.autoReading[terminal];
+      }
+    });
   }
 
   // Long replies are read as a summary (voice-agent.mode "summary", the default); Read all reads
@@ -449,6 +462,7 @@ export default class VoiceAgent extends View {
     this.jobs = this.jobs.filter((j) => !mine(j.terminal));
     for (const t of Object.keys(this.held)) if (mine(t)) delete this.held[t];
     for (const t of Object.keys(this.pending)) if (mine(t)) delete this.pending[t];
+    for (const t of Object.keys(this.autoReading)) if (mine(t)) delete this.autoReading[t];
     if (this.current && mine(this.current.terminal)) {
       const id = this.current.id;
       this.current = null;
@@ -487,7 +501,10 @@ export default class VoiceAgent extends View {
     if (this.hasBifrost) return "gemini:Kore";
     if (this.packs.length) return `piper:${this.packs[0]}`;
     const n = parseInt(terminal.replace(/\D/g, ""), 10) || 0;
-    const sys = window()?.platform === "macos" ? SYSTEM_VOICES_MACOS : SYSTEM_VOICES_LINUX;
+    const plat = window()?.platform;
+    const sys = plat === "windows"
+      ? SYSTEM_VOICES_WINDOWS
+      : (plat === "macos" ? SYSTEM_VOICES_MACOS : SYSTEM_VOICES_LINUX);
     return `system:${sys[n % sys.length]}`;
   }
 

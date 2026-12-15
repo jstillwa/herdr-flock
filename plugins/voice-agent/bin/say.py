@@ -40,8 +40,30 @@ def write_now(status: dict) -> None:
     os.replace(tmp, NOW)
 
 
+def _popen_kwargs() -> dict:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 def play_command(path: str, speed: float = 1.0) -> list[str]:
     rate = max(0.5, min(2.0, float(speed or 1.0)))
+    if sys.platform == "win32":
+        ext = os.path.splitext(path)[1].lower()
+        if shutil.which("ffplay") and (abs(rate - 1.0) >= 0.01 or ext != ".wav"):
+            cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"]
+            if abs(rate - 1.0) >= 0.01:
+                cmd += ["-af", f"atempo={rate:.2f}"]
+            cmd.append(path)
+            return cmd
+        if ext == ".wav":
+            return [
+                sys.executable,
+                "-c",
+                "import sys, winsound; winsound.PlaySound(sys.argv[1], winsound.SND_FILENAME)",
+                path,
+            ]
+        raise RuntimeError("ffplay is required on Windows to play non-WAV audio")
     if sys.platform == "darwin" and shutil.which("afplay"):
         cmd = ["afplay"]
         if abs(rate - 1.0) >= 0.01:
@@ -55,7 +77,14 @@ def play_command(path: str, speed: float = 1.0) -> list[str]:
 
 
 def stop_system_speech() -> None:
-    if shutil.which("spd-say"):
+    if sys.platform == "win32":
+        try:
+            import winsound
+
+            winsound.PlaySound(None, winsound.SND_PURGE)
+        except Exception:
+            pass
+    elif shutil.which("spd-say"):
         subprocess.run(["spd-say", "-C"], check=False, stderr=subprocess.DEVNULL)
 
 
@@ -66,6 +95,22 @@ def on_term(*_) -> None:
     stop_system_speech()
 
 
+def _windows_speech_command(voice: str, speed: float) -> tuple[list[str], dict[str, str]]:
+    rate = max(-10, min(10, round((speed - 1.0) * 5)))
+    ps_bin = shutil.which("powershell") or shutil.which("pwsh") or "powershell"
+    script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$s.Rate = [int]$env:HERDR_VOICE_RATE; "
+        "if ($env:HERDR_VOICE_NAME) { "
+        "$m = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Name -like ('*' + $env:HERDR_VOICE_NAME + '*') } | Select-Object -First 1; "
+        "if ($m) { $s.SelectVoice($m.VoiceInfo.Name) } }; "
+        "$s.Speak($env:HERDR_VOICE_TEXT)"
+    )
+    env = dict(os.environ, HERDR_VOICE_RATE=str(rate), HERDR_VOICE_NAME=voice)
+    return [ps_bin, "-NoProfile", "-NonInteractive", "-Command", script], env
+
+
 def speak_system(job: dict, report) -> None:
     voice = job["voice"].split(":", 1)[1] if ":" in job["voice"] else ""
     speed = max(0.5, min(2.0, float(job.get("speed", 1.0))))
@@ -74,7 +119,11 @@ def speak_system(job: dict, report) -> None:
         if stopping.is_set():
             return
         report(i)
-        if sys.platform == "darwin" and shutil.which("say"):
+        env = None
+        if sys.platform == "win32":
+            cmd, env = _windows_speech_command(voice, speed)
+            env["HERDR_VOICE_TEXT"] = sentence
+        elif sys.platform == "darwin" and shutil.which("say"):
             wpm = str(round(180 * speed))
             cmd = ["say", "-r", wpm]
             if voice and not voice.startswith(("male", "female")):
@@ -84,7 +133,7 @@ def speak_system(job: dict, report) -> None:
             v = voice or "male1"
             rate = str(max(-100, min(100, round((speed - 1.0) * 100))))
             cmd = ["spd-say", "-w", "-t", v, "-r", rate, "--", sentence]
-        player = subprocess.Popen(cmd)
+        player = subprocess.Popen(cmd, env=env, **_popen_kwargs())
         player.wait()
 
 
@@ -124,7 +173,7 @@ def speak_piper(job: dict, report) -> None:
             if path is None or stopping.is_set():
                 return
             report(i)
-            player = subprocess.Popen(play_command(path, 1.0))
+            player = subprocess.Popen(play_command(path, 1.0), **_popen_kwargs())
             player.wait()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -170,7 +219,7 @@ def speak_gemini(job: dict, report) -> None:
             if kind != "ok" or stopping.is_set():
                 return
             report(i)
-            player = subprocess.Popen(play_command(str(payload), speed))
+            player = subprocess.Popen(play_command(str(payload), speed), **_popen_kwargs())
             player.wait()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -189,20 +238,25 @@ def speak(job: dict) -> None:
         f.write(str(os.getpid()))
     try:
         voice = job.get("voice") or "gemini:Kore"
+        fallback_sys = (
+            "system:David"
+            if sys.platform == "win32"
+            else ("system:Samantha" if sys.platform == "darwin" else "system:male1")
+        )
         if voice.startswith("gemini:"):
             try:
                 speak_gemini(job, report)
                 return
             except Exception as e:
                 print(f"gemini TTS failed, falling back to system voice: {e}", file=sys.stderr)
-                job = dict(job, voice="system:Samantha" if sys.platform == "darwin" else "system:male1")
+                job = dict(job, voice=fallback_sys)
         elif voice.startswith("piper:"):
             try:
                 speak_piper(job, report)
                 return
             except Exception as e:
                 print(f"piper failed, using system voice: {e}", file=sys.stderr)
-                job = dict(job, voice="system:Samantha" if sys.platform == "darwin" else "system:male1")
+                job = dict(job, voice=fallback_sys)
         speak_system(job, report)
     finally:
         write_now({"job": job["job"], "index": -1, "pid": None, "done": True})
@@ -230,10 +284,13 @@ def stop(job_id: str | None = None) -> None:
 def check_ready() -> None:
     has_api = bifrost_common.has_tts_api_credentials()
     has_player = bool(
-        (sys.platform == "darwin" and shutil.which("afplay"))
+        sys.platform == "win32"
+        or (sys.platform == "darwin" and shutil.which("afplay"))
         or any(shutil.which(p) for p in ("pw-play", "paplay", "aplay"))
     )
-    has_system = bool((sys.platform == "darwin" and shutil.which("say")) or shutil.which("spd-say"))
+    has_system = bool(
+        sys.platform == "win32" or (sys.platform == "darwin" and shutil.which("say")) or shutil.which("spd-say")
+    )
     has_ffmpeg = bool(shutil.which("ffmpeg"))
     print(
         json.dumps(
@@ -259,10 +316,16 @@ def main() -> None:
         voice = args[1]
         rest = args[2:]
         model = os.environ.get("TTS_MODEL") or None
+        speed = float(os.environ.get("SPEED", "1"))
         if "--model" in rest:
             idx = rest.index("--model")
             if idx + 1 < len(rest):
                 model = rest[idx + 1]
+                rest = rest[:idx] + rest[idx + 2 :]
+        if "--speed" in rest:
+            idx = rest.index("--speed")
+            if idx + 1 < len(rest):
+                speed = float(rest[idx + 1])
                 rest = rest[:idx] + rest[idx + 2 :]
         label = voice.split(":")[-1].replace("_", " ")
         text = rest[0] if rest else f"Hello, I am {label}. This is how I sound when I read a reply to you."
@@ -272,7 +335,7 @@ def main() -> None:
                 "sentences": [text],
                 "voice": voice,
                 "model": model,
-                "speed": float(os.environ.get("SPEED", "1")),
+                "speed": speed,
             }
         )
     elif args[:1] == ["--job"] and len(args) == 2:
