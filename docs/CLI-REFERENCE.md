@@ -559,6 +559,7 @@ team config identity-repair [--file PATH] [--auto-prove] [--dry-run | --apply] [
 | **Limits & Watchdog** | `--max-concurrent-runs N` (`1`-`64`), `--idle-watchdog-sec N` (`0`-`3600`), `--working-watchdog-sec N` (`0`-`86400`), `--lead-working-watchdog-sec N` (`0`-`86400`), `--loop-watchdog-count N` (`0` or `2`-`100`), `--lead-loop-watchdog-count N` (`0` or `2`-`500`), `--bead-lease-sec N` (`0` or `10`-`86400`), `--breaker-interrupt-sec N` (`0` or `10`-`86400`), `--breaker-release-sec N` (`0` or `10`-`86400`), `--stall-watchdog-sec N` (`0` or `10`-`86400`), `--stall-auto-interrupt` / `--no-stall-auto-interrupt` |
 | **Shepherd** | `--shepherd-harness {claude,codex,pi,agy}`, `--shepherd-model MODEL`, `--shepherd-thinking LEVEL`, `--shepherd-machine M`, `--shepherd-bypass` / `--no-shepherd-bypass`, `--shepherd-prompt TEXT`, `--shepherd-enabled` / `--no-shepherd-enabled` |
 | **Fleet Summary** | `--summary-enabled` / `--no-summary-enabled`, `--summary-background-journal {true,false}`, `--summary-api-url URL`, `--summary-model MODEL`, `--summary-api-key-file PATH`, `--summary-api-key-env VAR`, `--summary-auth-provider NAME`, `--summary-max-turns N` (`1`-`10`), `--summary-timeout-sec N` (`5`-`120`) |
+| **Upgrade** | `--upgrade-channel {releases,main}`, `--upgrade-repo OWNER/REPO`, `--upgrade-auto-check` / `--no-upgrade-auto-check`, `--upgrade-check-interval-hours N` (`1`-`168`) |
 | **Permissions** | `--enforce-capability-groups` / `--no-enforce-capability-groups` |
 | **Sync & Output** | `--sync-hub` (pushes `max_concurrent_runs`, `idle_watchdog_sec`, `working_watchdog_sec`, `lead_working_watchdog_sec`, `loop_watchdog_count`, `lead_loop_watchdog_count`, `bead_lease_sec`, `breaker_interrupt_sec`, `breaker_release_sec`, `stall_watchdog_sec`, `stall_auto_interrupt`, `repo_main_branches`, and `shepherd` to `team-hub`), `--json` |
 
@@ -566,11 +567,27 @@ When any `--shepherd-*` flag changes, `team config set` also sends the `shepherd
 
 ### `team doctor`
 
-Check CLI, `team-hub`, and Herdr mod builds, `0600` token perms, and harness trust files. It also tests `hub_url` access and `hc` links per host. `team doctor` prints one actionable line per problem, or one `OK:` line, and exits non-zero if it finds any problem.
+Check CLI, `team-hub`, and Herdr mod builds (including `cli_git_sha`, `hub_git_sha`, and `mod_git_sha` in `--json`), `0600` token perms, and harness trust files. It also tests `hub_url` access and `hc` links per host. `team doctor` prints one actionable line per problem, or one `OK:` line, and exits non-zero if it finds any problem.
 
 ```text
 team doctor [--json]
 ```
+
+### `team upgrade`
+
+Check for newer GitHub Releases or `main` commits and upgrade the local Desktop client, `team-hub` server, or both.
+
+```text
+team upgrade check [--force] [--channel {releases,main}] [--json]
+team upgrade status [--status-file PATH] [--json]
+team upgrade [--client] [--server] [--all] [--channel {releases,main}] [--ref TAG_OR_SHA] [--dry-run] [--force-cli] [--json]
+```
+
+- **`team upgrade check`**: compares local Mod, CLI, and Hub versions/SHAs against GitHub (`POST /updates/check` on `team-hub`, with local ETag-cached fallback when Hub is offline), probes install mode (`editable_git`, `standalone_src`, `uv_tool`), and checks whether `hub_machine` supports automated Linux `systemd --user` upgrades.
+- **`team upgrade --client`**: fast-forwards clean editable git checkouts (refusing dirty trees and non-`main` branches) or downloads a verified GitHub tarball into `~/.local/share/herdr-team-src`, atomically installs all bundled mods and layouts, and restarts the drain service. On Windows, CLI reinstalls hand off to a detached PowerShell helper that writes progress to `~/.local/state/herdr-team/upgrade-status.json`.
+- **`team upgrade --server`**: on Linux `systemd --user` hubs (`systemd_src` or `systemd_uv`, local or over `hc exec`), backs up `hub.db` (`0600`), validates cold-import, swaps source / updates `uv` tool, restarts `herdr-team-hub.service`, and auto-rolls back if `/healthz` fails. Non-systemd hubs return copyable manual steps.
+- **`team upgrade --all`**: upgrades the Hub Server first and stops before modifying the local client if the server upgrade fails or rolls back.
+- **`team upgrade status`**: reads the detached helper status JSON (`running`, `completed`, `failed`, `idle`).
 
 ### `team import-roster`
 
@@ -640,6 +657,7 @@ Override the config path with `HERDR_TEAM_CONFIG`. String fields and summary fie
 | `enforce_capability_groups` | bool | `false` | Opt-in switch to enforce non-empty `AgentProfile.groups` via harness flags and no-worktree spawn. Default `false` keeps `groups` advisory unless a profile sets `enforce_groups: true` |
 | `[shepherd]` | table | `pi` / `inception/mercury-3` | Shepherd launch policy (`enabled`, `harness`, `model`, `thinking`, `machine` where `""` inherits client `default_machine` or `local`, `bypass_permissions`, `custom_prompt`) |
 | `[summary]` | table | inherits `shepherd.model` | Fleet Overview summary settings (`enabled`, `background_journal`, `api_url`, `model`, `api_key_file`, `api_key_env`, `auth_provider`, `max_turns`, `timeout_sec`) |
+| `[upgrade]` | table | `releases` / `jstillwa/herdr-flock` | In-app update check settings (`channel`, `repo`, `auto_check`, `check_interval_hours`) |
 | `[worktree_roots]` | table | `{}` | Per-machine worktree root map, such as `local = "~/.herdr/worktrees"` |
 | `[repos]` | table | `{}` | Alias or machine-to-repo path map |
 | `[repo_main_branches]` | table | `{}` | Per-repo integration or main branch map, such as `default = "main"` |
@@ -708,8 +726,9 @@ Every management route requires `Authorization: Bearer <hub-token>` and accepts 
 
 | Group | Method and Path | Purpose |
 | --- | --- | --- |
-| **Health, Snapshot, Activity, Settings** | `GET /healthz` | Return liveness, `version`, `api_version`, `features`, `identity_version`, canonical `hub_machine` (`core:<id>`), `hub_display_name`, and `capabilities` |
-| | `GET /snapshot` | Return the hub snapshot with `api_version`, `features` (`events`, `run_events`, `assignments`, `handoffs`, `leases`, `chains`, `wave_automations`, `merge_queue`, `shepherd_copilot`), `identity_version`, `hub_machine`, `capabilities`, `leases`, reconciled `assignments` (joining `bd`, `run`, `hc`, and `lease` with `owner`, `column`, `state`, and `drift`), `handoffs`, `merge_queue`, `copilot_proposals`, latest 300 `run_events`, bounded `questions` (all `pending` plus up to 100 recent answered), and summarized `agent_state` (full markdown via `GET /agent-state`). Uses a monotonic `ETag` across restarts, returns `304` when unchanged, and skips malformed presets |
+| **Health, Snapshot, Activity, Settings** | `GET /healthz` | Return liveness, `version`, `git_sha`, `api_version`, `features`, `identity_version`, canonical `hub_machine` (`core:<id>`), `hub_display_name`, and `capabilities` |
+| | `GET /snapshot` | Return the hub snapshot with `hub_version`, `hub_git_sha`, `updates`, `api_version`, `features` (`events`, `run_events`, `assignments`, `handoffs`, `leases`, `chains`, `wave_automations`, `merge_queue`, `shepherd_copilot`, `updates`), `identity_version`, `hub_machine`, `capabilities`, `leases`, reconciled `assignments` (joining `bd`, `run`, `hc`, and `lease` with `owner`, `column`, `state`, and `drift`), `handoffs`, `merge_queue`, `copilot_proposals`, latest 300 `run_events`, bounded `questions` (all `pending` plus up to 100 recent answered), and summarized `agent_state` (full markdown via `GET /agent-state`). Uses a monotonic `ETag` across restarts, returns `304` when unchanged, and skips malformed presets |
+| | `GET /updates`, `POST /updates/check` | Return the cached GitHub release and `main` commit snapshot (`hub_version`, `hub_git_sha`, `updates`), or trigger an immediate ETag-aware check (`{"force": true}`) |
 | | `GET /events` | Stream Server-Sent Events (`text/event-stream`) emitting `{"revision": <rev>}` frames on hub revision bumps plus `: keepalive` comments. Supports `Last-Event-ID`, `?since=`, `?max_events=`, and `?max_duration_sec=`. The append-only `run_events` ledger drives revision bumps |
 | | `GET /run-events` | Query the append-only `run_events` ledger by `bead_id`, `run_id`, `kind`, `since_id`, and `limit` (`1..1000`). Each row includes `payload_data` and run metadata (`bead_id`, `agent`, `terminal`, `lead_addr`, `machine`, `project`) |
 | | `GET /activity` | Return cached OS descendant and Pi or Claude subagent probes per terminal with an independent `version` and `ETag` (`304 Not Modified`) |
