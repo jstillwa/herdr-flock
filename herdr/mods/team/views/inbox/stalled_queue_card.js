@@ -284,18 +284,18 @@ function buildStalledQueueCopyText(r, item, displayMachine, queuedMsgs) {
   return parts.filter(Boolean).join("\n");
 }
 
-export function renderStalledAgentQueueCard(view, t, state, connectedMachines, item, openBeadDetail) {
+export function renderStalledAgentQueueCard(view, t, state, connectedMachines, item, openBeadDetail, opts = null) {
   const ib = view.inbox;
   const r = item?.run || {};
   const idCtx = getIdentityContext(state);
-  const allTerms = terminals() || [];
+  const termsLookup = opts?.termsLookup || opts?.allTerms || terminals() || [];
   const isUnresolved =
     r.identity_state === "unresolved" ||
     (Boolean(r.machine) && !isCanonicalMachine(r.machine)) ||
     (Boolean(r.terminal) && !isCanonicalTerminal(r.terminal));
   const displayMachine = isUnresolved ? "unresolved" : (machineDisplayLabel(r.machine, idCtx) || r.machine || "local");
   const machineDown = isUnresolved || isMachineOffline(r.machine, connectedMachines, idCtx);
-  const route = resolveStalledTerminalRoute(r, state, idCtx, allTerms);
+  const route = resolveStalledTerminalRoute(r, state, idCtx, termsLookup);
   const cardBusy = isBusyKey(ib, `stalled:${r.id}`, "askBusyKeys") || hasPendingOverlay(view.client, "run", r.id);
   const canInterrupt = !cardBusy && !machineDown && Boolean(route.ok && route.hcTarget);
   const hasProfile = Boolean(r.agent && (state?.agentProfiles || []).some((p) => p?.slug === r.agent));

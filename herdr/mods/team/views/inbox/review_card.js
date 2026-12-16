@@ -263,7 +263,7 @@ function renderReviewCardActions(view, t, state, connectedMachines, ib, b, linke
 }
 
 function renderSingleReviewBeadCard(view, t, state, connectedMachines, b, sharedCtx) {
-  const { ib, idCtx, allTerms, latestRunsByBead, resolvedAssignments, latestHandoffsByBead, latestMqByBead, hasMergeQueue, openBeadDetail } = sharedCtx;
+  const { ib, idCtx, allTerms, termsByCanonical, runsByTerminal, profilesBySlug, latestRunsByBead, resolvedAssignments, latestHandoffsByBead, latestMqByBead, hasMergeQueue, openBeadDetail } = sharedCtx;
   const linkedRun = latestRunsByBead[b.id] || null;
   const latestHandoff = latestHandoffsByBead[b.id] || null;
   const mqItem = latestMqByBead[b.id] || null;
@@ -294,7 +294,7 @@ function renderSingleReviewBeadCard(view, t, state, connectedMachines, b, shared
   const approveArmed = ib.confirmApproveBeadId === b.id;
   const runMachineLabel = effectiveMachine ? (isUnresolved ? "unresolved" : machineDisplayLabel(effectiveMachine, idCtx)) : "";
   const ownerLabel = assignment ? (assignment.owner || "") : (b.assignee || linkedRun?.agent || "");
-  const waitsOnLabel = resolveWaitsOnLabel(waitRun, { idCtx, terms: allTerms, runs: state?.runs, agentProfiles: state?.agentProfiles });
+  const waitsOnLabel = resolveWaitsOnLabel(waitRun, { idCtx, terms: allTerms, termsByCanonical, runs: state?.runs, runsByTerminal, agentProfiles: state?.agentProfiles, profilesBySlug });
   const evEntry = ib.evidenceByKey?.[`review_bead:${b.id}`] || null;
   const diffCounts = evEntry?.diffCounts || null;
   const diffExpanded = Boolean(ib.expandedDiffBeadIds?.has?.(b.id));
@@ -421,15 +421,19 @@ export function renderReviewBeadCards(
   latestRunsByBead,
   openBeadDetail,
   assignmentsByBead = null,
+  opts = null,
 ) {
   const sharedCtx = {
     ib: view.inbox,
     idCtx: getIdentityContext(state),
-    allTerms: terminals() || [],
+    allTerms: opts?.allTerms !== undefined ? opts.allTerms : (terminals() || []),
+    termsByCanonical: opts?.termsByCanonical instanceof Map ? opts.termsByCanonical : null,
+    runsByTerminal: opts?.runsByTerminal || null,
+    profilesBySlug: opts?.profilesBySlug || null,
     latestRunsByBead,
     resolvedAssignments: assignmentsByBead || indexAssignmentsByBead(state),
-    latestHandoffsByBead: indexLatestHandoffsByBead(state?.handoffs),
-    latestMqByBead: indexLatestMergeQueueByBead(state?.mergeQueue),
+    latestHandoffsByBead: opts?.latestHandoffsByBead || indexLatestHandoffsByBead(state?.handoffs),
+    latestMqByBead: opts?.latestMqByBead || indexLatestMergeQueueByBead(state?.mergeQueue),
     hasMergeQueue: Boolean(Array.isArray(state?.hubFeatures) && state.hubFeatures.includes("merge_queue")),
     openBeadDetail,
   };

@@ -11,6 +11,8 @@ import {
   indexActiveRunsByBead,
   indexAssignmentsByBead,
   indexAssignmentsByTerminal,
+  indexLatestHandoffsByBead,
+  indexLatestMergeQueueByBead,
   indexLatestRunsByBead,
   indexOpenChildrenByParent,
   isBeadArchived,
@@ -32,12 +34,21 @@ import {
   normalizeTerminalAddress,
 } from "./queue.js";
 
+const SIG_LABEL_KEYS = [
+  "team.agent", "team.title", "team.project", "team.lead", "team.parent", "team.bead",
+  "team.run", "team.role", "team.model", "team.harness", "team.thinking", "team.persistent",
+  "team.temp", "team.bypass", "team.shell", "team.shepherd", "herdr.space", "herdr.tab",
+];
+
 function serializeLabels(labels) {
   if (!labels || typeof labels !== "object") return "";
   let out = "";
-  for (const k in labels) {
-    if (!Object.prototype.hasOwnProperty.call(labels, k)) continue;
-    out += (out ? "\x1f" : "") + k + "=" + (labels[k] ?? "");
+  for (let i = 0; i < SIG_LABEL_KEYS.length; i += 1) {
+    const k = SIG_LABEL_KEYS[i];
+    const v = labels[k];
+    if (v !== undefined && v !== null && v !== "") {
+      out += (out ? "\x1f" : "") + i + "=" + v;
+    }
   }
   return out;
 }
@@ -60,16 +71,30 @@ export function computeTerminalsSignature(liveAgents, allTerminals, focusedInfo,
       out += "\x1d";
       continue;
     }
+    const prog = term.program;
+    const labels = term.labels;
+    const isPlainShell = Boolean(
+      prog?.shell &&
+      !prog?.agent &&
+      (!labels || (!labels["team.run"] && !labels["team.agent"] && !labels["team.bead"] && !labels["team.shepherd"])),
+    );
+    if (isPlainShell) {
+      out += "\x1dS\x1e" +
+        (term.address || "") + "\x1e" +
+        (term.state || "") + "\x1e" +
+        (labels?.["team.project"] || "") + "\x1e" +
+        (labels?.["team.shell"] || "");
+      continue;
+    }
     const rep = term.report && typeof term.report === "object"
       ? term.report
       : (term.status && typeof term.status === "object" ? term.status : null);
-    const prog = term.program;
     out += "\x1d" +
       (term.address || "") + "\x1e" +
       (term.state || "") + "\x1e" +
       (term.machine || "") + "\x1e" +
       normalizeStatus(term.status) + "\x1e" +
-      (rep ? `${rep.state || ""}:${rep.kind || ""}:${rep.msg || ""}` : "") + "\x1e" +
+      (rep ? (rep.state || "") + ":" + (rep.kind || "") + ":" + (rep.msg || "") : "") + "\x1e" +
       (term.name || "") + "\x1e" +
       (term.cwd || "") + "\x1e" +
       (term.turn ?? "") + "\x1e" +
@@ -86,7 +111,7 @@ export function computeTerminalsSignature(liveAgents, allTerminals, focusedInfo,
       (prog?.shell ? "1" : "0") + "\x1e" +
       (prog?.key || "") + "\x1e" +
       (prog?.name || "") + "\x1e" +
-      serializeLabels(term.labels);
+      serializeLabels(labels);
   }
   for (let i = 0; i < agentsList.length; i += 1) {
     const a = agentsList[i];
@@ -237,6 +262,8 @@ export function captureFleetStateRefs(state) {
     copilotProposalsEdge: captureArrayEdge(s.copilotProposals),
     handoffs: Array.isArray(s.handoffs) ? s.handoffs : null,
     handoffsEdge: captureArrayEdge(s.handoffs),
+    mergeQueue: Array.isArray(s.mergeQueue) ? s.mergeQueue : null,
+    mergeQueueEdge: captureArrayEdge(s.mergeQueue),
     runEventsHead: captureArrayEdge(s.runEvents),
     teams: Array.isArray(s.teams) ? s.teams : null,
     teamsEdge: captureArrayEdge(s.teams),
@@ -279,6 +306,7 @@ export function sameFleetStateRefs(state, refs) {
     sameArrayRef(s.chainRuns, refs.chainRuns, refs.chainRunsEdge) &&
     sameArrayRef(s.copilotProposals, refs.copilotProposals, refs.copilotProposalsEdge) &&
     sameArrayRef(s.handoffs, refs.handoffs, refs.handoffsEdge) &&
+    sameArrayRef(s.mergeQueue, refs.mergeQueue, refs.mergeQueueEdge) &&
     sameArrayRef(s.teams, refs.teams, refs.teamsEdge) &&
     sameArrayRef(s.agentProfiles, refs.agentProfiles, refs.agentProfilesEdge) &&
     sameObjectShallow(s.terminalActivity, refs.terminalActivity) &&
@@ -302,8 +330,9 @@ function setAddrEntry(map, addr, value, idCtx, overwrite = false) {
 }
 
 function buildBaseAddrIndexes(activeRunsFirst, profilesBySlug, idCtx) {
-  const addrProject = {};
-  const addrInfo = { human: { slug: "human", displayName: "You", project: "" } };
+  const addrProject = Object.create(null);
+  const addrInfo = Object.create(null);
+  addrInfo.human = { slug: "human", displayName: "You", project: "" };
   const resolveDisplayName = (slug, fallback = "") => {
     const clean = String(slug || "").trim();
     if (!clean) return fallback;
@@ -330,8 +359,8 @@ function buildBaseAddrIndexes(activeRunsFirst, profilesBySlug, idCtx) {
 }
 
 function buildAddrIndexes(allTerms, baseAddrProject, baseAddrInfo, resolveDisplayName, idCtx) {
-  const addrProject = { ...baseAddrProject };
-  const addrInfo = { ...baseAddrInfo };
+  const addrProject = Object.create(baseAddrProject);
+  const addrInfo = Object.create(baseAddrInfo);
   for (let i = 0; i < allTerms.length; i += 1) {
     const term = allTerms[i];
     const addr = String(term?.address || "").trim();
@@ -454,6 +483,10 @@ export function buildStaticFleetIndexes(state) {
     _handoffInFlightIndex: null,
     _depCounts: null,
     _beadsByIdObj: null,
+    _latestHandoffsByBead: null,
+    _latestMqByBead: null,
+    _reviewCtxCache: null,
+    _attentionItemsCache: new Map(),
     _boardPartitionCache: new Map(),
   };
 }
@@ -534,6 +567,49 @@ function applyNamedCardDisplayNames(cards, addrInfo) {
   }
 }
 
+function computeReviewTermSig(allTerms) {
+  let out = String(allTerms.length);
+  for (let i = 0; i < allTerms.length; i += 1) {
+    const t = allTerms[i];
+    if (!t?.address) continue;
+    const lb = t.labels;
+    out += "\x1d" + t.address + "\x1e" + (t.state || "") + "\x1e" + (t.machine || "") +
+      (lb ? "\x1e" + (lb["team.lead"] || "") + "\x1e" + (lb["team.agent"] || "") + "\x1e" + (lb["team.project"] || "") + "\x1e" + (lb["team.parent"] || "") : "");
+  }
+  return out;
+}
+
+function computeBlockedPromptSig(allTerms, cards) {
+  let out = "";
+  for (let i = 0; i < cards.length; i += 1) {
+    const c = cards[i];
+    if (!c || (c.oscStatus !== "blocked" && c.oscStatus !== "error")) continue;
+    out += "\x1d" + c.address + "\x1e" + c.oscStatus + "\x1e" + (c.beadId || "") + "\x1e" + (c.project || "");
+  }
+  for (let i = 0; i < allTerms.length; i += 1) {
+    const t = allTerms[i];
+    if (!t || t.state !== "live") continue;
+    const rep = t.report && typeof t.report === "object" ? t.report : (t.status && typeof t.status === "object" ? t.status : null);
+    if (!rep && t.status !== "blocked" && t.status !== "error") continue;
+    out += "\x1dR\x1e" + (t.address || "") + "\x1e" + (rep ? (rep.state || "") + ":" + (rep.kind || "") + ":" + (rep.msg || "") : String(t.status));
+  }
+  return out;
+}
+
+function getOrComputeReviewCtx(staticIdx, state, allTerms, reviewTermSig) {
+  const hit = staticIdx._reviewCtxCache;
+  if (hit && hit.sig === reviewTermSig) return hit.ctx;
+  const ctx = buildReviewOwnershipContext(state, allTerms, {
+    idCtx: staticIdx.idCtx,
+    beadById: staticIdx.beadById,
+    latestRunsByBead: staticIdx.latestRunsByBead,
+    assignmentsByBead: staticIdx.assignmentsByBead,
+    openChildrenByParent: staticIdx.openChildrenByParent,
+  });
+  staticIdx._reviewCtxCache = { sig: reviewTermSig, ctx };
+  return ctx;
+}
+
 export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, opts = {}) {
   if (globalThis.__HERDR_PERF_COUNTERS__) {
     globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes =
@@ -542,29 +618,7 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
   const allTerms = Array.isArray(allTerminals) ? allTerminals : [];
   const allAgents = Array.isArray(liveAgents) ? liveAgents : [];
   const staticIdx = opts?.staticIndexes || buildStaticFleetIndexes(state);
-  const {
-    allBeads,
-    idCtx,
-    openChildrenByParent,
-    beadById,
-    closedBeadIds,
-    skippedParentBeadIds,
-    openBeadsCount,
-    activeRunsCount,
-    runsById,
-    runsByBead,
-    latestRunsByBead,
-    runsByTerminal,
-    activeRunsFirst,
-    assignmentsByBead,
-    assignmentsByTerminal,
-    profilesBySlug,
-    resolveDisplayName,
-    baseAddrProject,
-    baseAddrInfo,
-    baseProjects,
-    baseProjectsSet,
-  } = staticIdx;
+  const { allBeads, idCtx, openChildrenByParent, beadById, closedBeadIds, skippedParentBeadIds, openBeadsCount, activeRunsCount, runsById, runsByBead, latestRunsByBead, runsByTerminal, activeRunsFirst, assignmentsByBead, assignmentsByTerminal, profilesBySlug, resolveDisplayName, baseAddrProject, baseAddrInfo, baseProjects, baseProjectsSet } = staticIdx;
 
   const { addrProject, addrInfo } = buildAddrIndexes(
     allTerms,
@@ -611,6 +665,7 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
     assignmentsByBead,
     assignmentsByTerminal,
     spaceIndex,
+    termsByCanonical,
     syncState: opts?.syncState || null,
   });
   applyNamedCardDisplayNames(cards, addrInfo);
@@ -638,21 +693,31 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
     matchesProject,
     projects,
     cards,
+    spacesList,
     spaceIndex,
     termsByCanonical,
+    getLatestHandoffsByBead() {
+      if (!staticIdx._latestHandoffsByBead) {
+        staticIdx._latestHandoffsByBead = indexLatestHandoffsByBead(state?.handoffs);
+      }
+      return staticIdx._latestHandoffsByBead;
+    },
+    getLatestMergeQueueByBead() {
+      if (!staticIdx._latestMqByBead) {
+        staticIdx._latestMqByBead = indexLatestMergeQueueByBead(state?.mergeQueue);
+      }
+      return staticIdx._latestMqByBead;
+    },
     getBoardPartition(selectedProject = SENTINELS.FILTER_ALL, showArchived = false) {
       return getOrComputeBoardPartition(staticIdx, state, selectedProject, showArchived);
     },
+    _reviewTermSig: null,
+    _blockedPromptSig: null,
     _reviewCtx: null,
     get reviewCtx() {
       if (!this._reviewCtx) {
-        this._reviewCtx = buildReviewOwnershipContext(state, allTerms, {
-          idCtx,
-          beadById,
-          latestRunsByBead,
-          assignmentsByBead,
-          openChildrenByParent,
-        });
+        if (this._reviewTermSig === null) this._reviewTermSig = computeReviewTermSig(allTerms);
+        this._reviewCtx = getOrComputeReviewCtx(staticIdx, state, allTerms, this._reviewTermSig);
       }
       return this._reviewCtx;
     },
@@ -678,12 +743,16 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
     getAttentionItems(project = SENTINELS.FILTER_ALL) {
       const cleanProj = String(project || SENTINELS.FILTER_ALL).trim() || SENTINELS.FILTER_ALL;
       const rawDismissed = shared(SHARED_KEYS.DISMISSED_STALL_RUNS);
-      const dismissedSig = Array.isArray(rawDismissed) && rawDismissed.length > 0
-        ? rawDismissed.map(String).join("\x1f")
-        : "";
+      const dismissedSig = Array.isArray(rawDismissed) && rawDismissed.length > 0 ? rawDismissed.map(String).join("\x1f") : "";
       const cacheKey = `${cleanProj}\0${dismissedSig}`;
-      if (this._attentionCache.has(cacheKey)) {
-        return this._attentionCache.get(cacheKey);
+      if (this._attentionCache.has(cacheKey)) return this._attentionCache.get(cacheKey);
+      if (this._reviewTermSig === null) this._reviewTermSig = computeReviewTermSig(allTerms);
+      if (this._blockedPromptSig === null) this._blockedPromptSig = computeBlockedPromptSig(allTerms, this.cards);
+      const staticKey = `${cacheKey}\0${this._reviewTermSig}\0${this._blockedPromptSig}`;
+      if (staticIdx._attentionItemsCache.has(staticKey)) {
+        const cachedItems = staticIdx._attentionItemsCache.get(staticKey);
+        this._attentionCache.set(cacheKey, cachedItems);
+        return cachedItems;
       }
       const items = collectAttentionItems(state, allAgents, allTerms, {
         project: cleanProj,
@@ -693,6 +762,8 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
         reviewCtx: this.reviewCtx,
         fleetIndexes: this,
       });
+      if (staticIdx._attentionItemsCache.size >= 16) staticIdx._attentionItemsCache.clear();
+      staticIdx._attentionItemsCache.set(staticKey, items);
       this._attentionCache.set(cacheKey, items);
       return items;
     },

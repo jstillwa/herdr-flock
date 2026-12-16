@@ -15,7 +15,7 @@ import {
 import { scheduleLoadReviewDiff } from "./bead_alerts.js";
 import { renderCopyBtn, renderCopyableErrorBanner } from "../ui.js";
 
-export function resolveTerminalReadTarget(item, state) {
+export function resolveTerminalReadTarget(item, state, termsLookup = null) {
   if (!item) return "";
   if (item.kind === "prompt" && item.promptItem?.address) {
     return item.promptItem.address;
@@ -25,7 +25,7 @@ export function resolveTerminalReadTarget(item, state) {
     if (!raw) return "";
     if (!isCanonicalTerminal(raw)) return raw;
     const idCtx = getIdentityContext(state);
-    const allTerms = terminals() || [];
+    const allTerms = termsLookup || terminals() || [];
     const route = idCtx ? routeForCanonicalTerminal(raw, idCtx, allTerms) : null;
     return route?.ok ? route.uiAddress : "";
   }

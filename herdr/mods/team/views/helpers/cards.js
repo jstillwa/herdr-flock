@@ -350,7 +350,7 @@ export function buildTerminalCard(term, agentEntry, indexes = {}, opts = {}) {
   };
 }
 
-function indexLiveAgentsAndTerms(liveAgents, allTerminals, idCtx, normAddrCached) {
+function indexLiveAgentsAndTerms(liveAgents, allTerminals, idCtx, normAddrCached, prebuiltTermsByCanonical = null) {
   const agentsByAddr = {};
   const agentIndexByAddr = {};
   const agentsByCanonical = {};
@@ -372,16 +372,21 @@ function indexLiveAgentsAndTerms(liveAgents, allTerminals, idCtx, normAddrCached
     }
   }
   const termsByAddr = indexBy(allTerminals, (x) => x.address);
-  const termsByCanonical = {};
-  if (idCtx) {
-    for (const t of allTerminals || []) {
-      const addr = String(t?.address || "").trim();
-      if (!addr) continue;
-      const norm = normAddrCached(addr);
-      if (!norm?.ok || !norm.canonical) continue;
-      const prev = termsByCanonical[norm.canonical];
-      if (!prev || (prev.state !== "live" && t.state === "live")) {
-        termsByCanonical[norm.canonical] = t;
+  let termsByCanonical;
+  if (prebuiltTermsByCanonical instanceof Map) {
+    termsByCanonical = prebuiltTermsByCanonical;
+  } else {
+    termsByCanonical = new Map();
+    if (idCtx) {
+      for (const t of allTerminals || []) {
+        const addr = String(t?.address || "").trim();
+        if (!addr) continue;
+        const norm = normAddrCached(addr);
+        if (!norm?.ok || !norm.canonical) continue;
+        const prev = termsByCanonical.get(norm.canonical);
+        if (!prev || (prev.state !== "live" && t.state === "live")) {
+          termsByCanonical.set(norm.canonical, t);
+        }
       }
     }
   }
@@ -424,7 +429,7 @@ export function collectAgentCards(state, liveAgents, allTerminals, focusedInfo, 
     agentIndexByCanonical,
     termsByAddr,
     termsByCanonical,
-  } = indexLiveAgentsAndTerms(liveAgents, allTerminals, idCtx, normAddrCached);
+  } = indexLiveAgentsAndTerms(liveAgents, allTerminals, idCtx, normAddrCached, opts?.termsByCanonical || null);
 
   const addrSet = new Set();
   const seenCanonical = new Set();
@@ -436,7 +441,7 @@ export function collectAgentCards(state, liveAgents, allTerminals, focusedInfo, 
       if (norm?.ok && norm.canonical) {
         if (seenCanonical.has(norm.canonical)) return;
         seenCanonical.add(norm.canonical);
-        const preferred = termsByCanonical[norm.canonical]?.address || clean;
+        const preferred = termsByCanonical.get(norm.canonical)?.address || clean;
         addrSet.add(preferred);
         return;
       }
@@ -456,7 +461,7 @@ export function collectAgentCards(state, liveAgents, allTerminals, focusedInfo, 
   for (const a of liveAgents || []) {
     if (!a?.address || isShepherdTerminal(a)) continue;
     const aNorm = idCtx ? normAddrCached(a.address) : null;
-    const aTerm = termsByAddr[a.address] || (aNorm?.ok && aNorm.canonical ? termsByCanonical[aNorm.canonical] : null) || null;
+    const aTerm = termsByAddr[a.address] || (aNorm?.ok && aNorm.canonical ? termsByCanonical.get(aNorm.canonical) : null) || null;
     if (aTerm && (isShepherdTerminal(aTerm) || aTerm.labels?.["team.shell"] === "1" || aTerm.state === "finished")) {
       continue;
     }
@@ -495,7 +500,7 @@ export function collectAgentCards(state, liveAgents, allTerminals, focusedInfo, 
       agentEntry = agentsByCanonical[canonicalAddress] || null;
       agentIndex = agentEntry ? agentIndexByCanonical[canonicalAddress] : null;
     }
-    const term = termsByAddr[address] || (canonicalAddress ? termsByCanonical[canonicalAddress] : null) || null;
+    const term = termsByAddr[address] || (canonicalAddress ? termsByCanonical.get(canonicalAddress) : null) || null;
     if (isShepherdTerminal(term) || isShepherdTerminal(agentEntry)) continue;
     if (term?.labels?.["team.shell"] === "1") continue;
     cards.push(

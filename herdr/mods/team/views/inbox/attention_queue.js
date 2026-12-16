@@ -141,6 +141,7 @@ export function renderQueueFilterBar(view, t, {
           (_e, evCx) => {
             ib.queueFilter = f.id;
             ib.showSnoozed = false;
+            ib.queueLimit = DEFAULT_QUEUE_LIMIT;
             ib.queueHandle?.focus?.();
             evCx.notify();
           },
@@ -162,6 +163,7 @@ export function renderQueueFilterBar(view, t, {
           Boolean(showSnoozed),
           (_e, evCx) => {
             ib.showSnoozed = !ib.showSnoozed;
+            ib.queueLimit = DEFAULT_QUEUE_LIMIT;
             ib.queueHandle?.focus?.();
             evCx.notify();
           },
@@ -196,6 +198,61 @@ export function renderQueueFilterBar(view, t, {
     );
 }
 
+export const DEFAULT_QUEUE_LIMIT = 15;
+
+export function renderQueuePager(t, ib, shownCount, totalCount, hiddenCount, queueLimit) {
+  return h_flex()
+    .id("inbox-queue-pager")
+    .flex_none()
+    .px(9)
+    .py(6)
+    .gap(8)
+    .items_center()
+    .rounded(8)
+    .bg(t.surface)
+    .border_1()
+    .border_color(t.border)
+    .child(
+      div()
+        .flex_1()
+        .text_size(10.5)
+        .text_color(t.muted)
+        .child(
+          hiddenCount > 0
+            ? `Showing top ${shownCount} of ${totalCount} attention items (${hiddenCount} more)`
+            : `Showing all ${totalCount} attention items`,
+        ),
+    )
+    .when(hiddenCount > 0, (el) =>
+      el.child(
+        btn(t, "inbox-queue-show-more", `Show +${DEFAULT_QUEUE_LIMIT} more (${hiddenCount} left)`, {
+          px: 8,
+          py: 3,
+          textSize: 10.5,
+          tooltip: `Load ${DEFAULT_QUEUE_LIMIT} more attention items`,
+          onClick: (_e, evCx) => {
+            ib.queueLimit = queueLimit + DEFAULT_QUEUE_LIMIT;
+            evCx.notify();
+          },
+        }),
+      ),
+    )
+    .when(queueLimit > DEFAULT_QUEUE_LIMIT, (el) =>
+      el.child(
+        btn(t, "inbox-queue-reset-limit", `Top ${DEFAULT_QUEUE_LIMIT}`, {
+          px: 8,
+          py: 3,
+          textSize: 10.5,
+          tooltip: `Collapse visible attention items back to top ${DEFAULT_QUEUE_LIMIT}`,
+          onClick: (_e, evCx) => {
+            ib.queueLimit = DEFAULT_QUEUE_LIMIT;
+            evCx.notify();
+          },
+        }),
+      ),
+    );
+}
+
 function renderSingleItemCoreCard(view, cx, t, state, connectedMachines, item, data, openBeadDetail) {
   if (item.kind === "question") {
     return renderOpenQuestionCards(view, t, state, [item.question], openBeadDetail)[0];
@@ -214,10 +271,16 @@ function renderSingleItemCoreCard(view, cx, t, state, connectedMachines, item, d
   }
   if (item.kind === "stalled_run") {
     const triageMap = item.triageProposal ? { [item.run.id]: item.triageProposal } : null;
-    return renderStalledRunCards(view, t, state, connectedMachines, [item.run], data.beadsById, triageMap)[0];
+    return renderStalledRunCards(view, t, state, connectedMachines, [item.run], data.beadsById, triageMap, {
+      allTerms: data.allTerms,
+      termsLookup: data.termsLookup,
+    })[0];
   }
   if (item.kind === "stalled_agent_queue") {
-    return renderStalledAgentQueueCard(view, t, state, connectedMachines, item, openBeadDetail);
+    return renderStalledAgentQueueCard(view, t, state, connectedMachines, item, openBeadDetail, {
+      allTerms: data.allTerms,
+      termsLookup: data.termsLookup,
+    });
   }
   if (item.kind === "copilot_triage") {
     return renderStandaloneTriageCard(view, t, state, item.proposal, openBeadDetail);
@@ -235,7 +298,11 @@ function renderSingleItemCoreCard(view, cx, t, state, connectedMachines, item, d
     return renderChainEscalationCards(view, t, state, [item.chainRun], openBeadDetail)[0];
   }
   if (item.kind === "needs_you_bead") {
-    return renderNeedsYouBeadCards(t, [item.bead], openBeadDetail, data.assignmentsByBead, view)[0];
+    return renderNeedsYouBeadCards(t, [item.bead], openBeadDetail, data.assignmentsByBead, view, {
+      state,
+      allTerms: data.allTerms,
+      termsLookup: data.termsLookup,
+    })[0];
   }
   if (item.kind === "review_bead") {
     return renderReviewBeadCards(
@@ -247,6 +314,14 @@ function renderSingleItemCoreCard(view, cx, t, state, connectedMachines, item, d
       data.latestRunsByBead,
       openBeadDetail,
       data.assignmentsByBead,
+      {
+        allTerms: data.allTerms,
+        termsByCanonical: data.termsByCanonical,
+        runsByTerminal: data.runsByTerminal,
+        profilesBySlug: data.profilesBySlug,
+        latestHandoffsByBead: data.latestHandoffsByBead,
+        latestMqByBead: data.latestMqByBead,
+      },
     )[0];
   }
   return null;
@@ -265,7 +340,7 @@ export function renderRankedQueueItem(view, cx, t, state, connectedMachines, ite
   const coreCard = renderSingleItemCoreCard(view, cx, t, state, connectedMachines, item, data, openBeadDetail);
   const tailVisible = selected || Boolean(ib.expandedEvidenceKeys?.has?.(item.key));
   const tailEl = tailVisible ? renderTerminalTailEvidence(t, item, ib, view) : null;
-  const canTail = Boolean(resolveTerminalReadTarget(item, state));
+  const canTail = Boolean(resolveTerminalReadTarget(item, state, data?.termsLookup || data?.allTerms || null));
 
   return v_flex()
     .id(`inbox-queue-item-${idx}`)
