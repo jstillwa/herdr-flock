@@ -1,6 +1,6 @@
 // Data client for the Herdr Team mod (sync engine + re-exports).
 
-import { home, appHome, readTextFile, checking } from "herdr";
+import { home, appHome, readTextFile, checking, spaces, panes } from "herdr";
 import { expandHome, defaultConfig, parseConfigToml } from "./toml.js";
 import {
   buildIdentityContext,
@@ -245,7 +245,12 @@ export class TeamClient {
     const revKey = this.hubRevision === null || this.hubRevision === undefined ? "none" : String(this.hubRevision);
     const optVer = this._optimistic?.version || 0;
     const stateKey = `${revKey}\0${this.localMutationSeq || 0}\0${this._stateSyncSeq || 0}\0${optVer}`;
-    const termSig = computeTerminalsSignature(liveAgents, allTerminals, focusedInfo);
+    const spacesList = (typeof spaces === "function" ? spaces() : []) || [];
+    const panesList = (typeof panes === "function" ? panes() : []) || [];
+    const termSig = computeTerminalsSignature(liveAgents, allTerminals, focusedInfo, {
+      spaces: spacesList,
+      panes: panesList,
+    });
     const syncSeq = this._windowLabelSync?.seq || 0;
     const key = `${stateKey}\0${syncSeq}\0${termSig}`;
     const cached = this._fleetIndexesCache;
@@ -268,6 +273,8 @@ export class TeamClient {
     const indexes = buildFleetIndexes(targetState, liveAgents, allTerminals, focusedInfo, {
       syncState: this._windowLabelSync || null,
       staticIndexes,
+      spaces: spacesList,
+      panes: panesList,
     });
     this._fleetIndexesCache = {
       key,

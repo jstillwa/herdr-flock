@@ -2,10 +2,11 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { run, checking, notify } from "herdr";
+import { agents, checking, focused, notify, run, terminals } from "herdr";
 import { btn } from "../ui.js";
 import { renderWindowCaptionButtons } from "../window_controls.js";
 import { renderRoomTabsBar } from "./tabs.js";
+import { resolveFleetIndexes } from "../helpers/fleet_indexes.js";
 import {
   budgetToneColor,
   computeAgentBudget,
@@ -219,7 +220,11 @@ function renderAgentRoomHeaderRow(t, ctx, meta, mh, budget, budgetTone, budgetCh
 }
 
 export function renderRoomHeader(view, _cx, t, state) {
-  const ctx = getRoomContext(state, view);
+  const liveAgents = agents() || [];
+  const allTerms = terminals() || [];
+  const focusedInfo = focused();
+  const fleetIndexes = resolveFleetIndexes(view, state, liveAgents, allTerms, focusedInfo);
+  const ctx = getRoomContext(state, view, { liveAgents, allTerms, focusedInfo, fleetIndexes });
   const isShepherd = Boolean(ctx && isShepherdTerminal(ctx));
   const shepherdBusy = isShepherdBusy(view);
   const shepInfo = isShepherd ? getShepherdDisplayInfo(state, ctx) : null;
@@ -331,5 +336,5 @@ export function renderRoomHeader(view, _cx, t, state) {
       el.on_mouse_down("right", (_e, evCx) => openRoomAgentContextMenu(view, ctx, state, evCx)),
     )
     .child(topRow)
-    .child(renderRoomTabsBar(view, t, state, ctx));
+    .child(renderRoomTabsBar(view, t, state, ctx, { allTerms, focusedInfo, fleetIndexes }));
 }

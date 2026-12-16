@@ -30,6 +30,9 @@ const fleetIndexesMod = await import("../herdr/mods/team/views/helpers/fleet_ind
 const omnibarMod = await import("../herdr/mods/team/views/overlays/omnibar.js");
 const loadTeamMod = await import("../herdr/mods/team/views/overlays/load_team.js");
 const overlayRegistryMod = await import("../herdr/mods/team/views/overlays/registry.js");
+const roomMod = await import("../herdr/mods/team/views/room/index.js");
+const shellsDataMod = await import("../herdr/mods/team/views/shells/data.js");
+const cardsTreeMod = await import("../herdr/mods/team/views/helpers/cards_tree.js");
 
 function makeBaseState(overrides = {}) {
   return _makeBaseState({
@@ -745,4 +748,276 @@ test("12. Temps and Memory views paginate at 40 items while keeping full counts 
   findById(mTree, "mem-kind-all")._handlers.click({}, env.createCx());
   mTree = renderM();
   assert.equal(mCountIds(mTree), 40);
+});
+
+test("13. collectRoomShells matchingOnly matches full matching set, routeForCanonicalTerminal supports Map O(1), and renderRoomHeader reuses FleetIndexes", () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = helpersMod.buildIdentityContext(
+    { core: { id: "core-local", name: "local-box" } },
+    { machines: [{ id: "core-remote", name: "box-b", state: "connected" }] },
+  );
+  const spacesList = [
+    { id: "box-b/sp1", name: "alpha", named: true, machine: "box-b", tabs: [{ id: "box-b/tb1", index: 0, name: "main", named: true }] },
+    { id: "box-b/sp2", name: "beta", named: true, machine: "box-b", tabs: [{ id: "box-b/tb2", index: 0, name: "other", named: true }] },
+  ];
+  const terms = [
+    {
+      address: "box-b/t1",
+      state: "live",
+      status: "working",
+      name: "coder-1",
+      cwd: "/work/alpha",
+      space: "box-b/sp1",
+      tab: "box-b/tb1",
+      program: { key: "pi", name: "pi", agent: true, shell: false },
+      labels: { "team.agent": "coder", "team.project": "alpha" },
+    },
+    {
+      address: "box-b/sh-parent",
+      state: "live",
+      status: "idle",
+      name: "parent-sh",
+      cwd: "/work/other",
+      space: "box-b/sp2",
+      program: { key: "bash", name: "bash", agent: false, shell: true },
+      labels: { "team.shell": "1", "team.parent": "box-b/t1" },
+    },
+    {
+      address: "box-b/sh-folder",
+      state: "live",
+      status: "idle",
+      name: "folder-sh",
+      cwd: "/work/alpha/sub",
+      space: "box-b/sp2",
+      program: { key: "bash", name: "bash", agent: false, shell: true },
+      labels: {},
+    },
+  ];
+  for (let i = 0; i < 40; i += 1) {
+    terms.push({
+      address: `box-b/sh-other-${i}`,
+      state: "live",
+      status: "idle",
+      name: `other-${i}`,
+      cwd: `/work/unrelated-${i}`,
+      space: "box-b/sp2",
+      program: { key: "bash", name: "bash", agent: false, shell: true },
+      labels: {},
+    });
+  }
+  const liveAgents = [{ address: "box-b/t1", status: "working", focused: true, space: "box-b/sp1", tab: "box-b/tb1" }];
+  env.machines = [{ name: null, layout: "ready" }, { name: "box-b", layout: "ready" }];
+  env.spaces = spacesList;
+  env.panes = [{ pane: "p1", tab: "box-b/tb1", terminal: "box-b/t1" }];
+  env.terminals = terms;
+  env.agents = liveAgents;
+  env.focused = { agent: "box-b/t1", terminal: "box-b/t1" };
+
+  const state = makeBaseState({
+    identityContext: idCtx,
+    identityStatus: "ready",
+    agentProfiles: [{ slug: "coder", display_name: "Coder", role: "Implementer" }],
+  });
+  const client = new clientMod.TeamClient();
+  const fi = client.getFleetIndexes(state, liveAgents, terms, env.focused);
+
+  assert.ok(fi.spaceIndex && fi.spaceIndex.spaceById.has("box-b/sp1"), "FleetIndexes exposes cached spaceIndex");
+  assert.ok(fi.termsByCanonical instanceof Map && fi.termsByCanonical.has("core:core-remote/t1"), "FleetIndexes exposes termsByCanonical Map");
+
+  // routeForCanonicalTerminal parity between array and Map
+  const routeFromArr = helpersMod.routeForCanonicalTerminal("core:core-remote/sh-folder", idCtx, terms);
+  const routeFromMap = helpersMod.routeForCanonicalTerminal("core:core-remote/sh-folder", idCtx, fi.termsByCanonical);
+  assert.deepEqual(routeFromMap, routeFromArr);
+
+  // collectRoomShells matchingOnly matches full matching set and skips others
+  const ctx = fi.cards[0];
+  const full = shellsDataMod.collectRoomShells(ctx, state, terms, env.machines, { fleetIndexes: fi });
+  const fast = shellsDataMod.collectRoomShells(ctx, state, terms, env.machines, { fleetIndexes: fi, matchingOnly: true });
+  assert.deepEqual(fast.matching, full.matching);
+  assert.equal(fast.others.length, 0);
+  assert.equal(full.matching.length, 2);
+  assert.equal(full.others.length, 40);
+  assert.equal(full.all.length, 42);
+  // Full merged order matches direct sort
+  const expectedAll = [...full.matching, ...full.others].sort(shellsDataMod.compareRoomShells);
+  assert.deepEqual(full.all.map((s) => s.address), expectedAll.map((s) => s.address));
+
+  // renderRoomHeader builds FleetIndexes once on cold frame and renders companion shell tabs
+  const headerClient = new clientMod.TeamClient();
+  const headerView = createView("room-header", {}, state, headerClient);
+  globalThis.__HERDR_PERF_COUNTERS__ = {};
+  try {
+    const tree = roomMod.renderRoomHeader(headerView, env.createCx(), env.theme, state);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildFleetIndexes, 1, "room-header builds FleetIndexes once");
+    assert.ok(findById(tree, "room-tab-shell-box-b/sh-parent"));
+    assert.ok(findById(tree, "room-tab-shell-box-b/sh-folder"));
+    assert.equal(findById(tree, "room-tab-shell-box-b/sh-other-0"), null);
+  } finally {
+    delete globalThis.__HERDR_PERF_COUNTERS__;
+  }
+});
+
+test("14. Board reuses cached partition across terminal-only ticks and collectOrphanedLeadCards fast-paths and resolves orphans", () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = helpersMod.buildIdentityContext(
+    { core: { id: "core-local", name: "local-box" } },
+    { machines: [{ id: "core-remote", name: "box-b", state: "connected" }] },
+  );
+  const beads = Array.from({ length: 120 }, (_, i) => ({
+    id: `bd-${i + 1}`,
+    title: `Task ${i + 1}`,
+    status: i < 5 ? "open" : "closed",
+    priority: 2,
+    labels: ["project:alpha"],
+    updated_at: `2026-12-${String((i % 28) + 1).padStart(2, "0")}T10:00:00Z`,
+  }));
+  const terms = [
+    {
+      address: "t1",
+      state: "live",
+      status: "working",
+      turn: 1,
+      name: "worker-1",
+      labels: { "team.agent": "coder", "team.bead": "bd-1", "team.project": "alpha" },
+    },
+  ];
+  const liveAgents = [{ address: "t1", status: "working", focused: true }];
+  env.machines = [{ name: null, layout: "ready" }];
+  env.terminals = terms;
+  env.agents = liveAgents;
+  env.focused = { agent: "t1", terminal: "t1" };
+
+  const state = makeBaseState({
+    identityContext: idCtx,
+    identityStatus: "ready",
+    beads,
+    readyIds: new Set(["bd-1", "bd-2"]),
+    agentProfiles: [{ slug: "coder", display_name: "Coder", role: "Implementer" }],
+  });
+
+  const client = new clientMod.TeamClient();
+  const boardView = createView("panel", {}, state, client);
+  globalThis.__HERDR_PERF_COUNTERS__ = {};
+  try {
+    boardMod.renderBoard(boardView, env.createCx(), env.theme, state);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.partitionBeads, 1);
+
+    // Terminal-only tick busts termSig, but static FleetIndexes board partition cache hits
+    terms[0].turn = 2;
+    boardMod.renderBoard(boardView, env.createCx(), env.theme, state);
+    assert.equal(
+      globalThis.__HERDR_PERF_COUNTERS__.partitionBeads,
+      1,
+      "terminal-only tick must reuse static board partition without re-partitioning beads",
+    );
+
+    // Changing beads array invalidates static cache and recomputes once
+    const nextState = makeBaseState({
+      ...state,
+      beads: [...beads, { id: "bd-999", title: "New task", status: "open", priority: 1, labels: ["project:alpha"] }],
+    });
+    boardMod.renderBoard(boardView, env.createCx(), env.theme, nextState);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.partitionBeads, 2);
+  } finally {
+    delete globalThis.__HERDR_PERF_COUNTERS__;
+  }
+
+  // collectOrphanedLeadCards: empty fast path when no card has a dead parent
+  const fiNoOrphan = client.getFleetIndexes(state, liveAgents, terms, env.focused);
+  assert.deepEqual(
+    cardsTreeMod.collectOrphanedLeadCards(fiNoOrphan.cards, state, terms, {
+      idCtx,
+      termsByCanonical: fiNoOrphan.termsByCanonical,
+      t: env.theme,
+    }),
+    [],
+  );
+
+  // collectOrphanedLeadCards: resolves orphaned lead and picks latest run without sorting
+  const orphanTerms = [
+    { address: "box-b/t0", state: "finished", exit_code: 1, name: "old-lead", labels: { "team.lead": "1", "team.agent": "orchestrator", "team.project": "alpha" } },
+    { address: "box-b/t2", state: "live", status: "working", name: "child-1", labels: { "team.agent": "coder", "team.parent": "box-b/t0", "team.project": "alpha" } },
+  ];
+  const orphanAgents = [{ address: "box-b/t2", status: "working", focused: false }];
+  const orphanState = makeBaseState({
+    identityContext: idCtx,
+    identityStatus: "ready",
+    runs: [
+      { id: "r-old", agent: "orchestrator", machine: "core:core-remote", terminal: "core:core-remote/t0", status: "completed", started_at: "2026-12-01T08:00:00Z", repo: "/old" },
+      { id: "r-new", agent: "orchestrator", machine: "core:core-remote", terminal: "core:core-remote/t0", status: "exited_unreported", started_at: "2026-12-05T12:00:00Z", repo: "/new" },
+    ],
+    agentProfiles: [
+      { slug: "orchestrator", display_name: "Lead", role: "Orchestrator" },
+      { slug: "coder", display_name: "Coder", role: "Implementer" },
+    ],
+  });
+  env.terminals = orphanTerms;
+  env.agents = orphanAgents;
+  const fiOrphan = client.getFleetIndexes(orphanState, orphanAgents, orphanTerms, { agent: "box-b/t2" });
+  const orphans = cardsTreeMod.collectOrphanedLeadCards(fiOrphan.cards, orphanState, orphanTerms, {
+    idCtx,
+    termsByCanonical: fiOrphan.termsByCanonical,
+    t: env.theme,
+  });
+  assert.equal(orphans.length, 1);
+  assert.equal(orphans[0].address, "box-b/t0");
+  assert.equal(orphans[0].run?.id, "r-new");
+  assert.equal(orphans[0].repo, "/new");
+});
+
+test("15. Overview paginates at DEFAULT_OVERVIEW_LIMIT (30), expands, resets, and resets on filter changes", () => {
+  const env = resetHerdrTestEnv();
+  const terms = [];
+  const liveAgents = [];
+  for (let i = 1; i <= 45; i += 1) {
+    const addr = `t${i}`;
+    terms.push({
+      address: addr,
+      state: "live",
+      status: i <= 5 ? "working" : "idle",
+      name: `agent-${i}`,
+      cwd: "/work/repo",
+      program: { key: "pi", name: "pi", agent: true, shell: false },
+      labels: { "team.agent": "coder", "team.project": "alpha" },
+    });
+    liveAgents.push({ address: addr, status: i <= 5 ? "working" : "idle", focused: i === 1 });
+  }
+  env.machines = [{ name: null, layout: "ready" }];
+  env.terminals = terms;
+  env.agents = liveAgents;
+  env.focused = { agent: "t1", terminal: "t1" };
+
+  const state = makeBaseState({
+    agentProfiles: [{ slug: "coder", display_name: "Coder", role: "Implementer" }],
+  });
+  const ovView = createView("panel", {}, state);
+  ovView.overview.loadedOnce = true;
+
+  const renderOv = () => renderWithGuard(env, () => overviewMod.renderOverview(ovView, env.createCx(), env.theme, state));
+  const countCardRows = (tree) =>
+    (findById(tree, "ov-summary-list-scroll")?._children || []).filter((c) => c?._id?.startsWith("ov-summary-row-")).length;
+
+  let tree = renderOv();
+  assertNonEchoTooltips(tree, "overview-pager");
+  // 30 cards in 2-column grid = 15 rows
+  assert.equal(countCardRows(tree), 15);
+  assert.match(collectText(tree).join(" "), /45 agents/);
+  assert.match(collectText(findById(tree, "ov-show-more")).join(""), /Show \+30 more \(15 remaining\)/);
+
+  findById(tree, "ov-show-more")._handlers.click({}, env.createCx());
+  tree = renderOv();
+  // 45 cards in 2-column grid = 23 rows
+  assert.equal(countCardRows(tree), 23);
+  assert.ok(findById(tree, "ov-reset-limit"));
+
+  findById(tree, "ov-reset-limit")._handlers.click({}, env.createCx());
+  assert.equal(ovView.overview.displayLimit, overviewMod.DEFAULT_OVERVIEW_LIMIT);
+  tree = renderOv();
+  assert.equal(countCardRows(tree), 15);
+
+  // Expanding then switching status filter resets displayLimit back to 30
+  findById(tree, "ov-show-more")._handlers.click({}, env.createCx());
+  assert.equal(ovView.overview.displayLimit, overviewMod.DEFAULT_OVERVIEW_LIMIT * 2);
+  findById(tree, "ov-filter-working")._handlers.click({}, env.createCx());
+  assert.equal(ovView.overview.displayLimit, overviewMod.DEFAULT_OVERVIEW_LIMIT);
 });

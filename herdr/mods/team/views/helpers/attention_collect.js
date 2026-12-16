@@ -31,7 +31,9 @@ export function sortRunsActiveFirst(runs) {
     const aAct = isRunningStatus(a?.status) ? 1 : 0;
     const bAct = isRunningStatus(b?.status) ? 1 : 0;
     if (bAct !== aAct) return bAct - aAct;
-    return String(b?.started_at || "").localeCompare(String(a?.started_at || ""));
+    const ta = String(a?.started_at || "");
+    const tb = String(b?.started_at || "");
+    return tb < ta ? -1 : (tb > ta ? 1 : 0);
   });
 }
 

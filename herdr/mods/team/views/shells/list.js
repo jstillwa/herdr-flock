@@ -587,10 +587,15 @@ function renderShellsListBody(view, t, sections, shellData, selectedShell, confi
 export function renderShellsList(view, _cx, t, state) {
   const ls = ensureShellsListState(view);
   const allTerms = terminals() || [];
+  const liveAgents = agents() || [];
+  const focusedInfo = focused();
   const connectedMachines = machines();
-  const agentCtx = getRoomAgentContext(state, view);
-  const agentCards = resolveFleetIndexes(view, state, agents() || [], allTerms, focused()).cards;
-  const shellData = collectRoomShells(agentCtx, state, allTerms, connectedMachines, { agentCards });
+  const fleetIndexes = resolveFleetIndexes(view, state, liveAgents, allTerms, focusedInfo);
+  const agentCtx = getRoomAgentContext(state, view, { liveAgents, allTerms, focusedInfo, fleetIndexes });
+  const shellData = collectRoomShells(agentCtx, state, allTerms, connectedMachines, {
+    agentCards: fleetIndexes.cards,
+    fleetIndexes,
+  });
   const selectedShell = resolveSelectedShell(shellData.all, shared(SHARED_KEYS.SELECTED_SHELL));
   const machineOptions = collectShellMachines(shellData.all);
   if (ls.machineFilter !== SENTINELS.FILTER_ALL && !machineOptions.includes(ls.machineFilter)) {

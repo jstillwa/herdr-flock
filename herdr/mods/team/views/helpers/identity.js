@@ -619,13 +619,17 @@ export function routeForCanonicalTerminal(canonicalTerminal, identityCtx, allTer
   }
 
   let matchedTerm = null;
-  for (const term of allTerms || []) {
-    const addr = String(term?.address || "").trim();
-    if (!addr) continue;
-    const norm = normalizeTerminalAddress(addr, identityCtx);
-    if (!norm.ok || norm.canonical !== clean) continue;
-    if (!matchedTerm || (matchedTerm.state !== "live" && term.state === "live")) {
-      matchedTerm = term;
+  if (allTerms instanceof Map) {
+    matchedTerm = allTerms.get(clean) || null;
+  } else {
+    for (const term of allTerms || []) {
+      const addr = String(term?.address || "").trim();
+      if (!addr) continue;
+      const norm = normalizeTerminalAddress(addr, identityCtx);
+      if (!norm.ok || norm.canonical !== clean) continue;
+      if (!matchedTerm || (matchedTerm.state !== "live" && term.state === "live")) {
+        matchedTerm = term;
+      }
     }
   }
 

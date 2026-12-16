@@ -148,16 +148,17 @@ export function extractLayoutMeta(agentEntry = null, term = null, sum = null) {
   };
 }
 
-function applySyncedDisplayNames(cards, syncState, nowMs) {
+function applySyncedDisplayNames(cards, termRefs, agentEntryRefs, syncState, nowMs) {
   const ownerSet = computeCardTargetOwnership(cards);
-  for (const card of cards) {
+  for (let i = 0; i < cards.length; i += 1) {
+    const card = cards[i];
     card.displayName = resolveSyncedDisplayName({
       address: card.address,
       canonicalAddress: card.canonicalAddress,
       labels: card.labels,
       profile: card.profile,
-      term: card._termRef,
-      agentEntry: card._agentEntryRef,
+      term: termRefs[i],
+      agentEntry: agentEntryRefs[i],
       agentSlug: card.agentSlug,
       beadId: card.beadId,
       herdrTarget: card.herdrTarget,
@@ -165,8 +166,6 @@ function applySyncedDisplayNames(cards, syncState, nowMs) {
       isTargetOwner: ownerSet.has(card),
       nowMs,
     });
-    delete card._termRef;
-    delete card._agentEntryRef;
   }
 }
 
@@ -340,7 +339,6 @@ export function buildTerminalCard(term, agentEntry, indexes = {}, opts = {}) {
 
   return {
     address, canonicalAddress, canonicalMachine, machine, labels, herdrTarget,
-    ...(opts.resolveDisplayName ? {} : { _termRef: term, _agentEntryRef: agentEntry }),
     run, unresolvedRun, runStatus, agentSlug, profile, displayName,
     role, model, thinking, harness, oscStatus, beadId, bead, assignment,
     turn, startedAt, budget, cwd, project, ...roleFlags,
@@ -398,13 +396,16 @@ export function collectAgentCards(state, liveAgents, allTerminals, focusedInfo, 
   const preindexed = opts || {};
   const cardIndexes = buildTerminalCardIndexes(state, preindexed);
   const idCtx = cardIndexes.idCtx;
-  const spacesList = opts?.spaces !== undefined
-    ? (opts.spaces || [])
-    : ((typeof spaces === "function" ? spaces() : []) || []);
-  const panesList = opts?.panes !== undefined
-    ? (opts.panes || [])
-    : ((typeof panes === "function" ? panes() : []) || []);
-  const spaceIndex = buildHerdrSpaceIndex(spacesList, panesList, liveAgents, idCtx);
+  const spaceIndex = opts?.spaceIndex || buildHerdrSpaceIndex(
+    opts?.spaces !== undefined
+      ? (opts.spaces || [])
+      : ((typeof spaces === "function" ? spaces() : []) || []),
+    opts?.panes !== undefined
+      ? (opts.panes || [])
+      : ((typeof panes === "function" ? panes() : []) || []),
+    liveAgents,
+    idCtx,
+  );
   const syncState = opts?.syncState || null;
   const normCache = new Map();
   const normAddrCached = (raw) => {
@@ -482,6 +483,8 @@ export function collectAgentCards(state, liveAgents, allTerminals, focusedInfo, 
     budgetNowMs,
   };
   const cards = [];
+  const termRefs = [];
+  const agentEntryRefs = [];
 
   for (const address of addrSet) {
     const normAddr = idCtx ? normAddrCached(address) : null;
@@ -504,9 +507,11 @@ export function collectAgentCards(state, liveAgents, allTerminals, focusedInfo, 
         defaultRole: "Agent",
       }),
     );
+    termRefs.push(term);
+    agentEntryRefs.push(agentEntry);
   }
 
-  applySyncedDisplayNames(cards, syncState, budgetNowMs);
+  applySyncedDisplayNames(cards, termRefs, agentEntryRefs, syncState, budgetNowMs);
   applyFlockRollup(cards);
   return cards;
 }

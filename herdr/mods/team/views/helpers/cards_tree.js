@@ -355,47 +355,83 @@ export function findAgentState(state, agentSlug, _preferredScope = "") {
   };
 }
 
-function buildOrphanLookups(cards, state, allTerminals, idCtx) {
+function buildOrphanLiveLookups(cards, allTerminals, idCtx, prebuiltTermsByCanonical = null) {
   const { leadsByAddr, leadsByCanonical } = buildLeadLookup(cards);
   const liveTermSet = new Set();
   for (const card of cards || []) {
     if (card?.address) liveTermSet.add(card.address);
     if (card?.canonicalAddress) liveTermSet.add(card.canonicalAddress);
   }
+  if (prebuiltTermsByCanonical instanceof Map) {
+    for (const [canon, term] of prebuiltTermsByCanonical.entries()) {
+      if (term?.state === "live") {
+        liveTermSet.add(canon);
+        const addr = String(term.address || "").trim();
+        if (addr) liveTermSet.add(addr);
+      }
+    }
+    for (const term of allTerminals || []) {
+      if (term?.state === "live" && term?.address) {
+        const addr = String(term.address).trim();
+        if (addr) liveTermSet.add(addr);
+      }
+    }
+  } else {
+    for (const term of allTerminals || []) {
+      if (term?.state !== "live") continue;
+      const addr = String(term?.address || "").trim();
+      if (!addr) continue;
+      liveTermSet.add(addr);
+      if (idCtx) {
+        const norm = normalizeTerminalAddress(addr, idCtx);
+        if (norm?.ok && norm.canonical) liveTermSet.add(norm.canonical);
+      }
+    }
+  }
+  return { leadsByAddr, leadsByCanonical, liveTermSet };
+}
+
+function buildOrphanMetaLookups(state, allTerminals, idCtx, prebuiltTermsByCanonical = null) {
   const termsByAddr = {};
-  const termsByCanonical = {};
+  const termsByCanonicalMap = prebuiltTermsByCanonical instanceof Map ? prebuiltTermsByCanonical : new Map();
+  const buildCanonMap = !(prebuiltTermsByCanonical instanceof Map);
   for (const term of allTerminals || []) {
     const addr = String(term?.address || "").trim();
     if (!addr) continue;
     if (!termsByAddr[addr] || term.state === "live") termsByAddr[addr] = term;
-    const norm = idCtx ? normalizeTerminalAddress(addr, idCtx) : null;
-    if (norm?.ok && norm.canonical) {
-      if (!termsByCanonical[norm.canonical] || term.state === "live") {
-        termsByCanonical[norm.canonical] = term;
+    if (buildCanonMap && idCtx) {
+      const norm = normalizeTerminalAddress(addr, idCtx);
+      if (norm?.ok && norm.canonical) {
+        const prev = termsByCanonicalMap.get(norm.canonical);
+        if (!prev || (prev.state !== "live" && term.state === "live")) {
+          termsByCanonicalMap.set(norm.canonical, term);
+        }
       }
-      if (term.state === "live") liveTermSet.add(norm.canonical);
     }
-    if (term.state === "live") liveTermSet.add(addr);
   }
   const latestRunByTerm = {};
-  const sortedRuns = [...(state?.runs || [])].sort((a, b) =>
-    String(b?.started_at || "").localeCompare(String(a?.started_at || "")),
-  );
-  for (const run of sortedRuns) {
+  for (const run of state?.runs || []) {
     if (!run || run.identity_state === "unresolved") continue;
     const rTerm = String(run.terminal || "").trim();
     if (!rTerm) continue;
-    if (!latestRunByTerm[rTerm]) latestRunByTerm[rTerm] = run;
+    const started = String(run.started_at || "");
+    const prevRaw = latestRunByTerm[rTerm];
+    if (!prevRaw || started > String(prevRaw.started_at || "")) {
+      latestRunByTerm[rTerm] = run;
+    }
     const norm = idCtx ? normalizeTerminalAddress(rTerm, idCtx) : null;
-    if (norm?.ok && norm.canonical && !latestRunByTerm[norm.canonical]) {
-      latestRunByTerm[norm.canonical] = run;
+    if (norm?.ok && norm.canonical && norm.canonical !== rTerm) {
+      const prevCanon = latestRunByTerm[norm.canonical];
+      if (!prevCanon || started > String(prevCanon.started_at || "")) {
+        latestRunByTerm[norm.canonical] = run;
+      }
     }
   }
   const profilesBySlug = {};
   for (const p of state?.agentProfiles || []) {
     if (p?.slug) profilesBySlug[p.slug] = p;
   }
-  return { leadsByAddr, leadsByCanonical, liveTermSet, termsByAddr, termsByCanonical, latestRunByTerm, profilesBySlug };
+  return { termsByAddr, termsByCanonicalMap, latestRunByTerm, profilesBySlug };
 }
 
 function resolveOrphanParentKey(card, { leadsByAddr, leadsByCanonical, liveTermSet }) {
@@ -417,8 +453,8 @@ function resolveOrphanParentKey(card, { leadsByAddr, leadsByCanonical, liveTermS
 }
 
 function resolveOrphanLeadMeta(groupKey, rawParent, kids, state, allTerminals, idCtx, lookups, t) {
-  const { termsByAddr, termsByCanonical, latestRunByTerm, profilesBySlug } = lookups;
-  const deadTerm = termsByCanonical[groupKey] || termsByAddr[groupKey] || termsByAddr[rawParent] || null;
+  const { termsByAddr, termsByCanonicalMap, latestRunByTerm, profilesBySlug } = lookups;
+  const deadTerm = termsByCanonicalMap.get(groupKey) || termsByAddr[groupKey] || termsByAddr[rawParent] || null;
   const deadRun = latestRunByTerm[groupKey] || latestRunByTerm[rawParent] || null;
   const firstKid = kids[0];
   const normKey = idCtx ? normalizeTerminalAddress(groupKey, idCtx) : null;
@@ -431,7 +467,9 @@ function resolveOrphanLeadMeta(groupKey, rawParent, kids, state, allTerminals, i
   const machine = canonicalMachine
     ? machineDisplayLabel(canonicalMachine, idCtx)
     : (groupKey.includes("/") ? groupKey.split("/")[0] : (firstKid.machine || "local"));
-  const route = canonicalAddress && idCtx ? routeForCanonicalTerminal(canonicalAddress, idCtx, allTerminals) : null;
+  const route = canonicalAddress && idCtx
+    ? routeForCanonicalTerminal(canonicalAddress, idCtx, termsByCanonicalMap.size > 0 ? termsByCanonicalMap : allTerminals)
+    : null;
   const uiAddress = (route?.ok && route.uiAddress)
     ? route.uiAddress
     : (deadTerm?.address || (canonicalAddress.includes("/") ? `${machine}/${canonicalAddress.slice(canonicalAddress.indexOf("/") + 1)}` : (rawParent || groupKey)));
@@ -509,11 +547,12 @@ export function collectOrphanedLeadCards(cards, state, allTerminals, opts = {}) 
   const list = Array.isArray(cards) ? cards : [];
   if (list.length === 0) return [];
   const idCtx = opts?.idCtx !== undefined ? opts.idCtx : getIdentityContext(state);
-  const lookups = buildOrphanLookups(list, state, allTerminals, idCtx);
+  const prebuiltCanon = opts?.termsByCanonical instanceof Map ? opts.termsByCanonical : null;
+  const liveLookups = buildOrphanLiveLookups(list, allTerminals, idCtx, prebuiltCanon);
   const groups = new Map();
   const rawParentByKey = {};
   for (const card of list) {
-    const resolved = resolveOrphanParentKey(card, lookups);
+    const resolved = resolveOrphanParentKey(card, liveLookups);
     if (!resolved) continue;
     if (!groups.has(resolved.key)) {
       groups.set(resolved.key, []);
@@ -521,9 +560,11 @@ export function collectOrphanedLeadCards(cards, state, allTerminals, opts = {}) 
     }
     groups.get(resolved.key).push(card);
   }
+  if (groups.size === 0) return [];
+  const metaLookups = buildOrphanMetaLookups(state, allTerminals, idCtx, prebuiltCanon);
   const out = [];
   for (const [groupKey, kids] of groups.entries()) {
-    out.push(resolveOrphanLeadMeta(groupKey, rawParentByKey[groupKey], kids, state, allTerminals, idCtx, lookups, opts?.t));
+    out.push(resolveOrphanLeadMeta(groupKey, rawParentByKey[groupKey], kids, state, allTerminals, idCtx, metaLookups, opts?.t));
   }
   return out;
 }

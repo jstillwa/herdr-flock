@@ -11,11 +11,11 @@ import {
 import { resolveFleetIndexes } from "../helpers/fleet_indexes.js";
 import { openAgentContextMenu } from "../overlays/menus.js";
 
-export function getRoomContext(state, view = null) {
-  const liveAgents = agents();
-  const allTerms = terminals();
-  const rawFocused = focused();
-  const fleetIndexes = resolveFleetIndexes(view, state, liveAgents, allTerms, rawFocused);
+export function getRoomContext(state, view = null, preloaded = null) {
+  const liveAgents = preloaded?.liveAgents !== undefined ? preloaded.liveAgents : agents();
+  const allTerms = preloaded?.allTerms !== undefined ? preloaded.allTerms : terminals();
+  const rawFocused = preloaded?.focusedInfo !== undefined ? preloaded.focusedInfo : focused();
+  const fleetIndexes = preloaded?.fleetIndexes || resolveFleetIndexes(view, state, liveAgents, allTerms, rawFocused);
   const syncState = view?.client?._windowLabelSync || null;
   return resolveFocusedContext(
     state,
