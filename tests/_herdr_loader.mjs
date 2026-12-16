@@ -119,12 +119,15 @@ export function resolveGpuiKitDtsPath(explicitPath = null) {
   if (typeof process.env.HERDR_GPUI_KIT_DTS === "string" && process.env.HERDR_GPUI_KIT_DTS.trim()) {
     candidates.push(process.env.HERDR_GPUI_KIT_DTS.trim());
   }
+  const hasExplicitAppHome = Boolean(process.env.HERDR_APP_HOME && process.env.HERDR_APP_HOME.trim());
   const appHome = (process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config", "herdr-app")).trim();
   if (appHome) {
     candidates.push(path.join(appHome, "gpui-kit.d.ts"));
   }
-  candidates.push(path.join(process.cwd(), "gpui-kit.d.ts"));
-  candidates.push(path.join(process.cwd(), "herdr", "mods", "team", "gpui-kit.d.ts"));
+  if (!hasExplicitAppHome) {
+    candidates.push(path.join(process.cwd(), "gpui-kit.d.ts"));
+    candidates.push(path.join(process.cwd(), "herdr", "mods", "team", "gpui-kit.d.ts"));
+  }
 
   for (const candidate of candidates) {
     try {

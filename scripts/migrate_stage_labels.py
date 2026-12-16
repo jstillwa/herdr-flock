@@ -26,13 +26,13 @@ REPO_SRC = Path(__file__).resolve().parent.parent / "src"
 if str(REPO_SRC) not in sys.path:
     sys.path.insert(0, str(REPO_SRC))
 
-from herdr_team.beads import BeadsError, BeadsHttpClient
-from herdr_team.commands._common import (
+from herdr_team.beads import BeadsError, BeadsHttpClient  # noqa: E402
+from herdr_team.commands._common import (  # noqa: E402
     LEGACY_STAGE_LABELS,
     is_reserved_stage_label,
     open_bd_client,
 )
-from herdr_team.config import load_config
+from herdr_team.config import load_config  # noqa: E402
 
 
 def plan_bead_stage_migration(bead: dict[str, Any]) -> dict[str, Any] | None:
