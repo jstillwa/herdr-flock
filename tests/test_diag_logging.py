@@ -307,3 +307,42 @@ def test_team_logs_command_merges_filters_summarizes_and_clears(
     assert parse_since_arg("30m", now=ref) == ref - timedelta(minutes=30)
     assert parse_since_arg("2h", now=ref) == ref - timedelta(hours=2)
     assert summarize_diag_logs([], state_dir=tmp_path)["total"] == 0
+
+
+def test_diag_log_paths_resolves_windows_localappdata_drain_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from herdr_team.core import diag_log
+
+    fake_home = tmp_path / "home"
+    fake_local = tmp_path / "LocalAppData"
+    win_drain = fake_local / "herdr-team" / "drain.log"
+    win_drain.parent.mkdir(parents=True)
+    win_drain.write_text("drain tick error: Hub API error (0): timed out\n", encoding="utf-8")
+
+    monkeypatch.delenv("HERDR_TEAM_STATE_DIR", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_local))
+    monkeypatch.setattr(diag_log.os, "name", "nt")
+    monkeypatch.setattr(diag_log.Path, "home", classmethod(lambda cls: fake_home))
+
+    # Default state dir has no drain.log -> falls back to %LOCALAPPDATA%\herdr-team\drain.log on Windows
+    paths = diag_log.diag_log_paths()
+    assert paths["drain"] == win_drain
+    entries = read_diag_logs(sources=["drain"], min_level="error")
+    assert len(entries) == 1
+    assert entries[0]["event"] == "drain_timeout"
+
+    # Explicit state_dir override stays isolated to that directory
+    explicit_dir = tmp_path / "custom-state"
+    assert diag_log.diag_log_paths(explicit_dir)["drain"] == explicit_dir / "drain.log"
+
+    # Explicit HERDR_TEAM_STATE_DIR override also stays isolated
+    monkeypatch.setenv("HERDR_TEAM_STATE_DIR", str(explicit_dir))
+    assert diag_log.diag_log_paths()["drain"] == explicit_dir / "drain.log"
+    monkeypatch.delenv("HERDR_TEAM_STATE_DIR", raising=False)
+
+    # If state_dir/drain.log exists, it takes precedence over LOCALAPPDATA
+    primary_drain = fake_home / ".local" / "state" / "herdr-team" / "drain.log"
+    primary_drain.parent.mkdir(parents=True)
+    primary_drain.write_text("ok\n", encoding="utf-8")
+    assert diag_log.diag_log_paths()["drain"] == primary_drain
