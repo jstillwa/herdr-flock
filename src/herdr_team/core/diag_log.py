@@ -51,14 +51,26 @@ def default_state_dir(home_dir: Path | str | None = None) -> Path:
     return base / ".local" / "state" / "herdr-team"
 
 
+def _default_drain_log_path(base: Path, *, explicit_state_dir: bool) -> Path:
+    primary = base / "drain.log"
+    if explicit_state_dir or primary.is_file():
+        return primary
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return Path(local_app_data) / "herdr-team" / "drain.log"
+    return primary
+
+
 def diag_log_paths(state_dir: Path | str | None = None) -> dict[str, Path]:
     """Return canonical diagnostic log file paths keyed by source."""
+    explicit = state_dir is not None or bool(os.environ.get("HERDR_TEAM_STATE_DIR", "").strip())
     base = Path(state_dir).expanduser() if state_dir is not None else default_state_dir()
     return {
         "hub": base / "hub.log.jsonl",
         "client": base / "client.log.jsonl",
         "cli": base / "cli.log.jsonl",
-        "drain": base / "drain.log",
+        "drain": _default_drain_log_path(base, explicit_state_dir=explicit),
     }
 
 

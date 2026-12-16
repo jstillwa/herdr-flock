@@ -635,7 +635,8 @@ def execute_copilot_approval(
         rule_body = str(ov.get("body") or payload.get("body") or existing.get("summary") or "").strip()
         scope_type = str(ov.get("scope_type") or payload.get("scope_type") or "global").strip()
         scope_value = str(ov.get("scope_value") if "scope_value" in ov else (payload.get("scope_value") or "")).strip()
-        priority = int(ov.get("priority") if ov.get("priority") is not None else (payload.get("priority") or 100))
+        raw_priority = ov.get("priority")
+        priority = int(raw_priority if raw_priority is not None else (payload.get("priority") or 100))
         claim_state, claimed = store.claim_copilot_proposal(
             proposal_id, new_status="approved", decision_note=decision_note
         )
@@ -708,11 +709,11 @@ def execute_copilot_approval(
         return "failed", {"detail": str(exc), "proposal": failed or claimed}
 
 
-from herdr_team._copilot_digest_retro import (
+from herdr_team._copilot_digest_retro import (  # noqa: E402
     generate_shepherd_digest,
     run_bead_close_retro,
 )
-from herdr_team._memory_upkeep import (
+from herdr_team._memory_upkeep import (  # noqa: E402
     apply_memory_upkeep_item,
     run_memory_upkeep_pass,
 )

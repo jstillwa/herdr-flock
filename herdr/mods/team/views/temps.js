@@ -603,14 +603,20 @@ export function renderTemps(view, _cx, t, state) {
   const idCtx = getIdentityContext(state);
   const allTerms = terminals() || [];
   const liveTermsByCanonical = {};
+  const termsByCanonicalMap = new Map();
   for (const term of allTerms) {
-    if (term?.state === "live" && term?.address) {
-      if (idCtx) {
-        const norm = normalizeTerminalAddress(term.address, idCtx);
-        if (norm.ok && norm.canonical) liveTermsByCanonical[norm.canonical] = term;
-      } else if (isCanonicalTerminal(term.address)) {
-        liveTermsByCanonical[term.address] = term;
+    if (!term?.address) continue;
+    if (idCtx) {
+      const norm = normalizeTerminalAddress(term.address, idCtx);
+      if (norm.ok && norm.canonical) {
+        const prev = termsByCanonicalMap.get(norm.canonical);
+        if (!prev || (prev.state !== "live" && term.state === "live")) {
+          termsByCanonicalMap.set(norm.canonical, term);
+        }
+        if (term.state === "live") liveTermsByCanonical[norm.canonical] = term;
       }
+    } else if (term.state === "live" && isCanonicalTerminal(term.address)) {
+      liveTermsByCanonical[term.address] = term;
     }
   }
   const connectedMachines = machines();
@@ -726,7 +732,7 @@ export function renderTemps(view, _cx, t, state) {
         .children(
           visibleRuns.map((r) =>
             renderTempRunCard(
-              view, t, state, r, beadsById, liveTermsByCanonical, connectedMachines, idCtx, allTerms,
+              view, t, state, r, beadsById, liveTermsByCanonical, connectedMachines, idCtx, termsByCanonicalMap.size > 0 ? termsByCanonicalMap : allTerms,
             ),
           ),
         )

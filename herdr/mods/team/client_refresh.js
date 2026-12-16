@@ -30,6 +30,13 @@ export const LOCAL_MAINTENANCE_INTERVAL_MS = 5000;
 const SSE_BACKOFF_MS = [1000, 2000, 5000, 15000, 30000];
 const SSE_REVISION_DEBOUNCE_MS = 150;
 
+function cancelTimer(timer) {
+  if (!timer) return null;
+  if (typeof timer.cancel === "function") timer.cancel();
+  timer.canceled = true;
+  return null;
+}
+
 export const teamClientRefreshMethods = {
   computeDigest() {
     const base = {
@@ -391,26 +398,14 @@ export const teamClientRefreshMethods = {
   stopEventStream() {
     this._sseStopped = true;
     this.sseConnected = false;
-    if (this.sseReconnectTimer) {
-      if (typeof this.sseReconnectTimer.cancel === "function") {
-        this.sseReconnectTimer.cancel();
-      }
-      this.sseReconnectTimer.canceled = true;
-      this.sseReconnectTimer = null;
-    }
-    if (this._sseDebounceTimer) {
-      if (typeof this._sseDebounceTimer.cancel === "function") {
-        this._sseDebounceTimer.cancel();
-      }
-      this._sseDebounceTimer.canceled = true;
-      this._sseDebounceTimer = null;
-    }
+    this.sseInFlight = null;
+    this._sseReconnectDueAt = 0;
+    this.sseReconnectTimer = cancelTimer(this.sseReconnectTimer);
+    this._sseDebounceTimer = cancelTimer(this._sseDebounceTimer);
     this._sseDebouncedRevision = null;
     if (this._sseSignal) {
       this._sseSignal.aborted = true;
-      if (typeof this._sseSignal.closeSocket === "function") {
-        this._sseSignal.closeSocket();
-      }
+      if (typeof this._sseSignal.closeSocket === "function") this._sseSignal.closeSocket();
       this._sseSignal = null;
     }
   },
@@ -471,17 +466,24 @@ export const teamClientRefreshMethods = {
     const idx = Math.min(this.sseReconnectAttempt || 0, SSE_BACKOFF_MS.length - 1);
     const delayMs = SSE_BACKOFF_MS[idx];
     this.sseReconnectAttempt = (this.sseReconnectAttempt || 0) + 1;
+    this._sseReconnectDueAt = Date.now() + delayMs;
     recordDiagEvent({ level: "warn", event: "sse_reconnect", target: this.sseHubUrl || "/events", attempt: this.sseReconnectAttempt, detail: `retry in ${delayMs}ms` });
     this.sseReconnectTimer = cx.timer.after(delayMs, (timerCx) => {
       this.sseReconnectTimer = null;
+      this._sseReconnectDueAt = 0;
       this.startEventStream(timerCx, { onChange });
     });
   },
 
   ensureEventStream(cx, opts = {}) {
     if (checking() || this._sseStopped || this.sseUnsupported) return;
-    if (!this.hasFeature("events") || !this.hubToken) return;
-    if (this.sseInFlight || this.sseReconnectTimer) return;
+    if (!this.hasFeature("events") || !this.hubToken || this.sseInFlight) return;
+    if (this.sseReconnectTimer) {
+      const dueAt = Number(this._sseReconnectDueAt) || 0;
+      if (dueAt <= 0 || Date.now() < dueAt + 5000) return;
+      this.sseReconnectTimer = cancelTimer(this.sseReconnectTimer);
+      this._sseReconnectDueAt = 0;
+    }
     this.startEventStream(cx, opts);
   },
 
@@ -520,10 +522,12 @@ export const teamClientRefreshMethods = {
           signal,
           connectFn: opts?.connectFn || null,
           onOpen: () => {
+            if (signal.aborted || this._sseSignal !== signal) return;
             this.sseConnected = true;
             this.sseReconnectAttempt = 0;
           },
           onRevision: (rev) => {
+            if (signal.aborted || this._sseSignal !== signal) return;
             this._handleSseRevision(streamCx, rev, onChange, debounceMs);
           },
         });
@@ -532,18 +536,15 @@ export const teamClientRefreshMethods = {
       } finally {
         if (this._sseSignal === signal) {
           this._sseSignal = null;
+          this.sseConnected = false;
+          this.sseInFlight = null;
         }
-        this.sseConnected = false;
-        this.sseInFlight = null;
       }
 
       if (result.reason === "not_found" || result.reason === "unsupported") {
         this.sseUnsupported = true;
       } else if (
-        result.reason !== "aborted" &&
-        result.reason !== "checking" &&
-        result.reason !== "stopped" &&
-        !this._sseStopped
+        result.reason !== "aborted" && result.reason !== "checking" && result.reason !== "stopped" && !this._sseStopped
       ) {
         this._scheduleSseReconnect(streamCx, onChange);
       }
@@ -718,9 +719,10 @@ export const teamClientRefreshMethods = {
     } finally {
       settled = true;
       if (myEpoch === this.refreshEpoch) {
-        this.lastFullRefreshCompletedAt = Date.now();
+        const completedAt = Date.now();
+        this.lastFullRefreshCompletedAt = completedAt;
         this.inFlight = null;
-        this.lastFetchAt = Date.now();
+        this.lastFetchAt = completedAt;
         if (sleepFn && this._activeSleep === sleepFn) this._activeSleep = null;
       }
     }

@@ -13,7 +13,10 @@ import {
   indexAssignmentsByTerminal,
   indexLatestRunsByBead,
   indexOpenChildrenByParent,
+  isBeadArchived,
+  partitionBeads,
 } from "./beads.js";
+import { buildHerdrSpaceIndex } from "./window_labels_targets.js";
 import {
   computeBeadDependentsCountMap,
 } from "./attention.js";
@@ -39,7 +42,7 @@ function serializeLabels(labels) {
   return out;
 }
 
-export function computeTerminalsSignature(liveAgents, allTerminals, focusedInfo) {
+export function computeTerminalsSignature(liveAgents, allTerminals, focusedInfo, opts = null) {
   const terms = Array.isArray(allTerminals) ? allTerminals : [];
   const agentsList = Array.isArray(liveAgents) ? liveAgents : [];
   let out =
@@ -110,7 +113,9 @@ export function computeTerminalsSignature(liveAgents, allTerminals, focusedInfo)
       (prog?.key || "") + "\x1e" +
       (prog?.name || "");
   }
-  const spacesList = (typeof spaces === "function" ? spaces() : []) || [];
+  const spacesList = opts?.spaces !== undefined
+    ? (opts.spaces || [])
+    : ((typeof spaces === "function" ? spaces() : []) || []);
   out += "\x1d" + spacesList.length;
   for (let i = 0; i < spacesList.length; i += 1) {
     const sp = spacesList[i];
@@ -129,7 +134,9 @@ export function computeTerminalsSignature(liveAgents, allTerminals, focusedInfo)
       out += (tb.id || "") + ":" + (tb.named ? 1 : 0) + ":" + (tb.name || "");
     }
   }
-  const panesList = (typeof panes === "function" ? panes() : []) || [];
+  const panesList = opts?.panes !== undefined
+    ? (opts.panes || [])
+    : ((typeof panes === "function" ? panes() : []) || []);
   out += "\x1d" + panesList.length;
   for (let i = 0; i < panesList.length; i += 1) {
     const p = panesList[i];
@@ -447,7 +454,84 @@ export function buildStaticFleetIndexes(state) {
     _handoffInFlightIndex: null,
     _depCounts: null,
     _beadsByIdObj: null,
+    _boardPartitionCache: new Map(),
   };
+}
+
+function indexTerminalsByCanonical(allTerms, idCtx) {
+  const map = new Map();
+  if (!idCtx) return map;
+  for (let i = 0; i < allTerms.length; i += 1) {
+    const term = allTerms[i];
+    const addr = String(term?.address || "").trim();
+    if (!addr) continue;
+    const norm = normalizeTerminalAddress(addr, idCtx);
+    if (!norm.ok || !norm.canonical) continue;
+    const prev = map.get(norm.canonical);
+    if (!prev || (prev.state !== "live" && term.state === "live")) {
+      map.set(norm.canonical, term);
+    }
+  }
+  return map;
+}
+
+function getOrComputeBoardPartition(staticIdx, state, selectedProject, showArchived) {
+  const cleanProj = String(selectedProject || SENTINELS.FILTER_ALL).trim() || SENTINELS.FILTER_ALL;
+  const cacheKey = `${cleanProj}\0${showArchived ? 1 : 0}`;
+  const hit = staticIdx._boardPartitionCache.get(cacheKey);
+  if (hit) return hit;
+  const { allBeads, runsByBead, assignmentsByBead } = staticIdx;
+  const projectBeads = cleanProj === SENTINELS.FILTER_ALL
+    ? allBeads
+    : allBeads.filter((b) => beadMatchesProject(b, cleanProj));
+  let archivedDoneCount = 0;
+  const visibleProjectBeads = showArchived ? projectBeads : [];
+  for (let i = 0; i < projectBeads.length; i += 1) {
+    const b = projectBeads[i];
+    const isArchDone = Boolean(b?.status === "closed" && isBeadArchived(b));
+    if (isArchDone) archivedDoneCount += 1;
+    else if (!showArchived) visibleProjectBeads.push(b);
+  }
+  const rawCols = partitionBeads(visibleProjectBeads, state?.readyIds, runsByBead, assignmentsByBead);
+  const doneSorted = [...(rawCols["Done"] || [])].sort((a, b) => {
+    const ta = String(a?.updated_at || a?.closed_at || "");
+    const tb = String(b?.updated_at || b?.closed_at || "");
+    return tb < ta ? -1 : (tb > ta ? 1 : 0);
+  });
+  const activeDoneIds = [];
+  for (let i = 0; i < doneSorted.length; i += 1) {
+    const b = doneSorted[i];
+    if (b?.id && !isBeadArchived(b)) activeDoneIds.push(b.id);
+  }
+  const entry = {
+    projectBeads,
+    archivedDoneCount,
+    visibleProjectBeads,
+    rawCols,
+    doneSorted,
+    activeDoneIds,
+  };
+  staticIdx._boardPartitionCache.set(cacheKey, entry);
+  return entry;
+}
+
+function applyNamedCardDisplayNames(cards, addrInfo) {
+  for (let i = 0; i < cards.length; i += 1) {
+    const card = cards[i];
+    if (!card || !card.displayName) continue;
+    const titleLabel = String(card.labels?.["team.title"] || "").trim();
+    if (titleLabel || !card.herdrTarget?.named || !card.herdrTarget?.name) continue;
+    const keys = [card.address, card.canonicalAddress].filter(Boolean);
+    for (let j = 0; j < keys.length; j += 1) {
+      const k = keys[j];
+      const existing = addrInfo[k];
+      addrInfo[k] = {
+        slug: card.agentSlug || existing?.slug || "",
+        displayName: card.displayName,
+        project: card.project || existing?.project || "",
+      };
+    }
+  }
 }
 
 export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, opts = {}) {
@@ -512,6 +596,11 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
     return false;
   };
 
+  const termsByCanonical = indexTerminalsByCanonical(allTerms, idCtx);
+  const spacesList = opts?.spaces !== undefined ? (opts.spaces || []) : ((typeof spaces === "function" ? spaces() : []) || []);
+  const panesList = opts?.panes !== undefined ? (opts.panes || []) : ((typeof panes === "function" ? panes() : []) || []);
+  const spaceIndex = buildHerdrSpaceIndex(spacesList, panesList, allAgents, idCtx);
+
   const projects = mergeTerminalProjects(baseProjects, baseProjectsSet, allTerms);
   const cards = collectAgentCards(state, allAgents, allTerms, focusedInfo, {
     idCtx,
@@ -521,24 +610,10 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
     runsByTerminal,
     assignmentsByBead,
     assignmentsByTerminal,
+    spaceIndex,
     syncState: opts?.syncState || null,
   });
-  for (let i = 0; i < cards.length; i += 1) {
-    const card = cards[i];
-    if (!card || !card.displayName) continue;
-    const titleLabel = String(card.labels?.["team.title"] || "").trim();
-    if (titleLabel || !card.herdrTarget?.named || !card.herdrTarget?.name) continue;
-    const keys = [card.address, card.canonicalAddress].filter(Boolean);
-    for (let j = 0; j < keys.length; j += 1) {
-      const k = keys[j];
-      const existing = addrInfo[k];
-      addrInfo[k] = {
-        slug: card.agentSlug || existing?.slug || "",
-        displayName: card.displayName,
-        project: card.project || existing?.project || "",
-      };
-    }
-  }
+  applyNamedCardDisplayNames(cards, addrInfo);
 
   const indexes = {
     idCtx,
@@ -563,6 +638,11 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
     matchesProject,
     projects,
     cards,
+    spaceIndex,
+    termsByCanonical,
+    getBoardPartition(selectedProject = SENTINELS.FILTER_ALL, showArchived = false) {
+      return getOrComputeBoardPartition(staticIdx, state, selectedProject, showArchived);
+    },
     _reviewCtx: null,
     get reviewCtx() {
       if (!this._reviewCtx) {

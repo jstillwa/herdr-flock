@@ -162,7 +162,22 @@ function shellMatchesParent(shellMeta, card, idCtx) {
   );
 }
 
-function resolveShellOwner(shellMeta, ctx, getAgentCards, idCtx) {
+function mergeSortedShells(a, b) {
+  if (a.length === 0) return b.slice();
+  if (b.length === 0) return a.slice();
+  const out = new Array(a.length + b.length);
+  let i = 0;
+  let j = 0;
+  let k = 0;
+  while (i < a.length && j < b.length) {
+    out[k++] = compareRoomShells(a[i], b[j]) <= 0 ? a[i++] : b[j++];
+  }
+  while (i < a.length) out[k++] = a[i++];
+  while (j < b.length) out[k++] = b[j++];
+  return out;
+}
+
+function resolveShellOwner(shellMeta, ctx, getAgentCardByKey, idCtx) {
   if (!shellMeta?.parentRaw) {
     return { ownerAddress: "", ownerSlug: "", ownerName: "" };
   }
@@ -173,14 +188,17 @@ function resolveShellOwner(shellMeta, ctx, getAgentCards, idCtx) {
       ownerName: ctx.displayName || ctx.agentSlug || ctx.address || "",
     };
   }
-  for (const card of getAgentCards() || []) {
-    if (shellMatchesParent(shellMeta, card, idCtx)) {
-      return {
-        ownerAddress: card.address || "",
-        ownerSlug: card.agentSlug || "",
-        ownerName: card.displayName || card.agentSlug || card.address || "",
-      };
-    }
+  const byKey = getAgentCardByKey();
+  const card =
+    byKey.get(shellMeta.parentRaw) ||
+    (shellMeta.parentNorm?.canonical ? byKey.get(shellMeta.parentNorm.canonical) : null) ||
+    null;
+  if (card) {
+    return {
+      ownerAddress: card.address || "",
+      ownerSlug: card.agentSlug || "",
+      ownerName: card.displayName || card.agentSlug || card.address || "",
+    };
   }
   return { ownerAddress: "", ownerSlug: "", ownerName: "" };
 }
@@ -189,8 +207,8 @@ function buildRoomShellEntry(term, matchCtx) {
   const {
     ctx,
     idCtx,
-    allTerminals,
-    effMachines,
+    termsByCanonical,
+    isMachineOfflineCached,
     ctxFolders,
     ctxAddr,
     ctxCanon,
@@ -200,7 +218,8 @@ function buildRoomShellEntry(term, matchCtx) {
     activeRoomUiAddr,
     spaceIndex,
     agentSpaceId,
-    getAgentCards,
+    getAgentCardByKey,
+    matchingOnly,
   } = matchCtx;
 
   const address = String(term.address || "").trim();
@@ -216,13 +235,9 @@ function buildRoomShellEntry(term, matchCtx) {
     : (address.includes("/") ? address.split("/")[0] : "local");
   const isLocal = norm ? Boolean(norm.isLocal) : !address.includes("/");
   const route = canonicalAddress && idCtx
-    ? routeForCanonicalTerminal(canonicalAddress, idCtx, allTerminals)
+    ? routeForCanonicalTerminal(canonicalAddress, idCtx, termsByCanonical)
     : { ok: true, uiAddress: address };
   const peekAddress = route.ok && route.uiAddress ? route.uiAddress : address;
-  const offline = Boolean(
-    !isLocal &&
-    isMachineOffline(canonicalMachine || machine, effMachines, idCtx),
-  );
 
   const cwd = String(term.cwd || "").trim();
   const cwdNorm = normalizeFolderPath(cwd);
@@ -266,7 +281,9 @@ function buildRoomShellEntry(term, matchCtx) {
       (canonicalAddress && activeRoomAddr === canonicalAddress)),
   );
   const matchesAgent = Boolean(ctx && (parentMatch || spaceMatch || folderMatch || activeRoomMatch));
+  if (matchingOnly && !matchesAgent) return null;
 
+  const offline = Boolean(!isLocal && isMachineOfflineCached(canonicalMachine || machine));
   const shellKey = String(term.program?.key || term.agent || "shell").trim();
   const shellName = String(term.program?.name || shellKey || "shell").trim();
   const label = String(term.name || term.title || shellName || address).trim();
@@ -274,7 +291,7 @@ function buildRoomShellEntry(term, matchCtx) {
   const owner = resolveShellOwner(
     { parentRaw, parentNorm },
     ctx,
-    getAgentCards,
+    getAgentCardByKey,
     idCtx,
   );
 
@@ -300,14 +317,52 @@ function buildRoomShellEntry(term, matchCtx) {
   };
 }
 
+function buildShellTermsByCanonical(allTerminals, idCtx) {
+  if (!idCtx) return null;
+  const map = new Map();
+  for (const term of allTerminals || []) {
+    const addr = String(term?.address || "").trim();
+    if (!addr) continue;
+    const norm = normalizeTerminalAddress(addr, idCtx);
+    if (!norm.ok || !norm.canonical) continue;
+    const prev = map.get(norm.canonical);
+    if (!prev || (prev.state !== "live" && term.state === "live")) {
+      map.set(norm.canonical, term);
+    }
+  }
+  return map;
+}
+
+function buildAgentCardKeyMap(cards, idCtx) {
+  const map = new Map();
+  for (const card of cards || []) {
+    if (!card) continue;
+    const cAddr = String(card.address || "").trim();
+    let cCanon = String(card.canonicalAddress || "").trim();
+    if (!cCanon && cAddr && idCtx) {
+      const cNorm = normalizeTerminalAddress(cAddr, idCtx);
+      if (cNorm.ok) cCanon = cNorm.canonical;
+    }
+    if (cAddr && !map.has(cAddr)) map.set(cAddr, card);
+    if (cCanon && !map.has(cCanon)) map.set(cCanon, card);
+  }
+  return map;
+}
+
 export function collectRoomShells(ctx, state, allTerminals = [], connectedMachines = null, opts = {}) {
   const effMachines = connectedMachines ?? machines();
   const shellTarget = resolveAgentShellTarget(ctx, state, effMachines);
-  const idCtx = getIdentityContext(state);
+  const fi = opts?.fleetIndexes || null;
+  const idCtx = fi?.idCtx !== undefined ? fi.idCtx : getIdentityContext(state);
+  const termsByCanonical = opts?.termsByCanonical instanceof Map
+    ? opts.termsByCanonical
+    : (fi?.termsByCanonical instanceof Map
+      ? fi.termsByCanonical
+      : buildShellTermsByCanonical(allTerminals, idCtx));
   const ctxAddr = String(ctx?.address || "").trim();
   const activeRoomAddr = String(shared(SHARED_KEYS.ROOM_ACTIVE_TERMINAL) || "").trim();
   const activeRoomUiAddr = activeRoomAddr
-    ? (resolveUiTerminalAddress(activeRoomAddr, idCtx, allTerminals) || activeRoomAddr)
+    ? (resolveUiTerminalAddress(activeRoomAddr, idCtx, termsByCanonical || allTerminals) || activeRoomAddr)
     : "";
   const isPinnedActiveRoomShell = (term) => {
     if (!ctx || !activeRoomUiAddr || !term?.address || !isTerminalLive(term)) return false;
@@ -341,28 +396,47 @@ export function collectRoomShells(ctx, state, allTerminals = [], connectedMachin
     return cachedLiveAgents;
   };
   const spaceIndex = ctx
-    ? buildHerdrSpaceIndex(
+    ? (opts?.spaceIndex ||
+      fi?.spaceIndex ||
+      buildHerdrSpaceIndex(
         opts?.spaces ?? (typeof spaces === "function" ? spaces() : []),
         opts?.panes ?? (typeof panes === "function" ? panes() : []),
         getLiveAgents(),
         idCtx,
-      )
+      ))
     : null;
   const agentSpaceId = ctx ? resolveContextSpaceId(ctx, allTerminals, spaceIndex) : "";
 
-  let cachedAgentCards = Array.isArray(opts?.agentCards) ? opts.agentCards : null;
-  const getAgentCards = () => {
+  let cachedAgentCards = Array.isArray(opts?.agentCards)
+    ? opts.agentCards
+    : (Array.isArray(fi?.cards) ? fi.cards : null);
+  let cachedAgentCardByKey = null;
+  const getAgentCardByKey = () => {
+    if (cachedAgentCardByKey) return cachedAgentCardByKey;
     if (!cachedAgentCards) {
-      cachedAgentCards = collectAgentCards(state, getLiveAgents(), allTerminals, focused());
+      cachedAgentCards = collectAgentCards(state, getLiveAgents(), allTerminals, focused(), {
+        ...(spaceIndex ? { spaceIndex } : {}),
+      });
     }
-    return cachedAgentCards;
+    cachedAgentCardByKey = buildAgentCardKeyMap(cachedAgentCards, idCtx);
+    return cachedAgentCardByKey;
   };
 
+  const offlineByMachine = new Map();
+  const isMachineOfflineCached = (machKey) => {
+    const key = String(machKey || "");
+    if (offlineByMachine.has(key)) return offlineByMachine.get(key);
+    const val = Boolean(isMachineOffline(key, effMachines, idCtx));
+    offlineByMachine.set(key, val);
+    return val;
+  };
+
+  const matchingOnly = Boolean(opts?.matchingOnly && ctx);
   const matchCtx = {
     ctx,
     idCtx,
-    allTerminals,
-    effMachines,
+    termsByCanonical: termsByCanonical || allTerminals,
+    isMachineOfflineCached,
     ctxFolders,
     ctxAddr,
     ctxCanon,
@@ -372,20 +446,31 @@ export function collectRoomShells(ctx, state, allTerminals = [], connectedMachin
     activeRoomUiAddr,
     spaceIndex,
     agentSpaceId,
-    getAgentCards,
+    getAgentCardByKey,
+    matchingOnly,
   };
 
   const matching = [];
   const others = [];
   for (const term of shellTerms) {
     const entry = buildRoomShellEntry(term, matchCtx);
+    if (!entry) continue;
     if (entry.matchesAgent) matching.push(entry);
     else others.push(entry);
   }
 
   matching.sort(compareRoomShells);
+  if (matchingOnly) {
+    return {
+      matching,
+      others: [],
+      all: matching,
+      total: matching.length,
+      shellTarget,
+    };
+  }
   others.sort(compareRoomShells);
-  const all = [...matching, ...others].sort(compareRoomShells);
+  const all = mergeSortedShells(matching, others);
 
   return {
     matching,

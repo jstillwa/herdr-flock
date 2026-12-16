@@ -68,6 +68,58 @@ export function openBoardCardMenu(bead, liveTermAddr = "", colName = "") {
   });
 }
 
+function buildBoardTerminalContext(allTerms, liveAgents, assignmentsByBead, runsByBead, idCtx, fleetIndexes) {
+  const blockedBeadSet = new Set();
+  const termsByAddr = {};
+  const liveTermsByCanonicalMap = new Map();
+  const liveTermByBead = {};
+  for (const term of allTerms) {
+    if (!term?.address) continue;
+    termsByAddr[term.address] = term;
+    if (term.state === "live") {
+      if (idCtx) {
+        const norm = normalizeTerminalAddress(term.address, idCtx);
+        if (norm.ok && norm.canonical) liveTermsByCanonicalMap.set(norm.canonical, term);
+      }
+      const bid = term.labels?.["team.bead"];
+      if (bid && !liveTermByBead[bid]) liveTermByBead[bid] = term.address;
+    }
+  }
+  for (const a of liveAgents) {
+    if (a.status === "blocked" || a.status === "error") {
+      const norm = idCtx ? normalizeTerminalAddress(a.address, idCtx) : null;
+      const term = termsByAddr[a.address] || (norm?.ok ? liveTermsByCanonicalMap.get(norm.canonical) : null);
+      const bid = term?.labels?.["team.bead"];
+      if (bid) blockedBeadSet.add(bid);
+    }
+  }
+  for (const row of Object.values(assignmentsByBead)) {
+    if (row?.bead_id && row.terminal_live && (row.terminal_status === "blocked" || row.terminal_status === "error")) {
+      blockedBeadSet.add(row.bead_id);
+    }
+  }
+  const termsLookup = fleetIndexes.termsByCanonical instanceof Map && fleetIndexes.termsByCanonical.size > 0
+    ? fleetIndexes.termsByCanonical
+    : liveTermsByCanonicalMap;
+  const liveTermForBead = (beadId) => {
+    const assigned = assignmentsByBead[beadId] || null;
+    if (assigned?.terminal_live && isCanonicalTerminal(assigned.terminal) && idCtx) {
+      const route = routeForCanonicalTerminal(assigned.terminal, idCtx, termsLookup);
+      if (route.ok && route.uiAddress) return route.uiAddress;
+    }
+    const run = runsByBead[beadId] || null;
+    if (run && run.identity_state !== "unresolved" && isCanonicalTerminal(run.terminal) && idCtx) {
+      const liveTerm = liveTermsByCanonicalMap.get(run.terminal);
+      if (liveTerm) {
+        const route = routeForCanonicalTerminal(run.terminal, idCtx, termsLookup);
+        if (route.ok && route.uiAddress) return route.uiAddress;
+      }
+    }
+    return liveTermByBead[beadId] || "";
+  };
+  return { blockedBeadSet, liveTermForBead };
+}
+
 export function renderBoard(view, _cx, t, rawState) {
   const state = projectOptimisticState(view?.client, rawState);
   const b = view.board;
@@ -98,65 +150,33 @@ export function renderBoard(view, _cx, t, rawState) {
     if (isQuestionOpen(q) && q.bead_id) openQSet.add(q.bead_id);
   }
 
-  const blockedBeadSet = new Set();
-  const termsByAddr = {};
-  const liveTermsByAddr = {};
-  const liveTermsByCanonical = {};
-  const liveTermByBead = {};
-  for (const term of allTerms) {
-    if (term?.address) {
-      termsByAddr[term.address] = term;
-      if (term.state === "live") {
-        liveTermsByAddr[term.address] = term;
-        if (idCtx) {
-          const norm = normalizeTerminalAddress(term.address, idCtx);
-          if (norm.ok && norm.canonical) liveTermsByCanonical[norm.canonical] = term;
-        }
-        const bid = term.labels?.["team.bead"];
-        if (bid && !liveTermByBead[bid]) liveTermByBead[bid] = term.address;
-      }
-    }
-  }
-  for (const a of liveAgents) {
-    if (a.status === "blocked" || a.status === "error") {
-      const norm = idCtx ? normalizeTerminalAddress(a.address, idCtx) : null;
-      const term = termsByAddr[a.address] || (norm?.ok ? liveTermsByCanonical[norm.canonical] : null);
-      const bid = term?.labels?.["team.bead"];
-      if (bid) blockedBeadSet.add(bid);
-    }
-  }
-  for (const row of Object.values(assignmentsByBead)) {
-    if (row?.bead_id && row.terminal_live && (row.terminal_status === "blocked" || row.terminal_status === "error")) {
-      blockedBeadSet.add(row.bead_id);
-    }
-  }
+  const { blockedBeadSet, liveTermForBead } = buildBoardTerminalContext(
+    allTerms,
+    liveAgents,
+    assignmentsByBead,
+    runsByBead,
+    idCtx,
+    fleetIndexes,
+  );
 
-  const liveTermForBead = (beadId) => {
-    const assigned = assignmentsByBead[beadId] || null;
-    if (assigned?.terminal_live && isCanonicalTerminal(assigned.terminal) && idCtx) {
-      const route = routeForCanonicalTerminal(assigned.terminal, idCtx, allTerms);
-      if (route.ok && route.uiAddress) return route.uiAddress;
-    }
-    const run = runsByBead[beadId] || null;
-    if (run && run.identity_state !== "unresolved" && isCanonicalTerminal(run.terminal) && idCtx) {
-      const liveTerm = liveTermsByCanonical[run.terminal];
-      if (liveTerm) {
-        const route = routeForCanonicalTerminal(run.terminal, idCtx, allTerms);
-        if (route.ok && route.uiAddress) return route.uiAddress;
-      }
-    }
-    return liveTermByBead[beadId] || "";
-  };
+  const boardPart = typeof fleetIndexes.getBoardPartition === "function"
+    ? fleetIndexes.getBoardPartition(selectedProject, showArchived)
+    : null;
+  const projectBeads = boardPart
+    ? boardPart.projectBeads
+    : allBeads.filter((b) => beadMatchesProject(b, selectedProject));
+  const archivedDoneCount = boardPart
+    ? boardPart.archivedDoneCount
+    : projectBeads.filter((b) => b?.status === "closed" && isBeadArchived(b)).length;
+  const visibleProjectBeads = boardPart
+    ? boardPart.visibleProjectBeads
+    : (showArchived
+      ? projectBeads
+      : projectBeads.filter((b) => !(b?.status === "closed" && isBeadArchived(b))));
 
-  const projectBeads = allBeads.filter((b) => beadMatchesProject(b, selectedProject));
-  const archivedDoneCount = projectBeads.filter(
-    (b) => b?.status === "closed" && isBeadArchived(b),
-  ).length;
-  const visibleProjectBeads = showArchived
-    ? projectBeads
-    : projectBeads.filter((b) => !(b?.status === "closed" && isBeadArchived(b)));
-
-  const rawCols = partitionBeads(visibleProjectBeads, state.readyIds, runsByBead, assignmentsByBead);
+  const rawCols = boardPart
+    ? boardPart.rawCols
+    : partitionBeads(visibleProjectBeads, state.readyIds, runsByBead, assignmentsByBead);
 
   const beadOwner = (bead) => {
     const a = bead?.id ? assignmentsByBead[bead.id] : null;
@@ -220,13 +240,17 @@ export function renderBoard(view, _cx, t, rawState) {
       runsByBead,
       assignmentsByBead,
     );
-  const doneSorted = [...(filteredCols["Done"] || [])].sort((a, b) =>
-    String(b.updated_at || b.closed_at || "").localeCompare(String(a.updated_at || a.closed_at || "")),
-  );
+  const doneSorted = isUnfiltered && boardPart
+    ? boardPart.doneSorted
+    : [...(filteredCols["Done"] || [])].sort((a, b) => {
+      const ta = String(a?.updated_at || a?.closed_at || "");
+      const tb = String(b?.updated_at || b?.closed_at || "");
+      return tb < ta ? -1 : (tb > ta ? 1 : 0);
+    });
   const filteredDoneTotal = doneSorted.length;
-  const activeDoneIds = doneSorted
-    .filter((b) => b?.id && !isBeadArchived(b))
-    .map((b) => b.id);
+  const activeDoneIds = isUnfiltered && boardPart
+    ? boardPart.activeDoneIds
+    : doneSorted.filter((b) => b?.id && !isBeadArchived(b)).map((b) => b.id);
   filteredCols["Done"] = doneSorted.slice(0, 50);
 
   const isDegraded = !state.hubOnline || !state.bdOnline;

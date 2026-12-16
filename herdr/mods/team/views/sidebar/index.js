@@ -530,7 +530,11 @@ function prepareSidebarModel(view, cx, t, state) {
     : SENTINELS.FILTER_ALL;
 
   const collapsedLeads = getCollapsedLeadsSet();
-  const orphanedLeads = collectOrphanedLeadCards(allCards, state, allTerminals, { idCtx: fleetIndexes.idCtx, t });
+  const orphanedLeads = collectOrphanedLeadCards(allCards, state, allTerminals, {
+    idCtx: fleetIndexes.idCtx,
+    termsByCanonical: fleetIndexes.termsByCanonical,
+    t,
+  });
   const statusCounts = computeSidebarStatusCounts(sortedCards, orphanedLeads, {
     scopeFilter,
     machineFilter,

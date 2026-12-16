@@ -105,6 +105,8 @@ def test_import_direction_layering() -> None:
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     mods.append(alias.name)
+            else:
+                continue
 
             for mod in mods:
                 if not mod.startswith("herdr_team"):
@@ -510,7 +512,7 @@ def test_no_bare_hc_calls_in_mods() -> None:
         "herdr/mods/team/client_transport.js": 1,
         "herdr/mods/port-forward/link.js": 1,
         "herdr/mods/remote-files/transfer.js": 1,
-        "plugins/voice-agent/mods/voice-agent/main.js": 1,
+        "plugins/voice-agent/mods/voice-agent/platform.js": 1,
     }
     call_re = re.compile(r"(?<![.\w$])hc\s*\(")
     import_re = re.compile(r"""import\s*\{[^}]*\bhc\b[^}]*\}\s*from\s*["']herdr["']""")

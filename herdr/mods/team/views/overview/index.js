@@ -17,6 +17,7 @@ import {
 } from "../helpers.js";
 import { resolveFleetIndexes } from "../helpers/fleet_indexes.js";
 import {
+  DEFAULT_OVERVIEW_LIMIT,
   initOverviewState,
   refreshOverviewSummaries,
   maybeAutoRefreshOverview,
@@ -26,7 +27,7 @@ import {
 } from "./state.js";
 import { renderOverviewCard, renderOverviewRow } from "./card.js";
 
-export { initOverviewState, refreshOverviewSummaries, maybeAutoRefreshOverview };
+export { DEFAULT_OVERVIEW_LIMIT, initOverviewState, refreshOverviewSummaries, maybeAutoRefreshOverview };
 
 const STATUS_FILTERS = [
   { id: SENTINELS.FILTER_ALL, label: "All", tip: "Show all live agent sessions regardless of activity" },
@@ -163,6 +164,63 @@ function renderOverviewBanner(t, ov) {
     );
 }
 
+function renderOverviewMachineFilter(t, ov, machineFilter, machineOptions) {
+  const selectMachine = (m, evCx) => {
+    ov.machineFilter = m;
+    ov.displayLimit = DEFAULT_OVERVIEW_LIMIT;
+    ov.confirmStopAddr = "";
+    evCx.notify();
+  };
+  if (machineOptions.length > SEARCH_MIN_ITEMS) {
+    return renderDropdown(t, {
+      id: "ov-machine-dropdown",
+      open: Boolean(ov.machineMenuOpen),
+      onOpenChange: (next, evCx) => {
+        ov.machineMenuOpen = Boolean(next);
+        evCx.notify();
+      },
+      triggerPrefix: "Machine:",
+      triggerLabel: machineFilter === SENTINELS.FILTER_ALL ? "All machines" : machineFilter,
+      compact: true,
+      width: 220,
+      tooltip: "Filter overview cards by machine",
+      searchState: ov.machineSearch,
+      items: machineOptions.map((m) => ({
+        value: m,
+        label: m === SENTINELS.FILTER_ALL ? "All machines" : m,
+        tooltip: m === SENTINELS.FILTER_ALL
+          ? "Show live agents across every connected host"
+          : `Filter overview cards to agents running on ${m}`,
+        active: machineFilter === m,
+        onSelect: (evCx) => selectMachine(m, evCx),
+      })),
+    });
+  }
+  return h_flex()
+    .id("ov-summary-machine-pills")
+    .gap(5)
+    .items_center()
+    .flex_wrap()
+    .children(
+      machineOptions.map((m) =>
+        pill(
+          t,
+          `ov-mach-${m}`,
+          m === SENTINELS.FILTER_ALL ? "All machines" : m,
+          machineFilter === m,
+          (_e, evCx) => selectMachine(m, evCx),
+          {
+            bgInactive: t.raised,
+            rounded: 6,
+            tooltip: m === SENTINELS.FILTER_ALL
+              ? "Show live agents across every connected host"
+              : `Filter overview cards to agents running on ${m}`,
+          },
+        ),
+      ),
+    );
+}
+
 function renderOverviewToolbar(t, ov, {
   statusFilter,
   machineFilter,
@@ -196,69 +254,14 @@ function renderOverviewToolbar(t, ov, {
               STATUS_FILTERS.map((f) =>
                 pill(t, `ov-filter-${f.id}`, f.label, statusFilter === f.id, (_e, evCx) => {
                   ov.filter = f.id;
+                  ov.displayLimit = DEFAULT_OVERVIEW_LIMIT;
                   ov.confirmStopAddr = "";
                   evCx.notify();
                 }, { bgInactive: t.raised, rounded: 6, tooltip: f.tip }),
               ),
             ),
         )
-        .child(
-          machineOptions.length > SEARCH_MIN_ITEMS
-            ? renderDropdown(t, {
-                id: "ov-machine-dropdown",
-                open: Boolean(ov.machineMenuOpen),
-                onOpenChange: (next, evCx) => {
-                  ov.machineMenuOpen = Boolean(next);
-                  evCx.notify();
-                },
-                triggerPrefix: "Machine:",
-                triggerLabel: machineFilter === SENTINELS.FILTER_ALL ? "All machines" : machineFilter,
-                compact: true,
-                width: 220,
-                tooltip: "Filter overview cards by machine",
-                searchState: ov.machineSearch,
-                items: machineOptions.map((m) => ({
-                  value: m,
-                  label: m === SENTINELS.FILTER_ALL ? "All machines" : m,
-                  tooltip: m === SENTINELS.FILTER_ALL
-                    ? "Show live agents across every connected host"
-                    : `Filter overview cards to agents running on ${m}`,
-                  active: machineFilter === m,
-                  onSelect: (evCx) => {
-                    ov.machineFilter = m;
-                    ov.confirmStopAddr = "";
-                    evCx.notify();
-                  },
-                })),
-              })
-            : h_flex()
-                .id("ov-summary-machine-pills")
-                .gap(5)
-                .items_center()
-                .flex_wrap()
-                .children(
-                  machineOptions.map((m) =>
-                    pill(
-                      t,
-                      `ov-mach-${m}`,
-                      m === SENTINELS.FILTER_ALL ? "All machines" : m,
-                      machineFilter === m,
-                      (_e, evCx) => {
-                        ov.machineFilter = m;
-                        ov.confirmStopAddr = "";
-                        evCx.notify();
-                      },
-                      {
-                        bgInactive: t.raised,
-                        rounded: 6,
-                        tooltip: m === SENTINELS.FILTER_ALL
-                          ? "Show live agents across every connected host"
-                          : `Filter overview cards to agents running on ${m}`,
-                      },
-                    ),
-                  ),
-                ),
-        )
+        .child(renderOverviewMachineFilter(t, ov, machineFilter, machineOptions))
         .when(projects.length > 0, (el) =>
           el.child(
             renderProjectDropdown(t, {
@@ -273,6 +276,7 @@ function renderOverviewToolbar(t, ov, {
                 evCx.notify();
               },
               onSelect: (proj, evCx) => {
+                ov.displayLimit = DEFAULT_OVERVIEW_LIMIT;
                 setShared(SHARED_KEYS.PROJECT, proj);
                 if (evCx && typeof evCx.notify === "function") evCx.notify();
               },
@@ -409,6 +413,59 @@ function buildOverviewRows(t, filtered, opts) {
   return rows;
 }
 
+function renderOverviewPager(t, ov, shownCount, totalCount, hiddenCount, displayLimit) {
+  return h_flex()
+    .id("ov-summary-pager")
+    .flex_none()
+    .px(10)
+    .py(7)
+    .gap(8)
+    .items_center()
+    .rounded(8)
+    .bg(t.surface)
+    .border_1()
+    .border_color(t.border)
+    .child(
+      div()
+        .flex_1()
+        .text_size(10.5)
+        .text_color(t.muted)
+        .child(
+          hiddenCount > 0
+            ? `Showing ${shownCount} of ${totalCount} agents (${hiddenCount} remaining)`
+            : `Showing all ${totalCount} agents`,
+        ),
+    )
+    .when(hiddenCount > 0, (el) =>
+      el.child(
+        btn(t, "ov-show-more", `Show +${DEFAULT_OVERVIEW_LIMIT} more (${hiddenCount} remaining)`, {
+          px: 8,
+          py: 3,
+          textSize: 10.5,
+          tooltip: `Load ${DEFAULT_OVERVIEW_LIMIT} more agent cards into Overview`,
+          onClick: (_e, evCx) => {
+            ov.displayLimit = displayLimit + DEFAULT_OVERVIEW_LIMIT;
+            evCx.notify();
+          },
+        }),
+      ),
+    )
+    .when(displayLimit > DEFAULT_OVERVIEW_LIMIT, (el) =>
+      el.child(
+        btn(t, "ov-reset-limit", `First ${DEFAULT_OVERVIEW_LIMIT}`, {
+          px: 8,
+          py: 3,
+          textSize: 10.5,
+          tooltip: `Collapse visible agents back to the first ${DEFAULT_OVERVIEW_LIMIT}`,
+          onClick: (_e, evCx) => {
+            ov.displayLimit = DEFAULT_OVERVIEW_LIMIT;
+            evCx.notify();
+          },
+        }),
+      ),
+    );
+}
+
 export function renderOverview(view, cx, t, state) {
   const ov = view.overview;
   if (!ov) {
@@ -487,22 +544,25 @@ export function renderOverview(view, cx, t, state) {
   const unconfBanner = renderOverviewBanner(t, ov);
 
   const viewMode = ov.viewMode === "rows" ? "rows" : "cards";
+  const displayLimit = Math.max(DEFAULT_OVERVIEW_LIMIT, Number(ov.displayLimit) || DEFAULT_OVERVIEW_LIMIT);
+  const visibleFiltered = filtered.length > displayLimit ? filtered.slice(0, displayLimit) : filtered;
+  const hiddenCount = Math.max(0, filtered.length - visibleFiltered.length);
   const renderOpts = {
     loading: ov.loading,
     view,
     state,
     selectedSet,
-    filteredItems: filtered,
+    filteredItems: visibleFiltered,
     selectedItems,
   };
   const listChildren = viewMode === "rows"
-    ? filtered.map((it) =>
+    ? visibleFiltered.map((it) =>
         renderOverviewRow(t, it, {
           ...renderOpts,
           isSelected: isCardSelected(selectedSet, it),
         }),
       )
-    : buildOverviewRows(t, filtered, renderOpts);
+    : buildOverviewRows(t, visibleFiltered, renderOpts);
 
   return v_flex()
     .id("team-panel-overview")
@@ -537,6 +597,9 @@ export function renderOverview(view, cx, t, state) {
               ),
           ),
         )
-        .children(listChildren),
+        .children(listChildren)
+        .when(filtered.length > DEFAULT_OVERVIEW_LIMIT, (el) =>
+          el.child(renderOverviewPager(t, ov, visibleFiltered.length, filtered.length, hiddenCount, displayLimit)),
+        ),
     );
 }

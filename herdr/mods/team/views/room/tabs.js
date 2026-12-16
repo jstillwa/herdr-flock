@@ -282,15 +282,20 @@ function renderNewShellTab(view, t, state, ctx, shellTarget) {
     .child("+ Shell");
 }
 
-export function renderRoomTabsBar(view, t, state, ctx) {
+export function renderRoomTabsBar(view, t, state, ctx, renderCtx = null) {
   if (!ctx) return null;
   const isShepherd = isShepherdTerminal(ctx);
-  const allTerms = terminals() || [];
-  const agentCards = resolveFleetIndexes(view, state, agents() || [], allTerms, focused()).cards;
-  const shellData = collectRoomShells(ctx, state, allTerms, machines(), { agentCards });
+  const allTerms = renderCtx?.allTerms !== undefined ? renderCtx.allTerms : (terminals() || []);
+  const focusedInfo = renderCtx?.focusedInfo !== undefined ? renderCtx.focusedInfo : focused();
+  const fleetIndexes = renderCtx?.fleetIndexes || resolveFleetIndexes(view, state, agents() || [], allTerms, focusedInfo);
+  const shellData = collectRoomShells(ctx, state, allTerms, machines(), {
+    agentCards: fleetIndexes.cards,
+    fleetIndexes,
+    matchingOnly: true,
+  });
   const companionShells = shellData.matching || [];
   const rawActive = String(shared(SHARED_KEYS.ROOM_ACTIVE_TERMINAL) || "").trim();
-  const focusedAddr = String(focused()?.terminal || focused()?.agent || "").trim();
+  const focusedAddr = String(focusedInfo?.terminal || focusedInfo?.agent || "").trim();
   const activeShell = rawActive
     ? (companionShells.find((s) => matchesShellEntryAddr(s, rawActive)) || null)
     : (focusedAddr

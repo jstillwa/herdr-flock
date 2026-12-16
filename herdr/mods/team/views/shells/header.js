@@ -144,8 +144,11 @@ export function renderShellsHeader(view, _cx, t, state) {
   initShellsHeaderState(view);
   const allTerms = terminals() || [];
   const connectedMachines = machines();
-  const agentCards = resolveFleetIndexes(view, state, agents() || [], allTerms, focused()).cards;
-  const shellData = collectRoomShells(null, state, allTerms, connectedMachines, { agentCards });
+  const fleetIndexes = resolveFleetIndexes(view, state, agents() || [], allTerms, focused());
+  const shellData = collectRoomShells(null, state, allTerms, connectedMachines, {
+    agentCards: fleetIndexes.cards,
+    fleetIndexes,
+  });
   const shell = resolveSelectedShell(shellData.all, shared(SHARED_KEYS.SELECTED_SHELL));
   const linksOpen = Boolean(shared(SHARED_KEYS.SHELL_LINKS_OPEN));
   const captionBtns = renderWindowCaptionButtons(t);

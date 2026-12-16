@@ -39,13 +39,13 @@ export function visibleShellOrder(shellData, view) {
   );
 }
 
-export function getRoomAgentContext(state, view = null) {
+export function getRoomAgentContext(state, view = null, preloaded = null) {
   const effState = state || (view?.client?.snapshot ? view.client.snapshot() : {});
-  const liveAgents = agents() || [];
-  const allTerms = terminals() || [];
-  const focusedInfo = focused();
+  const liveAgents = preloaded?.liveAgents !== undefined ? preloaded.liveAgents : (agents() || []);
+  const allTerms = preloaded?.allTerms !== undefined ? preloaded.allTerms : (terminals() || []);
+  const focusedInfo = preloaded?.focusedInfo !== undefined ? preloaded.focusedInfo : focused();
   const selectedTerminal = String(shared(SHARED_KEYS.SELECTED_TERMINAL) || "").trim();
-  const fleetIndexes = resolveFleetIndexes(view, effState, liveAgents, allTerms, focusedInfo);
+  const fleetIndexes = preloaded?.fleetIndexes || resolveFleetIndexes(view, effState, liveAgents, allTerms, focusedInfo);
 
   return resolveFocusedContext(
     effState,

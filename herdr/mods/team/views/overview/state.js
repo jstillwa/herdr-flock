@@ -113,6 +113,8 @@ export function ensureOverviewStore(viewOrClient) {
   return createOverviewSummariesStore();
 }
 
+export const DEFAULT_OVERVIEW_LIMIT = 30;
+
 export function initOverviewState(view) {
   const fallbackStore = createOverviewSummariesStore();
   const getStore = () => (view?.client ? ensureOverviewStore(view.client) : fallbackStore);
@@ -121,6 +123,7 @@ export function initOverviewState(view) {
     viewMode: "cards",
     filter: SENTINELS.FILTER_ALL,
     machineFilter: SENTINELS.FILTER_ALL,
+    displayLimit: DEFAULT_OVERVIEW_LIMIT,
     machineMenuOpen: false,
     projectMenuOpen: false,
     searchText: "",
@@ -143,7 +146,12 @@ export function initOverviewState(view) {
     ov,
     "searchText",
     InputState.new({ placeholder: "Search agents, tasks, paths..." }),
-    { focusKey: "searchFocused" },
+    {
+      focusKey: "searchFocused",
+      onChange: () => {
+        ov.displayLimit = DEFAULT_OVERVIEW_LIMIT;
+      },
+    },
   );
   ov.machineSearch = createDropdownSearchState({ placeholder: "Search machines..." });
   ov.projectSearch = createDropdownSearchState({ placeholder: "Search projects..." });
