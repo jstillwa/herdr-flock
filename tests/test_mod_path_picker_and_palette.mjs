@@ -567,7 +567,7 @@ test("73. mod.json palette entries, existing lifecycle commands, and next-attent
     ],
     beads: [
       { id: "b-1", title: "Fix bug", status: "in_progress", labels: ["project:proj-a"] },
-      { id: "b-2", title: "Review me", status: "open", labels: ["project:proj-a", "stage:review"] },
+      { id: "b-2", title: "Review me", status: "open", assignee: "human", labels: ["project:proj-a", "stage:review"] },
     ],
     runs: [
       {

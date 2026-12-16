@@ -32,6 +32,8 @@ import {
   applySavedView,
   saveQuickSavedView,
   getSelectedAgentsSet,
+  getCollapsedLeadsSet,
+  setCollapsedLeads,
   isCardSelected,
   buildTargetFromCard,
   createWindowLabelSyncState,
@@ -53,6 +55,7 @@ import { initStudioState } from "./views/agents_studio/index.js";
 import { initConfigState } from "./views/config/index.js";
 import { initTimelineState } from "./views/timeline/index.js";
 import { UPGRADE_OVERLAY_SPEC, openUpgradeOverlay } from "./views/helpers/updates.js";
+import { sortHerdrSpaces } from "./views/sidebar/space_groups.js";
 
 export { makeSleepFn, maybeAutoReconcileLocal, maybeDrainLocalQueue, maybeProbeRecentLaunches, scheduleInspectPrompt };
 
@@ -396,6 +399,27 @@ export function handleSidebarCommand(cmd, view = null, cx = null) {
   if (cmd === "next-attention") return handleSidebarNextAttentionCommand(view, cx);
   if (cmd === "group-by-space" || cmd === "team.group-by-space") {
     setShared(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE, !Boolean(shared(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE)));
+    cx?.notify?.();
+    return;
+  }
+  if (cmd === "sort-spaces-az" || cmd === "team.sort-spaces-az") {
+    sortHerdrSpaces("name", { cx });
+    return;
+  }
+  if (cmd === "sort-spaces-activity" || cmd === "team.sort-spaces-activity") {
+    const state = view?.client?.snapshot ? view.client.snapshot() : {};
+    const cards = resolveFleetIndexes(view, state, agents() || [], terminals() || [], focused()).cards;
+    sortHerdrSpaces("activity", { cx, cards });
+    return;
+  }
+  if (cmd === "toggle-collapse-teams" || cmd === "team.toggle-collapse-teams") {
+    const state = view?.client?.snapshot ? view.client.snapshot() : {};
+    const cards = resolveFleetIndexes(view, state, agents() || [], terminals() || [], focused()).cards;
+    const rows = buildAgentTree(cards, { skipRollup: true });
+    const leadAddrs = rows.filter((r) => r.depth === 0 && r.childCount > 0 && r.card?.address).map((r) => r.card.address);
+    const collapsed = getCollapsedLeadsSet();
+    const allCollapsed = leadAddrs.length > 0 && leadAddrs.every((addr) => collapsed.has(addr));
+    setCollapsedLeads(allCollapsed ? [] : leadAddrs);
     cx?.notify?.();
     return;
   }

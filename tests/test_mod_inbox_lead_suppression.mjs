@@ -635,3 +635,112 @@ test("89. herdr-996.12: remote lead liveness works before remote terminals load,
   });
   assert.equal(helpersMod.operatorMustActOnReview(childWithRun, bareRemoteRunState, { terminals: envRemoteLive.terminals }), false);
 });
+
+test("90. Runless unassigned project reviews and lead-owned stage:failed beads stay with live project lead, stage:needs-human always surfaces, and Needs You cards have inline actions", async () => {
+  const oldIso = "2026-12-15T10:00:00Z";
+  const env = resetHerdrTestEnv({
+    terminals: [
+      {
+        address: "dev-box-01/t1sj",
+        state: "live",
+        status: "idle",
+        labels: { "team.lead": "1", "team.agent": "planner", "team.project": "nx-it-sre", "team.title": "SRE" },
+      },
+      {
+        address: "dev-box-01/t1v9",
+        state: "live",
+        status: "idle",
+        labels: { "team.agent": "devops", "team.project": "nx-it-sre", "team.parent": "dev-box-01/t1sj" },
+      },
+    ],
+  });
+  env.agents = [
+    { address: "dev-box-01/t1sj", status: "idle", focused: false },
+    { address: "dev-box-01/t1v9", status: "idle", focused: false },
+  ];
+
+  const idCtx = makeBaseIdentityCtx("dev-box-01");
+  const beads = [
+    { id: "b-runless-proj-rev", title: "Runless SRE review", status: "open", priority: 1, labels: ["project:nx-it-sre", "stage:review"], updated_at: oldIso },
+    { id: "b-runless-nolead-rev", title: "Orphan project review", status: "open", priority: 1, labels: ["project:other-proj", "stage:review"], updated_at: oldIso },
+    { id: "b-runless-human-rev", title: "Human review", status: "open", priority: 1, assignee: "human", labels: ["project:nx-it-sre", "stage:review"], updated_at: oldIso },
+    { id: "b-lead-failed", title: "Lead-owned failed subtask", status: "in_progress", priority: 1, assignee: "devops", labels: ["agent:devops", "project:nx-it-sre", "stage:failed"], updated_at: oldIso },
+    { id: "b-lead-needs-human", title: "Explicit needs human", status: "in_progress", priority: 1, assignee: "devops", labels: ["agent:devops", "project:nx-it-sre", "stage:needs-human"], updated_at: oldIso },
+    { id: "b-nolead-failed", title: "Failed with no lead", status: "in_progress", priority: 1, assignee: "devops", labels: ["agent:devops", "project:other-proj", "stage:failed"], updated_at: oldIso },
+  ];
+  const assignments = [
+    { bead_id: "b-runless-proj-rev", column: "Awaiting merge", project: "nx-it-sre", owner: "", terminal: "", terminal_live: false, lead_addr: "" },
+    { bead_id: "b-runless-nolead-rev", column: "Awaiting merge", project: "other-proj", owner: "", terminal: "", terminal_live: false, lead_addr: "" },
+    { bead_id: "b-runless-human-rev", column: "Awaiting merge", project: "nx-it-sre", owner: "human", terminal: "", terminal_live: false, lead_addr: "" },
+    { bead_id: "b-lead-failed", column: "Needs You", project: "nx-it-sre", owner: "devops", terminal: "core:B-remote/t1v9", terminal_live: true, lead_addr: "core:B-remote/t1sj" },
+    { bead_id: "b-lead-needs-human", column: "Needs You", project: "nx-it-sre", owner: "devops", terminal: "core:B-remote/t1v9", terminal_live: true, lead_addr: "core:B-remote/t1sj" },
+    { bead_id: "b-nolead-failed", column: "Needs You", project: "other-proj", owner: "devops", terminal: "", terminal_live: false, lead_addr: "" },
+  ];
+  const state = makeBaseState({
+    hasSynced: true,
+    identityStatus: "ready",
+    identityContext: idCtx,
+    agentProfiles: [
+      { slug: "planner", display_name: "SRE", role: "Orchestrator" },
+      { slug: "devops", display_name: "DevOps", role: "Implementer" },
+    ],
+    beads,
+    assignments,
+  });
+
+  // 1. Live project lead suppresses runless unassigned stage:review and lead-owned stage:failed;
+  //    explicit human review, stage:needs-human, and projects with no live lead still surface.
+  const att = helpersMod.collectAttentionItems(state, env.agents, env.terminals);
+  assert.deepEqual(
+    att.map((it) => it.beadId).sort(),
+    ["b-lead-needs-human", "b-nolead-failed", "b-runless-human-rev", "b-runless-nolead-rev"],
+  );
+
+  // 2. Needs You card renders Open Room (when live), Move to Ready, two-click Close, and Open Detail
+  const ibView = createView("panel", {}, state);
+  let movedArgs = null;
+  let closedArgs = null;
+  ibView.client.moveBeadToColumn = async (bead, col) => {
+    movedArgs = { id: bead.id, col };
+    return { ...bead, status: "open", labels: ["agent:devops", "project:nx-it-sre"] };
+  };
+  ibView.client.closeBead = async (id, reason) => {
+    closedArgs = { id, reason };
+    return { id, status: "closed" };
+  };
+  ibView.refreshBeadAfterMutation = async () => null;
+  ibView.refreshHubAfterMutation = async () => null;
+
+  let tree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  assert.equal(findById(tree, "inbox-needs-b-lead-failed"), null);
+  assert.equal(findById(tree, "inbox-review-b-runless-proj-rev"), null);
+
+  const roomBtn = findById(tree, "inbox-needs-room-b-lead-needs-human");
+  const readyBtn = findById(tree, "inbox-needs-ready-b-lead-needs-human");
+  const closeBtn = findById(tree, "inbox-needs-close-b-lead-needs-human");
+  const openBtn = findById(tree, "inbox-needs-open-b-lead-needs-human");
+  assert.ok(roomBtn && readyBtn && closeBtn && openBtn, "expected all 4 actions on live Needs You card");
+  assert.equal(findById(tree, "inbox-needs-room-b-nolead-failed"), null, "Open Room hidden when no live terminal");
+
+  // Open Room focuses live worker terminal
+  env.runCalls.length = 0;
+  roomBtn._handlers.click({}, env.createCx());
+  assert.ok(env.runCalls.some((c) => c.cmd === "agent.focus" && c.args.terminal === "dev-box-01/t1v9"));
+
+  // Move to Ready calls moveBeadToColumn(..., "Ready")
+  readyBtn._handlers.click({}, env.createCx());
+  await env.flushSpawns();
+  assert.deepEqual(movedArgs, { id: "b-lead-needs-human", col: "Ready" });
+
+  // Two-click Close: first click arms Confirm Close without closing; second click closes
+  const closeNoLead = findById(tree, "inbox-needs-close-b-nolead-failed");
+  closeNoLead._handlers.click({}, env.createCx());
+  assert.equal(closedArgs, null);
+  assert.equal(ibView.inbox.confirmCloseNeedsBeadId, "b-nolead-failed");
+  tree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  const confirmBtn = findById(tree, "inbox-needs-close-b-nolead-failed");
+  assert.match(collectText(confirmBtn).join(""), /Confirm Close/);
+  confirmBtn._handlers.click({}, env.createCx());
+  await env.flushSpawns();
+  assert.deepEqual(closedArgs, { id: "b-nolead-failed", reason: "Closed from Inbox" });
+});

@@ -52,15 +52,19 @@ import {
   submitRequestChanges,
 } from "./bead_alerts.js";
 import {
+  DEFAULT_QUEUE_LIMIT,
   getSnoozedAttentionMap,
   isFocusModeEnabled,
   setFocusModeEnabled,
   scheduleLoadItemEvidence,
   renderQueueFilterBar,
+  renderQueuePager,
   renderRankedQueueItem,
   renderFocusModePanes,
   handleInboxKeyDown,
 } from "./attention_queue.js";
+
+export { DEFAULT_QUEUE_LIMIT };
 import { renderEveryoneFeed } from "./everyone_feed.js";
 import { renderLatestDigestCard, triggerShepherdDigest } from "./copilot_cards.js";
 
@@ -70,6 +74,7 @@ export function initInboxState(view, cx = null) {
     queueScroll: ScrollHandle && typeof ScrollHandle.new === "function" ? ScrollHandle.new() : null,
     focusMode: false,
     queueFilter: "all",
+    queueLimit: DEFAULT_QUEUE_LIMIT,
     showSnoozed: false,
     selectedAttentionKey: "",
     lastSelectedIdx: 0,
@@ -252,13 +257,23 @@ function computeInboxData(view, cx, state, liveAgents, allTerms, opts = {}) {
     idCtx,
     runsByBead,
     latestRunsByBead,
+    runsByTerminal,
     assignmentsByBead,
+    profilesBySlug,
     openChildrenByParent,
     reviewCtx,
     addrInfo,
     resolveDisplayName,
     matchesProject,
+    termsByCanonical,
   } = fleetIndexes;
+  const termsLookup = termsByCanonical instanceof Map && termsByCanonical.size > 0 ? termsByCanonical : allTerms;
+  const latestHandoffsByBead = typeof fleetIndexes.getLatestHandoffsByBead === "function"
+    ? fleetIndexes.getLatestHandoffsByBead()
+    : null;
+  const latestMqByBead = typeof fleetIndexes.getLatestMergeQueueByBead === "function"
+    ? fleetIndexes.getLatestMergeQueueByBead()
+    : null;
   const beadsById = fleetIndexes.getBeadsByIdObj();
   const allBeads = state.beads || [];
   const attentionItems = fleetIndexes.getAttentionItems(selectedProject);
@@ -342,7 +357,9 @@ function computeInboxData(view, cx, state, liveAgents, allTerms, opts = {}) {
   };
 
   return {
-    selectedProject, isProjectFiltered, beadsById, latestRunsByBead, assignmentsByBead,
+    selectedProject, isProjectFiltered, beadsById, latestRunsByBead, runsByTerminal,
+    assignmentsByBead, profilesBySlug, allTerms, termsLookup, termsByCanonical,
+    latestHandoffsByBead, latestMqByBead,
     rankedAll: activeRanked, snoozedItems, openQuestions, waitingParentBeads,
     askCount, projectMessages, resolvePartyName,
   };
@@ -351,17 +368,22 @@ function computeInboxData(view, cx, state, liveAgents, allTerms, opts = {}) {
 function buildSplitQueueChildren(view, cx, t, state, connectedMachines, {
   visibleItems,
   selectedItem,
+  selectedIdx = 0,
   isSnoozed,
   data,
 }) {
+  const ib = view.inbox;
+  const baseLimit = Math.max(DEFAULT_QUEUE_LIMIT, Number(ib?.queueLimit) || DEFAULT_QUEUE_LIMIT);
+  const effLimit = selectedIdx >= baseLimit ? selectedIdx + 1 : baseLimit;
+  const renderCount = Math.min(visibleItems.length, effLimit);
   const children = [];
   const scrollIndexByKey = new Map();
-  for (let i = 0; i < visibleItems.length; i += 1) {
+  for (let i = 0; i < renderCount; i += 1) {
     const item = visibleItems[i];
     if (item.kind === "webhook") {
       const whEvents = [];
       const whKeys = [];
-      while (i < visibleItems.length && visibleItems[i].kind === "webhook") {
+      while (i < renderCount && visibleItems[i].kind === "webhook") {
         whEvents.push(visibleItems[i].event);
         whKeys.push(visibleItems[i].key);
         i += 1;
@@ -386,6 +408,10 @@ function buildSplitQueueChildren(view, cx, t, state, connectedMachines, {
         openBeadDetail,
       }),
     );
+  }
+  const hiddenCount = Math.max(0, visibleItems.length - renderCount);
+  if (hiddenCount > 0 || (visibleItems.length > DEFAULT_QUEUE_LIMIT && effLimit > DEFAULT_QUEUE_LIMIT)) {
+    children.push(renderQueuePager(t, ib, renderCount, visibleItems.length, hiddenCount, effLimit));
   }
   return { children, scrollIndexByKey };
 }
@@ -432,12 +458,7 @@ export function renderInbox(view, cx, t, rawState) {
 
   const splitQueue = focusMode
     ? { children: [], scrollIndexByKey: new Map(visibleItems.map((it, idx) => [it.key, idx])) }
-    : buildSplitQueueChildren(view, cx, t, state, connectedMachines, {
-      visibleItems,
-      selectedItem,
-      isSnoozed: showSnoozed,
-      data,
-    });
+    : buildSplitQueueChildren(view, cx, t, state, connectedMachines, { visibleItems, selectedItem, selectedIdx, isSnoozed: showSnoozed, data });
 
   return v_flex()
     .id("team-inbox-root")

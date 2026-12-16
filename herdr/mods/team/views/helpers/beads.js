@@ -345,12 +345,15 @@ export function resolveWaitsOnLabel(run, opts = {}) {
 
   const idCtx = opts?.idCtx || null;
   const terms = Array.isArray(opts?.terms) ? opts.terms : [];
+  const termsByCanonical = opts?.termsByCanonical instanceof Map ? opts.termsByCanonical : null;
   const runs = Array.isArray(opts?.runs) ? opts.runs : [];
-  const agentProfiles = Array.isArray(opts?.agentProfiles) ? opts.agentProfiles : [];
-
-  const profilesBySlug = {};
-  for (const p of agentProfiles) {
-    if (p?.slug) profilesBySlug[p.slug] = p;
+  const runsByTerminal = opts?.runsByTerminal && typeof opts.runsByTerminal === "object" ? opts.runsByTerminal : null;
+  let profilesBySlug = opts?.profilesBySlug && typeof opts.profilesBySlug === "object" ? opts.profilesBySlug : null;
+  if (!profilesBySlug) {
+    profilesBySlug = {};
+    for (const p of Array.isArray(opts?.agentProfiles) ? opts.agentProfiles : []) {
+      if (p?.slug) profilesBySlug[p.slug] = p;
+    }
   }
 
   const norm = idCtx ? normalizeTerminalAddress(rawLead, idCtx) : null;
@@ -369,20 +372,32 @@ export function resolveWaitsOnLabel(run, opts = {}) {
     return false;
   };
 
-  for (const term of terms) {
-    if (!matchesAddr(term?.address)) continue;
-    const title = String(term?.labels?.["team.title"] || "").trim();
-    if (title) return title;
-    const slug = String(term?.labels?.["team.agent"] || "").trim();
-    if (slug) return profilesBySlug[slug]?.display_name || slug;
+  if (termsByCanonical && canonLead) {
+    const term = termsByCanonical.get(canonLead) || null;
+    if (term) {
+      const title = String(term.labels?.["team.title"] || "").trim();
+      if (title) return title;
+      const slug = String(term.labels?.["team.agent"] || "").trim();
+      if (slug) return profilesBySlug[slug]?.display_name || slug;
+    }
+  } else {
+    for (const term of terms) {
+      if (!matchesAddr(term?.address)) continue;
+      const title = String(term?.labels?.["team.title"] || "").trim();
+      if (title) return title;
+      const slug = String(term?.labels?.["team.agent"] || "").trim();
+      if (slug) return profilesBySlug[slug]?.display_name || slug;
+    }
   }
 
-  let matchedRun = null;
-  for (const r of runs) {
-    if (!r || !matchesAddr(r.terminal)) continue;
-    const isActive = r.status === "running" || r.status === "starting";
-    if (!matchedRun || (isActive && matchedRun.status !== "running" && matchedRun.status !== "starting")) {
-      matchedRun = r;
+  let matchedRun = (runsByTerminal && canonLead ? runsByTerminal[canonLead] : null) || null;
+  if (!matchedRun && !runsByTerminal) {
+    for (const r of runs) {
+      if (!r || !matchesAddr(r.terminal)) continue;
+      const isActive = r.status === "running" || r.status === "starting";
+      if (!matchedRun || (isActive && matchedRun.status !== "running" && matchedRun.status !== "starting")) {
+        matchedRun = r;
+      }
     }
   }
   if (matchedRun?.agent) {

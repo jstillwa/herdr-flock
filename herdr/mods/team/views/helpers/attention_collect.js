@@ -419,9 +419,11 @@ function collectNeedsYouAndReviewBeadItems(
       : classifyBead(b, ctx.state?.readyIds, activeRun);
     if (col === "Needs You") {
       const isFailed = hasFailedLabel(b.labels);
+      const needsHuman = hasNeedsHumanLabel(b.labels);
       if (stalledBeadIds.has(b.id) || chainEscalatedBeadIds.has(b.id)) continue;
-      if (!isFailed && questionBeadIds.has(b.id) && (hasNeedsHumanLabel(b.labels) || b.status === "blocked")) continue;
-      if (!isFailed && blockedPromptBeadIds.has(b.id) && (b.status === "blocked" || hasNeedsHumanLabel(b.labels))) continue;
+      if (!isFailed && questionBeadIds.has(b.id) && (needsHuman || b.status === "blocked")) continue;
+      if (!isFailed && blockedPromptBeadIds.has(b.id) && (b.status === "blocked" || needsHuman)) continue;
+      if (!needsHuman && !operatorMustActOnReview(b, ctx.state, ctx.reviewCtx)) continue;
       const matchedTriage = isFailed ? (triageByBeadId.get(b.id) || null) : null;
       if (matchedTriage?.id) attachedTriageIds.add(matchedTriage.id);
       items.push({

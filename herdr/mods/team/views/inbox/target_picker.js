@@ -302,20 +302,22 @@ export function renderInboxComposer(view, t, state, connectedMachines, opts = {}
             tooltip: targets.length > 0
               ? (missingTarget ? "Selected target is no longer live; choose a live target" : "Search and select target terminal")
               : "No live terminals",
-            sections: [
-              {
-                heading: "LIVE TERMINALS",
-                items: targets.map((tgt) => ({
-                  value: tgt.address,
-                  label: tgt.label,
-                  sublabel: [tgt.machine, tgt.beadId].filter(Boolean).join(" | "),
-                  badge: tgt.oscStatus || "",
-                  tooltip: `Select target ${tgt.label}`,
-                  active: Boolean(activeTarget && activeTarget.address === tgt.address),
-                  onSelect: () => selectInboxTarget(ib, tgt, state),
-                })),
-              },
-            ],
+            sections: ib.targetMenuOpen
+              ? [
+                  {
+                    heading: "LIVE TERMINALS",
+                    items: targets.map((tgt) => ({
+                      value: tgt.address,
+                      label: tgt.label,
+                      sublabel: [tgt.machine, tgt.beadId].filter(Boolean).join(" | "),
+                      badge: tgt.oscStatus || "",
+                      tooltip: `Select target ${tgt.label}`,
+                      active: Boolean(activeTarget && activeTarget.address === tgt.address),
+                      onSelect: () => selectInboxTarget(ib, tgt, state),
+                    })),
+                  },
+                ]
+              : [],
           }),
         )
         .child(div().flex_1())

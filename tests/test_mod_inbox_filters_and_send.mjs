@@ -887,21 +887,22 @@ test("61. Inbox Everyone feed paginates >40 messages and truncateMarkdownPreview
     inboxMod.renderInbox(view, env.createCx(), env.theme, state),
   );
   assert.ok(findById(tree1, "inbox-msg-msg-page-0"));
-  assert.ok(findById(tree1, "inbox-msg-msg-page-39"));
-  assert.equal(findById(tree1, "inbox-msg-msg-page-40"), null, "initial feed caps at 40 latest cards");
+  assert.ok(findById(tree1, "inbox-msg-msg-page-19"));
+  assert.equal(findById(tree1, "inbox-msg-msg-page-20"), null, "initial feed caps at 20 latest cards");
   const showMore = findById(tree1, "inbox-feed-show-more");
-  assert.ok(showMore, "expected Show +40 more pager button");
+  assert.ok(showMore, "expected Show +20 more pager button");
 
   showMore._handlers.click({}, env.createCx());
   const tree2 = renderWithGuard(env, () =>
     inboxMod.renderInbox(view, env.createCx(), env.theme, state),
   );
-  assert.ok(findById(tree2, "inbox-msg-msg-page-64"), "clicking Show more reveals remaining messages");
+  assert.ok(findById(tree2, "inbox-msg-msg-page-39"), "clicking Show more reveals next page of messages");
+  assert.equal(findById(tree2, "inbox-msg-msg-page-40"), null, "second page caps at 40 latest cards");
   const resetBtn = findById(tree2, "inbox-feed-reset-limit");
-  assert.ok(resetBtn, "expected Latest 40 reset button after expanding");
+  assert.ok(resetBtn, "expected Latest 20 reset button after expanding");
   resetBtn._handlers.click({}, env.createCx());
   const tree3 = renderWithGuard(env, () =>
     inboxMod.renderInbox(view, env.createCx(), env.theme, state),
   );
-  assert.equal(findById(tree3, "inbox-msg-msg-page-40"), null);
+  assert.equal(findById(tree3, "inbox-msg-msg-page-20"), null);
 });

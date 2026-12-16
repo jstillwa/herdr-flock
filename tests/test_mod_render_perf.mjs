@@ -71,7 +71,7 @@ test("1. Render-path harness counts: collectAgentCards, applyFlockRollup, and op
   env.focused = { agent: "t1", terminal: "t1" };
 
   const beads = [
-    { id: "bd-1", title: "Parent epic", status: "open", priority: 1, labels: ["project:alpha", "stage:review"] },
+    { id: "bd-1", title: "Parent epic", status: "open", priority: 1, assignee: "human", labels: ["project:alpha", "stage:review"] },
     { id: "bd-1.1", title: "Child 1", status: "open", priority: 2, labels: ["project:alpha"] },
     { id: "bd-1.1.1", title: "Grandchild", status: "open", priority: 2, labels: ["project:alpha"] },
     { id: "bd-1.2", title: "Closed child", status: "closed", priority: 2, labels: ["project:alpha"] },

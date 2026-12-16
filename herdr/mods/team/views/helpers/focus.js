@@ -72,6 +72,16 @@ export function getCollapsedLeadsSet() {
   return new Set(raw.filter((x) => typeof x === "string" && x.length > 0));
 }
 
+export function setCollapsedLeads(addresses) {
+  const list = Array.from(
+    new Set((Array.isArray(addresses) ? addresses : Array.from(addresses || []))
+      .map((x) => String(x || "").trim())
+      .filter(Boolean)),
+  );
+  setShared(SHARED_KEYS.COLLAPSED_LEADS, list);
+  return list;
+}
+
 export function toggleLeadCollapsed(address) {
   const addr = String(address || "").trim();
   if (!addr) return false;

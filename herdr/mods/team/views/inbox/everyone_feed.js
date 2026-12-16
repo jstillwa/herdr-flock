@@ -343,7 +343,7 @@ function renderMessageCard(view, t, state, m, idx, {
     .when(Boolean(queueActions), (el) => el.child(queueActions));
 }
 
-const DEFAULT_FEED_LIMIT = 40;
+export const DEFAULT_FEED_LIMIT = 20;
 
 function renderFeedPager(t, ib, shownCount, totalCount, hiddenCount, feedLimit) {
   return h_flex()
@@ -407,30 +407,35 @@ export function renderEveryoneFeed(view, t, state, {
   const idCtx = getIdentityContext(state);
   let queueCtx = null;
   const resolveQueuedTarget = (m) => {
-    if (!queueCtx) queueCtx = buildLocalQueueContext(allTerms, state.runs, idCtx);
-    return resolveLocalQueuedTarget(m, allTerms, state.runs, queueCtx, idCtx);
+    if (!queueCtx) queueCtx = buildLocalQueueContext(allTerms, [], idCtx);
+    return resolveLocalQueuedTarget(m, allTerms, [], queueCtx, idCtx);
   };
 
   const ib = view.inbox;
   const msgFilter = ib.msgFilter || SENTINELS.FILTER_ALL;
-  const queuedCount = projectMessages.filter((m) => m?.status === "queued").length;
+  let queuedCount = 0;
+  for (let i = 0; i < projectMessages.length; i += 1) {
+    if (projectMessages[i]?.status === "queued") queuedCount += 1;
+  }
   const msgQuery = (ib.msgSearchText || "").trim().toLowerCase();
-  const filteredMessages = projectMessages.filter((m) => {
-    if (msgFilter === "queued" && m.status !== "queued") return false;
-    if (msgFilter === "dispatches" && m.kind !== "dispatch") return false;
-    if (msgFilter === "reports" && m.kind !== "report") return false;
-    if (!msgQuery) return true;
-    const fromName = resolvePartyName(m.from_addr, m.from_agent);
-    const toName = resolvePartyName(m.to_addr, m.to_agent);
-    return [
-      fromName, toName, m.from_agent || "", m.to_agent || "",
-      m.from_addr || "", m.to_addr || "", m.bead_id || "",
-      m.kind || "", m.mode || "", m.status || "", m.project || "", m.body || "",
-    ]
-      .join(" ")
-      .toLowerCase()
-      .includes(msgQuery);
-  });
+  const filteredMessages = (msgFilter === SENTINELS.FILTER_ALL && !msgQuery)
+    ? projectMessages
+    : projectMessages.filter((m) => {
+      if (msgFilter === "queued" && m.status !== "queued") return false;
+      if (msgFilter === "dispatches" && m.kind !== "dispatch") return false;
+      if (msgFilter === "reports" && m.kind !== "report") return false;
+      if (!msgQuery) return true;
+      const fromName = resolvePartyName(m.from_addr, m.from_agent);
+      const toName = resolvePartyName(m.to_addr, m.to_agent);
+      return [
+        fromName, toName, m.from_agent || "", m.to_agent || "",
+        m.from_addr || "", m.to_addr || "", m.bead_id || "",
+        m.kind || "", m.mode || "", m.status || "", m.project || "", m.body || "",
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(msgQuery);
+    });
   const feedLimit = Math.max(DEFAULT_FEED_LIMIT, Number(ib.feedLimit) || DEFAULT_FEED_LIMIT);
   const visibleMessages = filteredMessages.length > feedLimit
     ? filteredMessages.slice(0, feedLimit)
@@ -445,6 +450,7 @@ export function renderEveryoneFeed(view, t, state, {
       msgFilter === filterKey,
       (_e, evCx) => {
         ib.msgFilter = filterKey;
+        ib.feedLimit = DEFAULT_FEED_LIMIT;
         evCx.notify();
       },
       { bgInactive: t.raised, py: 3, textSize: 10.5, tooltip },

@@ -32,7 +32,10 @@ const loadTeamMod = await import("../herdr/mods/team/views/overlays/load_team.js
 const overlayRegistryMod = await import("../herdr/mods/team/views/overlays/registry.js");
 const roomMod = await import("../herdr/mods/team/views/room/index.js");
 const shellsDataMod = await import("../herdr/mods/team/views/shells/data.js");
+const shellsListMod = await import("../herdr/mods/team/views/shells/list.js");
+const shellsHeaderMod = await import("../herdr/mods/team/views/shells/header.js");
 const cardsTreeMod = await import("../herdr/mods/team/views/helpers/cards_tree.js");
+const herdrApi = await import("herdr");
 
 function makeBaseState(overrides = {}) {
   return _makeBaseState({
@@ -269,6 +272,7 @@ test("7. FleetIndexes cache on TeamClient reuses derived work across Sidebar, In
     const id = isChild ? `bd-${parentNum}.${i}` : `bd-${i}`;
     const status = i % 4 === 0 ? "closed" : (i % 7 === 0 ? "blocked" : "open");
     const labels = [`project:${project}`];
+    if (status === "blocked" && i % 2 === 0) labels.push("stage:needs-human");
     if (status !== "closed" && i % 9 === 0) labels.push("stage:review");
     const ts = `2026-12-03T11:${String(i % 60).padStart(2, "0")}:00Z`;
     beads.push({
@@ -1020,4 +1024,338 @@ test("15. Overview paginates at DEFAULT_OVERVIEW_LIMIT (30), expands, resets, an
   assert.equal(ovView.overview.displayLimit, overviewMod.DEFAULT_OVERVIEW_LIMIT * 2);
   findById(tree, "ov-filter-working")._handlers.click({}, env.createCx());
   assert.equal(ovView.overview.displayLimit, overviewMod.DEFAULT_OVERVIEW_LIMIT);
+});
+
+test("16. FFI call-count & GPUI node-budget gate across all 12 views at live fleet scale + Inbox Ask Me pagination", () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = helpersMod.buildIdentityContext(
+    { core: { id: "core-local", name: "win-desktop" } },
+    { machines: [{ id: "core-remote", name: "dev-box", state: "connected" }] },
+  );
+  const nowIso = new Date().toISOString();
+  const terms = [];
+  const liveAgents = [];
+  const spacesList = [];
+  const panesList = [];
+  const runs = [];
+  const beads = [];
+  const assignments = [];
+  const messages = [];
+  const handoffs = [];
+  const runEvents = [];
+  const copilotProposals = [];
+
+  for (let s = 0; s < 32; s += 1) {
+    const tabs = [];
+    for (let tb = 0; tb < (s < 20 ? 2 : 1); tb += 1) {
+      tabs.push({ id: `dev-box/tb${s}_${tb}`, index: tb, name: `tab-${s}-${tb}`, named: tb === 0 });
+    }
+    spacesList.push({ id: `dev-box/sp${s}`, name: `space-${s}`, named: true, machine: "dev-box", tabs });
+  }
+  for (let i = 0; i < 98; i += 1) {
+    const addr = i < 2 ? `t${i}` : `dev-box/t${i}`;
+    const spIdx = i % 32;
+    const tabId = spacesList[spIdx].tabs[0].id;
+    const isLead = i % 15 === 0;
+    terms.push({
+      address: addr,
+      state: i < 85 ? "live" : "finished",
+      status: i % 5 === 0 ? "working" : "idle",
+      name: `agent-${i}`,
+      cwd: `/home/user/work/repo-${i % 8}`,
+      turn: i % 20,
+      started_at: nowIso,
+      space: spacesList[spIdx].id,
+      tab: tabId,
+      program: { key: "pi", name: "pi", agent: true, shell: false },
+      labels: {
+        "team.agent": isLead ? "orchestrator" : "coder",
+        "team.project": `proj-${i % 4}`,
+        ...(isLead ? { "team.lead": "1" } : { "team.parent": `dev-box/t${Math.floor(i / 15) * 15}`, "team.bead": `proj-${i}` }),
+      },
+    });
+    if (i < 85) {
+      liveAgents.push({ address: addr, status: i % 5 === 0 ? "working" : "idle", focused: i === 1, space: spacesList[spIdx].id, tab: tabId });
+    }
+    if (i < 52) panesList.push({ pane: `p${i}`, tab: tabId, terminal: addr });
+  }
+  for (let i = 0; i < 59; i += 1) {
+    terms.push({
+      address: i < 3 ? `sh${i}` : `dev-box/sh${i}`,
+      state: i < 47 ? "live" : "finished",
+      status: "idle",
+      name: `shell-${i}`,
+      cwd: `/home/user/work/repo-${i % 8}`,
+      space: spacesList[i % 32].id,
+      program: { key: "bash", name: "bash", agent: false, shell: true },
+      labels: i % 3 === 0 ? { "team.shell": "1", "team.parent": `dev-box/t${(i % 20) + 1}` } : {},
+    });
+  }
+  for (let i = 0; i < 250; i += 1) {
+    const bid = `proj-${i}`;
+    let status = "closed";
+    let col = "Done";
+    const labels = [`project:proj-${i % 4}`];
+    if (i < 16) { status = "open"; col = "Awaiting merge"; labels.push("stage:review"); }
+    else if (i < 19) { status = "in_progress"; col = "In Progress"; }
+    else if (i < 22) { status = "open"; col = "Needs You"; labels.push("stage:needs-human"); }
+    beads.push({ id: bid, title: `Bead ${i}`, status, priority: i % 4, labels, updated_at: nowIso });
+    assignments.push({ bead_id: bid, owner: "coder", column: col, terminal: `core:core-remote/t${i % 98}`, terminal_live: i >= 16 && i < 19, run_id: `run-${i % 180}` });
+  }
+  for (let i = 0; i < 180; i += 1) {
+    const status = i < 16 ? "completed" : (i < 19 ? "running" : (i < 130 ? "exited_unreported" : "running"));
+    runs.push({
+      id: `run-${i}`,
+      bead_id: i < 22 ? `proj-${i}` : "",
+      agent: "coder",
+      project: `proj-${i % 4}`,
+      machine: "core:core-remote",
+      terminal: `core:core-remote/t${i % 98}`,
+      lead_addr: "core:core-remote/t0",
+      status,
+      branch: i < 16 ? `bead/proj-${i}` : "",
+      worktree: i < 16 ? `/work/wt-${i}` : "",
+      started_at: nowIso,
+      ended_at: status === "running" ? null : nowIso,
+    });
+  }
+  for (let i = 0; i < 120; i += 1) {
+    messages.push({
+      id: `m-${i}`,
+      from_addr: "core:core-remote/t0",
+      to_addr: `core:core-remote/t${(i % 80) + 1}`,
+      bead_id: `proj-${i % 80}`,
+      run_id: `run-${i % 80}`,
+      body: `Status update ${i}: completed tests and verified output.`,
+      kind: i % 2 === 0 ? "report" : "dispatch",
+      status: i === 0 ? "queued" : (i < 4 ? "failed" : "delivered"),
+      last_error: i > 0 && i < 4 ? "delivery timeout" : "",
+      created_at: nowIso,
+    });
+    handoffs.push({ id: `h-${i}`, bead_id: `proj-${i % 80}`, run_id: `run-${i % 80}`, agent: "coder", outcome: "review", summary: `Summary ${i}`, created_at: nowIso });
+  }
+  for (let i = 0; i < 10; i += 1) {
+    copilotProposals.push({
+      id: `cp-${i}`,
+      kind: "context_rule",
+      status: i < 5 ? "pending" : "dismissed",
+      title: `Rule ${i}`,
+      summary: `Proposal ${i}`,
+      payload: { name: `rule-${i}`, body: `Body ${i}` },
+      created_at: nowIso,
+    });
+  }
+
+  const ffiCounts = {};
+  const spyProp = (prop, initial) => {
+    let val = initial;
+    Object.defineProperty(env, prop, {
+      configurable: true,
+      get() {
+        ffiCounts[prop] = (ffiCounts[prop] || 0) + 1;
+        return val;
+      },
+      set(v) { val = v; },
+    });
+  };
+  spyProp("terminals", terms);
+  spyProp("agents", liveAgents);
+  spyProp("spaces", spacesList);
+  spyProp("panes", panesList);
+  spyProp("machines", [{ name: null, layout: "ready" }, { name: "dev-box", layout: "ready" }]);
+  spyProp("focused", { agent: "dev-box/t1", terminal: "dev-box/t1" });
+  herdrApi.setShared("team.selected_terminal", "dev-box/t1");
+
+  const state = makeBaseState({
+    identityContext: idCtx,
+    identityStatus: "ready",
+    beads,
+    readyIds: new Set(),
+    runs,
+    assignments,
+    messages,
+    handoffs,
+    runEvents,
+    copilotProposals,
+    agentProfiles: [
+      { slug: "orchestrator", display_name: "Lead", role: "Orchestrator", harness: "pi" },
+      { slug: "coder", display_name: "Coder", role: "Implementer", harness: "pi" },
+    ],
+    hubFeatures: ["context_rules", "webhooks", "activity", "assignments", "leases", "run_events", "shepherd_copilot", "merge_queue"],
+  });
+
+  const client = new clientMod.TeamClient();
+  const cx = env.createCx();
+  const sidebarView = createView("sidebar", {}, state, client);
+  const roomHeaderView = createView("room-header", {}, state, client);
+  const roomComposerView = createView("room-composer", {}, state, client);
+  const roomDrawerView = createView("room-drawer", {}, state, client);
+  const panelView = createView("panel", {}, state, client);
+  panelView.overview.loadedOnce = true;
+  const shellsListView = createView("shells-list", {}, state, client);
+  const shellsHeaderView = createView("shells-header", {}, state, client);
+
+  const assertFfiBudget = (label, fn) => {
+    for (const k of Object.keys(ffiCounts)) ffiCounts[k] = 0;
+    client._fleetIndexesCache = null;
+    const tree = fn();
+    for (const prop of ["terminals", "agents", "spaces", "panes", "machines", "focused"]) {
+      const n = ffiCounts[prop] || 0;
+      assert.ok(n <= 1, `${label}: expected <= 1 ${prop}() FFI call per render, got ${n}`);
+    }
+    return tree;
+  };
+
+  assertFfiBudget("renderRoomHeader", () => roomMod.renderRoomHeader(roomHeaderView, cx, env.theme, state));
+  assertFfiBudget("renderRoomComposer", () => roomMod.renderRoomComposer(roomComposerView, cx, env.theme, state));
+  assertFfiBudget("renderRoomDrawer", () => roomMod.renderRoomDrawer(roomDrawerView, cx, env.theme, state));
+  const sbFlatTree = assertFfiBudget("renderSidebar(flat)", () => sidebarMod.renderSidebar(sidebarView, cx, env.theme, state));
+  herdrApi.setShared("team.sidebarGroupBySpace", true);
+  assertFfiBudget("renderSidebar(bySpace)", () => sidebarMod.renderSidebar(sidebarView, cx, env.theme, state));
+  herdrApi.setShared("team.sidebarGroupBySpace", false);
+  assertFfiBudget("renderBoard", () => boardMod.renderBoard(panelView, cx, env.theme, state));
+  const inboxTree = assertFfiBudget("renderInbox", () => inboxMod.renderInbox(panelView, cx, env.theme, state));
+  assertFfiBudget("renderOverview", () => overviewMod.renderOverview(panelView, cx, env.theme, state));
+  assertFfiBudget("renderTemps", () => tempsMod.renderTemps(panelView, cx, env.theme, state));
+  assertFfiBudget("renderMemory", () => memoryMod.renderMemory(panelView, cx, env.theme, state));
+  assertFfiBudget("renderTimeline", () => timelineViewMod.renderTimeline(panelView, cx, env.theme, state));
+  assertFfiBudget("renderShellsList", () => shellsListMod.renderShellsList(shellsListView, cx, env.theme, state));
+  assertFfiBudget("renderShellsHeader", () => shellsHeaderMod.renderShellsHeader(shellsHeaderView, cx, env.theme, state));
+
+  // Verify Inbox Ask Me pagination caps at DEFAULT_QUEUE_LIMIT (15), expands, and resets on filter switch
+  const countNodes = (el) => {
+    if (!el || typeof el !== "object") return 0;
+    let total = 1;
+    if (Array.isArray(el._children)) {
+      for (const ch of el._children) total += countNodes(ch);
+    }
+    return total;
+  };
+  assert.ok(countNodes(inboxTree) <= 850, `renderInbox GPUI node count exceeded budget: ${countNodes(inboxTree)}`);
+  assert.ok(countNodes(sbFlatTree) <= 700, `renderSidebar GPUI node count exceeded budget: ${countNodes(sbFlatTree)}`);
+  assert.ok(findById(sbFlatTree, "team-sidebar-show-more"), "expected Sidebar pagination pager on 85-agent fleet");
+  const countQueueItems = (tree) =>
+    (findById(tree, "inbox-ask-scroll")?._children || []).filter((c) => c?._id?.startsWith("inbox-queue-item-")).length;
+  assert.equal(countQueueItems(inboxTree), inboxMod.DEFAULT_QUEUE_LIMIT);
+  const showMore = findById(inboxTree, "inbox-queue-show-more");
+  assert.ok(showMore, "expected #inbox-queue-show-more when attention items exceed DEFAULT_QUEUE_LIMIT");
+  showMore._handlers.click({}, cx);
+  const expandedTree = inboxMod.renderInbox(panelView, cx, env.theme, state);
+  assert.ok(countQueueItems(expandedTree) > inboxMod.DEFAULT_QUEUE_LIMIT, "Show more should expand visible Ask Me items");
+  assert.ok(findById(expandedTree, "inbox-queue-reset-limit"), "expected Top 15 reset button after expanding");
+  findById(expandedTree, "inbox-queue-filter-review")._handlers.click({}, cx);
+  assert.equal(panelView.inbox.queueLimit, inboxMod.DEFAULT_QUEUE_LIMIT);
+});
+
+test("17. reviewCtx and getAttentionItems survive turn/working ticks via staticIdx cache, and Collapse/Expand teams hides nested workers", () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = helpersMod.buildIdentityContext(
+    { core: { id: "core-local", name: "local-box" } },
+    { machines: [{ id: "core-remote", name: "box-b", state: "connected" }] },
+  );
+  const terms = [
+    {
+      address: "box-b/t0",
+      state: "live",
+      status: "idle",
+      turn: 1,
+      name: "lead-1",
+      program: { key: "pi", name: "pi", agent: true },
+      labels: { "team.lead": "1", "team.agent": "orchestrator", "team.project": "alpha" },
+    },
+    {
+      address: "box-b/t1",
+      state: "live",
+      status: "working",
+      turn: 2,
+      name: "worker-1",
+      program: { key: "pi", name: "pi", agent: true },
+      labels: { "team.agent": "coder", "team.parent": "box-b/t0", "team.bead": "bd-1", "team.project": "alpha" },
+    },
+    {
+      address: "box-b/t2",
+      state: "live",
+      status: "idle",
+      turn: 3,
+      name: "worker-2",
+      program: { key: "pi", name: "pi", agent: true },
+      labels: { "team.agent": "coder", "team.parent": "box-b/t0", "team.bead": "bd-2", "team.project": "alpha" },
+    },
+  ];
+  const liveAgents = [
+    { address: "box-b/t0", status: "idle", focused: true },
+    { address: "box-b/t1", status: "working", focused: false },
+    { address: "box-b/t2", status: "idle", focused: false },
+  ];
+  env.machines = [{ name: null, layout: "ready" }, { name: "box-b", layout: "ready" }];
+  env.terminals = terms;
+  env.agents = liveAgents;
+  env.focused = { agent: "box-b/t0", terminal: "box-b/t0" };
+
+  const state = makeBaseState({
+    identityContext: idCtx,
+    identityStatus: "ready",
+    beads: [
+      { id: "bd-1", title: "Review task", status: "open", priority: 1, labels: ["project:alpha", "stage:review"] },
+      { id: "bd-2", title: "Active task", status: "in_progress", priority: 2, labels: ["project:alpha"] },
+    ],
+    runs: [
+      { id: "r-1", bead_id: "bd-1", agent: "coder", project: "alpha", machine: "core:core-remote", terminal: "core:core-remote/t1", lead_addr: "core:core-remote/t0", status: "completed" },
+    ],
+    agentProfiles: [
+      { slug: "orchestrator", display_name: "Lead", role: "Orchestrator" },
+      { slug: "coder", display_name: "Coder", role: "Implementer" },
+    ],
+  });
+
+  const client = new clientMod.TeamClient();
+  const sbView = createView("sidebar", {}, state, client);
+  const cx = env.createCx();
+
+  globalThis.__HERDR_PERF_COUNTERS__ = {};
+  try {
+    let tree = sidebarMod.renderSidebar(sbView, cx, env.theme, state);
+    assert.equal(globalThis.__HERDR_PERF_COUNTERS__.buildReviewOwnershipContext, 1);
+
+    // Turn++ and working->idle tick MUST NOT recompute reviewCtx
+    terms[1].turn = 9;
+    terms[1].status = "idle";
+    liveAgents[1].status = "idle";
+    sidebarMod.renderSidebar(sbView, cx, env.theme, state);
+    assert.equal(
+      globalThis.__HERDR_PERF_COUNTERS__.buildReviewOwnershipContext,
+      1,
+      "turn/working tick must reuse cached reviewCtx on staticIdx",
+    );
+
+    // Terminal exiting invalidates reviewTermSig and recomputes reviewCtx
+    terms[0].state = "finished";
+    sidebarMod.renderSidebar(sbView, cx, env.theme, state);
+    assert.equal(
+      globalThis.__HERDR_PERF_COUNTERS__.buildReviewOwnershipContext,
+      2,
+      "lead exit must invalidate cached reviewCtx",
+    );
+    terms[0].state = "live";
+
+    // Collapse teams button collapses all leads and skips rendering nested worker cards
+    tree = sidebarMod.renderSidebar(sbView, cx, env.theme, state);
+    assert.ok(findById(tree, "team-agent-card-box-b/t1"), "worker visible before collapsing");
+    const collapseBtn = findById(tree, "team-collapse-all-leads");
+    assert.ok(collapseBtn, "expected #team-collapse-all-leads pill when leads have children");
+    assert.match(collectText(collapseBtn).join(""), /Collapse teams/);
+    collapseBtn._handlers.click({}, cx);
+
+    tree = sidebarMod.renderSidebar(sbView, cx, env.theme, state);
+    assert.equal(findById(tree, "team-agent-card-box-b/t1"), null, "collapsed worker must not render");
+    assert.equal(findById(tree, "team-agent-card-box-b/t2"), null, "collapsed worker must not render");
+    const expandBtn = findById(tree, "team-collapse-all-leads");
+    assert.match(collectText(expandBtn).join(""), /Expand teams/);
+    expandBtn._handlers.click({}, cx);
+
+    tree = sidebarMod.renderSidebar(sbView, cx, env.theme, state);
+    assert.ok(findById(tree, "team-agent-card-box-b/t1"), "worker restored after Expand teams");
+  } finally {
+    delete globalThis.__HERDR_PERF_COUNTERS__;
+  }
 });

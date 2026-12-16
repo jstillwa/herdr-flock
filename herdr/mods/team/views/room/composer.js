@@ -2,7 +2,8 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input } from "gpui-base";
-import { checking, terminals, machines } from "herdr";
+import { agents, checking, focused, machines, terminals } from "herdr";
+import { resolveFleetIndexes } from "../helpers/fleet_indexes.js";
 import {
   budgetToneColor,
   computeAgentBudget,
@@ -535,7 +536,11 @@ function renderComposerInputRow(view, t, state, mode, modeHintText, modeHintColo
 export function renderRoomComposer(view, cx, t, rawState) {
   const state = projectOptimisticState(view?.client, rawState);
   ensureComposerBuckets(view);
-  const ctx = getRoomContext(state, view);
+  const liveAgents = agents() || [];
+  const allTerms = terminals() || [];
+  const focusedInfo = focused();
+  const fleetIndexes = resolveFleetIndexes(view, state, liveAgents, allTerms, focusedInfo);
+  const ctx = getRoomContext(state, view, { liveAgents, allTerms, focusedInfo, fleetIndexes });
   const isShepherd = Boolean(ctx && isShepherdTerminal(ctx));
   const shepherdBusy = isShepherdBusy(view);
   const activeProject = getActiveProjectFilter();
@@ -550,7 +555,7 @@ export function renderRoomComposer(view, cx, t, rawState) {
   view.sending = isSending;
   const canSend = !offline && !isSending && Boolean((view.composerText || "").trim());
   const targetChipLabel = ctx?.displayName || addr || "none";
-  const queuedMsgs = collectQueuedMessagesForContext(state, ctx, terminals());
+  const queuedMsgs = collectQueuedMessagesForContext(state, ctx, allTerms);
   const visibleQueued = queuedMsgs.slice(0, 5);
   const isWorkingOrBlocked = ctx?.oscStatus === "working" || ctx?.oscStatus === "blocked";
   const modeHintText = mode === "steer"

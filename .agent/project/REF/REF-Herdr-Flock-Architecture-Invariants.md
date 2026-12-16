@@ -17,6 +17,7 @@ Engineering invariants, platform constraints, and design rules for the Herdr Flo
 - [Launch Target Precedence](#launch-target-precedence)
 - [UI Testing Rules](#ui-testing-rules)
 - [Voice Agent Plugin (`plugins/voice-agent/`)](#voice-agent-plugin-pluginsvoice-agent)
+- [Lessons Learned](#lessons-learned)
 
 ---
 
@@ -225,3 +226,37 @@ Engineering invariants, platform constraints, and design rules for the Herdr Flo
 1. **Normalize Gemini TTS payloads.** On Bifrost's `/genai/v1beta/models/<model>:generateContent` with `responseModalities: ["AUDIO"]`, `gemini-3.8-flash-tts` and `gemini-3.8-flash-lite-tts` return `RIFF` WAV, while `gemini-2.5-*-tts` and `gemini-3.1-flash-tts-preview` return raw 24 kHz 16-bit mono PCM labeled `audio/mp3`. Wrap non-`RIFF` payloads in a 24 kHz mono WAV header (`bifrost_common.py`).
 2. **Send a verbatim-TTS `systemInstruction`.** Short inputs such as `"Hello."` fail with HTTP 400 on `gemini-2.5-flash-preview-tts` without it. Wrap agent text in `<agent_reply>` before passing it to LLM summarizers or extractors.
 3. **Resolve macOS audio input explicitly.** Linux tools (`setsid`, `pw-record`, `pw-play`, `spd-say`, GTK3 `gi`) are absent on macOS, and `ffmpeg -f avfoundation` index `0` is often a virtual device. Pick the physical microphone from `system_profiler SPAudioDataType -json`, skipping virtual devices (`listen.py`).
+
+---
+
+## Lessons Learned
+
+### Use Map-indexed terminal lookups and single-pass FFI reads inside `render()`
+
+`routeForCanonicalTerminal(canonical, idCtx, allTerms)` performs an O(N) linear scan when given an array. Calling it per shell in `collectRoomShells`, per dead parent in `collectOrphanedLeadCards`, or per bead in `renderBoard`/`renderTemps` reaches ~9,000+ iterations on a 157-terminal / 59-shell fleet and triggers QuickJS `interrupted` aborts (for example inside `compareRoomShells`). Sorting ISO-8601 UTC timestamps with `localeCompare()`, re-sorting already-sorted arrays, and calling `terminals()`, `agents()`, `spaces()`, and `panes()` multiple times across one frame compound the budget burn (Observed 2026-12-16).
+
+Rule: Read FFI snapshots once per frame, pass `fleetIndexes.termsByCanonical` (`Map`) to `routeForCanonicalTerminal`, pass `matchingOnly: true` to `collectRoomShells` when only companion tabs render, compare ISO-8601 timestamps with plain `<`/`>`, cache static board partitioning on `FleetIndexes`, and paginate large views (Overview at 30 items).
+
+### Guard shared `TeamClient` teardown in `sidebar.close()` by active owner
+
+All roles in `herdr/mods/team/main.js` share one `TeamClient` singleton. During a layout switch or hot-reload, a replacement `sidebar.init()` can run before the outgoing `sidebar.close()`. An unguarded `stopEventStream()` in `close()` sets `_sseStopped = true` on the shared client and strands the live sidebar in fallback polling; an `sseReconnectTimer` scheduled on a dropped `streamCx` also blocks `ensureEventStream()` permanently unless overdue timers are evicted (Observed 2026-12-16).
+
+Rule: Record `client._activeSidebar = this` in `sidebar.init()`, tear down SSE and `_runBgLoop` in `close()` only when `client._activeSidebar === this`, scope SSE cleanup to the active `_sseSignal`, and evict `sseReconnectTimer` entries overdue by more than 5s in `ensureEventStream()`.
+
+### Install mods on Windows via `herdr_team._mod_installer`, not `scripts/install_mod.sh`
+
+`scripts/install_mod.sh` spawns ~5 MSYS processes (`dirname`, `mkdir`, `mktemp`, `cp`, `mv`) per file. Under Windows endpoint AV scanning, syncing ~150 mod files takes ~2s per file and times out past 240s; `tests/test_install_scripts.py` hits the same Windows timeout (Observed 2026-12-16).
+
+Rule: On Windows, install mods from a local checkout with `herdr_team._mod_installer.install_mods_from_source(".", run_check=True)`, which runs `herdr-app check`, creates a backup, and atomically writes the tree in seconds.
+
+### Resolve Windows `drain.log` from `%LOCALAPPDATA%\herdr-team\drain.log`
+
+`scripts/install_drain_service.ps1` writes drain logs to `%LOCALAPPDATA%\herdr-team\drain.log`, whereas POSIX installs write `~/.local/state/herdr-team/drain.log`. Checking only `~/.local/state/herdr-team/drain.log` makes `team logs` report `drain.log` missing on Windows (Observed 2026-12-16).
+
+Rule: On Windows (`os.name == "nt"`), resolve `drain.log` from `%LOCALAPPDATA%\herdr-team\drain.log` when neither an explicit `state_dir` / `HERDR_TEAM_STATE_DIR` override nor `~/.local/state/herdr-team/drain.log` exists.
+
+### Refresh editable `.venv` metadata after Hatchling version bumps
+
+`pyproject.toml` reads dynamic `__version__` from `src/herdr_team/__init__.py` via Hatchling. Plain `uv sync` skips rebuilding an already-installed editable wheel, leaving `importlib.metadata.version("herdr-team")` at the prior version and failing `tests/test_hub_routes_and_runs.py::test_auth_and_cors_preflight` (Observed 2026-12-16; upstream candidate for `STD-Language-Tooling.md`).
+
+Rule: Run `uv sync --reinstall-package herdr-team` after bumping `src/herdr_team/__init__.py`.
