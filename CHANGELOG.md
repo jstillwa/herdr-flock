@@ -7,9 +7,18 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
 ### Added
 
 - Add local structured JSONL diagnostic logging across the Desktop mod (`~/.local/state/herdr-team/client.log.jsonl`), `team-hub` (`hub.log.jsonl` + formatted stderr with `--log-file`, `--log-level`, and `--slow-request-ms`), and `team` CLI (`cli.log.jsonl`), plus `team logs` (`--source`, `--level`, `--since`, `--event`, `--grep`, `--summary`, `--paths`, `--clear`, `--json`) with `0600` file permissions and automatic credential/URL/payload redaction.
+
+### Fixed
+
+- Fix QuickJS per-frame render-budget `interrupted` errors on large fleets (`compareRoomShells` in `views/shells/data.js` and panel renders across Room, Sidebar, Board, Temps, and Overview): add O(1) `Map` terminal routing in `routeForCanonicalTerminal`, cache `spaceIndex` and `termsByCanonical` on `FleetIndexes`, eliminate duplicate FFI reads and add a `matchingOnly` fast path plus O(N) `mergeSortedShells` in `collectRoomShells`, cache Board bead partitioning and Done sorting across terminal-only ticks, fast-path `collectOrphanedLeadCards` without sorting runs, and paginate Overview at 30 agents (`DEFAULT_OVERVIEW_LIMIT`).
+- Fix SSE `/events` failing to reconnect after layout switches (`main.js`, `client_refresh.js`): guard `sidebar.close()` by active sidebar ownership so an outgoing sidebar cannot set `_sseStopped = true` or stop a replacement sidebar's event stream, guard stale SSE cleanup by active signal, self-heal overdue `sseReconnectTimer` callbacks in `ensureEventStream`, flush client diagnostic logs earlier in the maintenance tick, and use a single completion timestamp for poll gating.
+- Fix `team logs` on Windows reporting `drain.log` as missing by falling back to `%LOCALAPPDATA%\herdr-team\drain.log` when the default state directory has no `drain.log` (`src/herdr_team/core/diag_log.py`).
+- Fix hygiene and type checks across `tests/test_architecture_hygiene.py`, `tests/_herdr_loader.mjs`, `scripts/migrate_stage_labels.py`, and `src/herdr_team/shepherd_copilot.py`.
 
 ## [0.3.0] - 2026-12-14
 
