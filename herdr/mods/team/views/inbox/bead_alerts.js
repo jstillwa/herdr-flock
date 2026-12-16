@@ -3,7 +3,14 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { run, openOverlay, checking, terminals } from "herdr";
-import { clearPendingOverlay, commitOverlayInState } from "../../client_optimistic.js";
+import {
+  applyOptimisticBeadColumn,
+  beadMatchesColumn,
+  clearPendingOverlay,
+  commitOverlayInState,
+  spliceBeadIntoState,
+  updateStateForBeadColumn,
+} from "../../client_optimistic.js";
 import {
   btn,
   bumpDataVersion,
@@ -16,6 +23,7 @@ import {
   runOptimistic,
 } from "../ui.js";
 import {
+  focusAgentInRoom,
   isMachineOffline,
   formatPriority,
   priorityColor,
@@ -102,10 +110,10 @@ export function triggerCleanStalledRun(view, evCx, r) {
   );
 }
 
-export function renderStalledRunCards(view, t, state, connectedMachines, stalledRuns, beadsById, triageByRun = null) {
+export function renderStalledRunCards(view, t, state, connectedMachines, stalledRuns, beadsById, triageByRun = null, opts = null) {
   const ib = view.inbox;
   const idCtx = getIdentityContext(state);
-  const allTerms = terminals() || [];
+  const termsLookup = opts?.termsLookup || opts?.allTerms || terminals() || [];
   const hasCopilot = hasHubFeature(state, "shepherd_copilot");
   return stalledRuns.map((r) => {
     const bead = r.bead_id ? (beadsById[r.bead_id] || null) : null;
@@ -118,7 +126,7 @@ export function renderStalledRunCards(view, t, state, connectedMachines, stalled
     const displayMachine = isUnresolved ? "unresolved" : machineDisplayLabel(r.machine, idCtx);
     const machineDown = isUnresolved || isMachineOffline(r.machine, connectedMachines, idCtx);
     const termRoute = !isUnresolved && r.terminal && idCtx
-      ? routeForCanonicalTerminal(r.terminal, idCtx, allTerms)
+      ? routeForCanonicalTerminal(r.terminal, idCtx, termsLookup)
       : null;
     const peekTarget = termRoute?.ok ? termRoute.uiAddress : "";
     const canResume = state.hubOnline && (!r.bead_id || state.bdOnline) && (isUnresolved || !machineDown);
@@ -230,11 +238,161 @@ export function renderStalledRunCards(view, t, state, connectedMachines, stalled
   });
 }
 
-export function renderNeedsYouBeadCards(t, needsYouBeads, openBeadDetail, assignmentsByBead = null, view = null) {
+export function triggerNeedsYouBeadAction(view, evCx, state, b, action) {
+  const ib = view?.inbox;
+  if (checking() || !ib || !view?.client || !b?.id || !state?.bdOnline) return;
+  const busyKey = `needs:${b.id}`;
+  if (ib.askBusy || isBusyKey(ib, busyKey, "askBusyKeys") || hasPendingOverlay(view.client, "bead", b.id)) return;
+  if (action === "close" && ib.confirmCloseNeedsBeadId !== b.id) {
+    ib.confirmCloseNeedsBeadId = b.id;
+    ib.confirmMergeBeadId = "";
+    ib.confirmMergeInfo = null;
+    ib.confirmApproveBeadId = "";
+    ib.confirmForceCleanRunId = "";
+    evCx?.notify?.();
+    return;
+  }
+  ib.confirmCloseNeedsBeadId = "";
+  const targetCol = action === "close" ? "Done" : "Ready";
+  const busySet = getBusySet(ib, "askBusyKeys");
+  const prevAttentionKey = ib.selectedAttentionKey || "";
+  runOptimistic(view, evCx, {
+    entityType: "bead",
+    entityId: b.id,
+    detachOnBgHost: true,
+    apply: (item) => applyOptimisticBeadColumn(item, targetCol),
+    matchesServer: (item) => beadMatchesColumn(item, targetCol),
+    applyState: (draft, clonedMeta) => updateStateForBeadColumn(draft, b.id, targetCol, clonedMeta),
+    commitOpts: { column: targetCol },
+    errorTarget: ib,
+    errorKey: "askError",
+    statusKey: "askStatus",
+    onOptimisticApplied: () => {
+      busySet?.add(busyKey);
+      if (prevAttentionKey === `needs_you_bead:${b.id}` || prevAttentionKey === `crash:${b.id}`) {
+        ib.selectedAttentionKey = "";
+      }
+    },
+    mutate: (sleepOpts) => (action === "close"
+      ? view.client.closeBead(b.id, "Closed from Inbox", sleepOpts)
+      : view.client.moveBeadToColumn(b, "Ready", sleepOpts)),
+    onSuccess: async ({ result, registered, sleepOpts }) => {
+      busySet?.delete(busyKey);
+      const [{ spec, token }] = registered;
+      if (result && result.id === b.id && result.status) {
+        spliceBeadIntoState(view.client, result, { column: targetCol });
+      } else {
+        commitOverlayInState(view.client, spec, token);
+      }
+      clearPendingOverlay(view.client, spec.entityType, spec.entityId, token);
+      ib.askStatus = action === "close" ? `Closed ${b.id}` : `Moved ${b.id} to Ready`;
+      if (typeof view.refreshBeadAfterMutation === "function") {
+        await view.refreshBeadAfterMutation(b.id, sleepOpts).catch(() => null);
+      }
+      if (typeof view.refreshHubAfterMutation === "function") {
+        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
+      } else {
+        view.bumpRefresh();
+      }
+    },
+    onRollback: () => {
+      busySet?.delete(busyKey);
+      if (prevAttentionKey === `needs_you_bead:${b.id}` || prevAttentionKey === `crash:${b.id}`) {
+        ib.selectedAttentionKey = prevAttentionKey;
+      }
+    },
+    notifyOnError: (errMsg) => ({
+      title: action === "close" ? `Close failed (${b.id})` : `Move to Ready failed (${b.id})`,
+      body: errMsg,
+      level: "error",
+    }),
+  });
+}
+
+function resolveNeedsLiveRoomAddr(assignment, idCtx, termsLookup) {
+  if (!assignment?.terminal_live || !assignment.terminal) return "";
+  const raw = String(assignment.terminal).trim();
+  if (!raw) return "";
+  if (!isCanonicalTerminal(raw)) return raw;
+  if (!idCtx) return "";
+  const route = routeForCanonicalTerminal(raw, idCtx, termsLookup || []);
+  return route?.ok && route.uiAddress ? route.uiAddress : "";
+}
+
+function renderNeedsYouCardActions(t, view, effState, b, { liveRoomAddr, idCtx, allTerms, canMutate, bdOnline, cardBusy, closeArmed, openBeadDetail }) {
+  return h_flex()
+    .flex_wrap()
+    .gap(6)
+    .items_center()
+    .when(Boolean(liveRoomAddr), (el) =>
+      el.child(
+        btn(t, `inbox-needs-room-${b.id}`, "Open Room", {
+          px: 8,
+          py: 4,
+          textSize: 11,
+          tooltip: `Focus live agent terminal ${liveRoomAddr} in Room`,
+          onClick: (_e, evCx) =>
+            focusAgentInRoom(liveRoomAddr, evCx, {
+              identityContext: idCtx,
+              terminals: Array.isArray(allTerms) ? allTerms : (terminals() || []),
+            }),
+        }),
+      ),
+    )
+    .when(canMutate, (el) =>
+      el.child(
+        btn(t, `inbox-needs-ready-${b.id}`, cardBusy ? "Updating..." : "Move to Ready", {
+          primary: true,
+          disabled: cardBusy || !bdOnline,
+          px: 8,
+          py: 4,
+          textSize: 11,
+          tooltip: `Clear stage labels on ${b.id} and return it to Ready`,
+          onClick: (_e, evCx) => triggerNeedsYouBeadAction(view, evCx, effState || {}, b, "ready"),
+        }),
+      ),
+    )
+    .when(canMutate, (el) =>
+      el.child(
+        btn(t, `inbox-needs-close-${b.id}`, closeArmed ? "Confirm Close" : "Close", {
+          danger: closeArmed,
+          disabled: cardBusy || !bdOnline,
+          px: 8,
+          py: 4,
+          textSize: 11,
+          tooltip: closeArmed
+            ? `Confirm closing ${b.id} as done from Inbox`
+            : `Close ${b.id} as done (click twice to confirm)`,
+          onClick: (_e, evCx) => triggerNeedsYouBeadAction(view, evCx, effState || {}, b, "close"),
+        }),
+      ),
+    )
+    .child(
+      btn(t, `inbox-needs-open-${b.id}`, "Open Detail", {
+        px: 8,
+        py: 4,
+        textSize: 11,
+        tooltip: `Open ${b.id} detail and action dialog`,
+        onClick: () => openBeadDetail(b.id),
+      }),
+    );
+}
+
+export function renderNeedsYouBeadCards(t, needsYouBeads, openBeadDetail, assignmentsByBead = null, view = null, opts = null) {
+  const ib = view?.inbox || null;
+  const effState = opts?.state || view?.client?.state || null;
+  const idCtx = effState ? getIdentityContext(effState) : null;
+  const termsLookup = opts?.termsLookup || opts?.allTerms || null;
+  const canMutate = Boolean(view?.client && ib);
+  const bdOnline = effState ? effState.bdOnline !== false : true;
   return needsYouBeads.map((b) => {
     const assignment = assignmentsByBead ? assignmentsByBead[b.id] : null;
     const ownerLabel = assignment ? (assignment.owner || "") : (b.assignee || "");
     const stateLabel = assignment?.state ? String(assignment.state).replace(/_/g, " ") : "";
+    const liveRoomAddr = resolveNeedsLiveRoomAddr(assignment, idCtx, termsLookup);
+    const busyKey = `needs:${b.id}`;
+    const cardBusy = Boolean(ib && (ib.askBusy || isBusyKey(ib, busyKey, "askBusyKeys") || (view?.client && hasPendingOverlay(view.client, "bead", b.id))));
+    const closeArmed = Boolean(ib && ib.confirmCloseNeedsBeadId === b.id);
     const needsCopyText = [
       `[${formatPriority(b.priority)}] ${b.id}: ${b.title || b.id}`,
       ownerLabel ? `owner: ${ownerLabel}` : "",
@@ -302,25 +460,30 @@ export function renderNeedsYouBeadCards(t, needsYouBeads, openBeadDetail, assign
           ),
       )
       .child(div().text_size(12).font_medium().child(truncateText(b.title || b.id, 90)))
-      .child(
-        h_flex()
-          .gap(6)
-          .items_center()
-          .children(
-            (b.labels || []).map((lbl, idx) =>
-              div().id(`inbox-needs-${b.id}-lbl-${idx}`).px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(lbl),
+      .when(Array.isArray(b.labels) && b.labels.length > 0, (el) =>
+        el.child(
+          h_flex()
+            .flex_wrap()
+            .gap(5)
+            .items_center()
+            .children(
+              b.labels.map((lbl, idx) =>
+                div().id(`inbox-needs-${b.id}-lbl-${idx}`).px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(lbl),
+              ),
             ),
-          )
-          .child(div().flex_1())
-          .child(
-            btn(t, `inbox-needs-open-${b.id}`, "Open Detail", {
-              px: 8,
-              py: 4,
-              textSize: 11,
-              tooltip: `Open ${b.id} detail and action dialog`,
-              onClick: () => openBeadDetail(b.id),
-            }),
-          ),
+        ),
+      )
+      .child(
+        renderNeedsYouCardActions(t, view, effState, b, {
+          liveRoomAddr,
+          idCtx,
+          allTerms: opts?.allTerms,
+          canMutate,
+          bdOnline,
+          cardBusy,
+          closeArmed,
+          openBeadDetail,
+        }),
       );
   });
 }

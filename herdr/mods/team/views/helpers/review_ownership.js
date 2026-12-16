@@ -530,14 +530,16 @@ function resolveBeadLeadState(bead, ctx, visited = new Set()) {
     assignment?.owner || bead.assignee || beadAgentSlugLocal(bead.labels) || "",
   ).trim();
   const proj = beadProjectSlugLocal(bead) || String(assignment?.project || "").trim();
-  if (!latestRun && ownerSlug && ownerSlug !== HUMAN_SENTINEL) {
-    const key = proj ? `${proj}\0${ownerSlug}` : `*\0${ownerSlug}`;
-    const matches = ctx.liveAgentsByKey.get(key) || [];
-    for (let i = 0; i < matches.length; i += 1) {
-      const entry = matches[i];
-      if (entry.leadAddr === HUMAN_SENTINEL) continue;
-      if (!entry.leadAddr || isLeadAddressLive(entry.leadAddr, ctx, { machine: entry.machine })) {
-        return { mustHumanAct: false, liveLead: true, explicitHuman: false, reason: "live_owner_agent" };
+  if (!latestRun && ownerSlug !== HUMAN_SENTINEL) {
+    if (ownerSlug) {
+      const key = proj ? `${proj}\0${ownerSlug}` : `*\0${ownerSlug}`;
+      const matches = ctx.liveAgentsByKey.get(key) || [];
+      for (let i = 0; i < matches.length; i += 1) {
+        const entry = matches[i];
+        if (entry.leadAddr === HUMAN_SENTINEL) continue;
+        if (!entry.leadAddr || isLeadAddressLive(entry.leadAddr, ctx, { machine: entry.machine })) {
+          return { mustHumanAct: false, liveLead: true, explicitHuman: false, reason: "live_owner_agent" };
+        }
       }
     }
     if (proj && ctx.liveLeadsByProject.get(proj)?.size > 0) {
