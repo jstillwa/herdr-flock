@@ -84,6 +84,8 @@ export function _resetClientForTests() {
     sharedClient._pendingMessageAcks = new Map();
     sharedClient._pendingRefreshScope = null;
     sharedClient._windowLabelSync = null;
+    sharedClient._activeSidebar = null;
+    sharedClient._sseReconnectDueAt = 0;
     sharedClient._overviewSummaries = createOverviewSummariesStore();
   }
 }
@@ -115,13 +117,13 @@ const ROLES = {
         if (checking()) return;
         view.triggerRefresh(timerCx, false);
         view.ensureEventStream(timerCx);
+        maybeFlushDiagLog(timerCx);
         view.maybeAutoReconcileLocal(timerCx);
         view.maybeDrainLocalQueue(timerCx);
         view.maybeProbeRecentLaunches(timerCx);
         view.maybeRecoverExitedRoomShell(timerCx);
         view.maybeSyncWindowLabels(timerCx);
         view.maybeBackgroundSummaryTick(timerCx);
-        maybeFlushDiagLog(timerCx);
       });
     },
     render: (view, cx, t, state) => renderSidebar(view, cx, t, state),
@@ -221,6 +223,7 @@ export default class TeamMod extends View {
     if (checking()) return;
 
     if (this.role === "sidebar") {
+      this.client._activeSidebar = this;
       this.client._sseStopped = false;
     }
 
@@ -368,9 +371,15 @@ export default class TeamMod extends View {
       this._mountTask = null;
     }
     if (this.role === "sidebar") {
-      this.client.stopEventStream();
-      if (typeof this.client.stopBgLoop === "function") {
-        this.client.stopBgLoop();
+      const ownsClientLifecycle =
+        !this.client._activeSidebar || this.client._activeSidebar === this;
+      if (ownsClientLifecycle) {
+        this.client._activeSidebar = null;
+        this.client._hasSidebar = false;
+        this.client.stopEventStream();
+        if (typeof this.client.stopBgLoop === "function") {
+          this.client.stopBgLoop();
+        }
       }
       await flushDiagLog().catch(() => null);
     }

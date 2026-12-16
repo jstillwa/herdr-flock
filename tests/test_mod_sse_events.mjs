@@ -369,3 +369,90 @@ test("TeamMod: sidebar/panel single-owner timers honor 15s->60s poll gate and cl
     await env.flushSpawns();
   }
 });
+
+test("TeamMod + TeamClient: overlapping sidebar close() during layout switch does not kill new sidebar SSE, and overdue reconnect timer self-heals", async () => {
+  let stopped = false;
+  const pendingRejects = [];
+  const env = resetHerdrTestEnv({
+    props: { role: "sidebar" },
+    nextCommandImpl: () => {
+      if (stopped) return Promise.reject(new Error("stop"));
+      return new Promise((_resolve, reject) => {
+        pendingRejects.push(reject);
+      });
+    },
+  });
+  const stopCommands = () => {
+    stopped = true;
+    while (pendingRejects.length > 0) {
+      pendingRejects.shift()(new Error("stop"));
+    }
+  };
+
+  try {
+    const oldSidebar = new TeamMod();
+    oldSidebar.maybeDrainLocalQueue = () => {};
+    oldSidebar.maybeAutoReconcileLocal = () => {};
+    oldSidebar.maybeProbeRecentLaunches = () => {};
+    oldSidebar.init({ role: "sidebar" }, env.createCx());
+
+    const sharedClient = oldSidebar.client;
+    sharedClient.configLoaded = true;
+    sharedClient.hubToken = "tok";
+    sharedClient.state.hubFeatures = ["events"];
+    sharedClient.state.hasSynced = true;
+    sharedClient.refreshAll = async () => ({ changed: false, state: sharedClient.snapshot() });
+
+    // Mount replacement sidebar BEFORE old sidebar's async close() runs (layout switch overlap)
+    const newSidebar = new TeamMod();
+    newSidebar.maybeDrainLocalQueue = () => {};
+    newSidebar.maybeAutoReconcileLocal = () => {};
+    newSidebar.maybeProbeRecentLaunches = () => {};
+    newSidebar.init({ role: "sidebar" }, env.createCx());
+
+    let oldSignalAborted = false;
+    sharedClient._sseSignal = {
+      aborted: false,
+      closeSocket: () => {
+        oldSignalAborted = true;
+      },
+    };
+
+    await oldSidebar.close();
+    assert.equal(sharedClient._sseStopped, false, "old sidebar close() must not stop SSE owned by the newer sidebar");
+    assert.equal(oldSignalAborted, false, "old sidebar close() must not close the active sidebar SSE socket");
+    assert.equal(sharedClient._activeSidebar, newSidebar);
+
+    // Simulate a dropped/orphaned sseReconnectTimer whose dueAt passed >5s ago
+    let staleTimerCanceled = false;
+    sharedClient._sseSignal = null;
+    sharedClient.sseInFlight = null;
+    sharedClient.sseReconnectTimer = {
+      canceled: false,
+      cancel: () => {
+        staleTimerCanceled = true;
+      },
+    };
+    sharedClient._sseReconnectDueAt = Date.now() - 10000;
+
+    let startedWithCx = false;
+    const origStart = sharedClient.startEventStream.bind(sharedClient);
+    sharedClient.startEventStream = (_cx, _opts) => {
+      startedWithCx = true;
+      return null;
+    };
+    sharedClient.ensureEventStream(env.createCx());
+    assert.equal(staleTimerCanceled, true, "overdue sseReconnectTimer must be canceled");
+    assert.equal(sharedClient.sseReconnectTimer, null);
+    assert.equal(startedWithCx, true, "ensureEventStream must immediately restart SSE when reconnect timer was dropped");
+    sharedClient.startEventStream = origStart;
+
+    // Closing the active sidebar tears down SSE cleanly
+    await newSidebar.close();
+    assert.equal(sharedClient._sseStopped, true);
+    assert.equal(sharedClient._activeSidebar, null);
+  } finally {
+    stopCommands();
+    await env.flushSpawns();
+  }
+});
