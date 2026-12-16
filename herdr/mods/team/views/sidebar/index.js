@@ -48,10 +48,13 @@ import {
 } from "../helpers.js";
 import { resolveFleetIndexes } from "../helpers/fleet_indexes.js";
 import {
+  DEFAULT_SIDEBAR_LIMIT,
+  renderCollapseTeamsButton,
   renderSidebarHeader,
   renderSidebarOfflineBanner,
   renderSidebarNav,
   renderSidebarActions,
+  renderSidebarPager,
 } from "./nav.js";
 import { renderSidebarFilters } from "./filters.js";
 import {
@@ -67,8 +70,11 @@ import {
   getCollapsedSpacesSet,
   groupSidebarRowsBySpace,
   isGroupBySpaceEnabled,
+  renderSortSpacesButton,
   renderSpaceGroupHeader,
 } from "./space_groups.js";
+
+export { DEFAULT_SIDEBAR_LIMIT };
 
 export { projectFilteredTree };
 
@@ -208,12 +214,72 @@ export function syncSidebarAttention(view, state, attentionItems, cx = null, opt
   }
 }
 
+function renderSelectedAgentsChips(view, t, selectedCards) {
+  return [
+    div()
+      .id("team-agents-selected-count")
+      .px(5)
+      .py(1)
+      .rounded(4)
+      .bg(t.accent + "22")
+      .text_size(10)
+      .font_semibold()
+      .text_color(t.accent)
+      .child(`${selectedCards.length} selected`),
+    div()
+      .id("team-agents-selected-steer")
+      .px(5)
+      .py(1)
+      .rounded(4)
+      .bg(t.accent)
+      .text_size(10)
+      .font_semibold()
+      .text_color(t.solid_foreground)
+      .cursor_pointer()
+      .hover((s) => s.opacity(0.9))
+      .tooltip("Open Batch Steer dialog to send or queue a message via team send")
+      .on_click(() => {
+        const targets = selectedCards.map(buildTargetFromCard).filter(Boolean);
+        if (targets.length === 0) return;
+        openOverlay({
+          mod: "team",
+          kind: "dialog",
+          width: 620,
+          height: 580,
+          props: { role: "overlay", overlayKind: "batch-steer", targets },
+        });
+      })
+      .child("Steer..."),
+    div()
+      .id("team-agents-selected-clear")
+      .px(5)
+      .py(1)
+      .rounded(4)
+      .bg(t.raised)
+      .border_1()
+      .border_color(t.border)
+      .text_size(10)
+      .text_color(t.muted)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip("Clear selected agent cards (Esc)")
+      .on_click((_e, evCx) => {
+        clearSelectedAgents();
+        if (view) view.agentSelectionAnchor = "";
+        evCx.notify();
+      })
+      .child("Clear"),
+  ];
+}
+
 function renderAgentsSectionHeader(view, t, {
   selectedCards,
   countLabel,
   hasActiveFilters,
   attentionFirst,
   groupBySpace,
+  collapsibleLeadAddrs = [],
+  allTeamsCollapsed = false,
 }) {
   return h_flex()
     .id("team-agents-section-header")
@@ -228,68 +294,7 @@ function renderAgentsSectionHeader(view, t, {
       h_flex()
         .gap(5)
         .items_center()
-        .when(selectedCards.length > 0, (el) =>
-          el
-            .child(
-              div()
-                .id("team-agents-selected-count")
-                .px(5)
-                .py(1)
-                .rounded(4)
-                .bg(t.accent + "22")
-                .text_size(10)
-                .font_semibold()
-                .text_color(t.accent)
-                .child(`${selectedCards.length} selected`),
-            )
-            .child(
-              div()
-                .id("team-agents-selected-steer")
-                .px(5)
-                .py(1)
-                .rounded(4)
-                .bg(t.accent)
-                .text_size(10)
-                .font_semibold()
-                .text_color(t.solid_foreground)
-                .cursor_pointer()
-                .hover((s) => s.opacity(0.9))
-                .tooltip("Open Batch Steer dialog to send or queue a message via team send")
-                .on_click(() => {
-                  const targets = selectedCards.map(buildTargetFromCard).filter(Boolean);
-                  if (targets.length === 0) return;
-                  openOverlay({
-                    mod: "team",
-                    kind: "dialog",
-                    width: 620,
-                    height: 580,
-                    props: { role: "overlay", overlayKind: "batch-steer", targets },
-                  });
-                })
-                .child("Steer..."),
-            )
-            .child(
-              div()
-                .id("team-agents-selected-clear")
-                .px(5)
-                .py(1)
-                .rounded(4)
-                .bg(t.raised)
-                .border_1()
-                .border_color(t.border)
-                .text_size(10)
-                .text_color(t.muted)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .tooltip("Clear selected agent cards (Esc)")
-                .on_click((_e, evCx) => {
-                  clearSelectedAgents();
-                  if (view) view.agentSelectionAnchor = "";
-                  evCx.notify();
-                })
-                .child("Clear"),
-            ),
-        )
+        .when(selectedCards.length > 0, (el) => el.children(renderSelectedAgentsChips(view, t, selectedCards)))
         .child(div().text_size(10.5).text_color(t.dim).child(countLabel)),
     )
     .when(hasActiveFilters, (el) =>
@@ -355,6 +360,10 @@ function renderAgentsSectionHeader(view, t, {
             : "Sorting by Herdr native layout order; click to sort Needs you and Working agents first",
         },
       ),
+    )
+    .when(groupBySpace, (el) => el.child(renderSortSpacesButton(t)))
+    .when(collapsibleLeadAddrs.length > 0, (el) =>
+      el.child(renderCollapseTeamsButton(t, collapsibleLeadAddrs, allTeamsCollapsed)),
     );
 }
 
@@ -387,21 +396,41 @@ function renderSidebarAgentList(view, t, state, {
     handoffIndex,
     handoffNowMs,
   };
+  const currentLimit = Math.max(DEFAULT_SIDEBAR_LIMIT, Number(view?.sidebarLimit) || DEFAULT_SIDEBAR_LIMIT);
   const listChildren = [];
+  let totalCardRows = 0;
+  let renderedCardRows = 0;
   if (groupBySpace && Array.isArray(spaceGroups) && spaceGroups.length > 0) {
     for (const group of spaceGroups) {
       const isCollapsed = collapsedSpaces instanceof Set && collapsedSpaces.has(group.key);
-      listChildren.push(renderSpaceGroupHeader(t, group, { collapsed: isCollapsed, multiMachine }));
-      if (!isCollapsed) {
-        for (const row of group.rows) {
+      if (isCollapsed) {
+        listChildren.push(renderSpaceGroupHeader(t, group, { collapsed: true, multiMachine }));
+        continue;
+      }
+      const groupLen = group.rows.length;
+      totalCardRows += groupLen;
+      if (renderedCardRows >= currentLimit && !group.hasFocused) continue;
+      listChildren.push(renderSpaceGroupHeader(t, group, { collapsed: false, multiMachine }));
+      for (const row of group.rows) {
+        if (renderedCardRows < currentLimit || row.card?.focused) {
           listChildren.push(renderAgentCard(t, row, cardCtx));
+          renderedCardRows += 1;
         }
       }
     }
   } else {
-    for (const row of visibleRows) {
-      listChildren.push(renderAgentCard(t, row, cardCtx));
+    totalCardRows = visibleRows.length;
+    for (let i = 0; i < visibleRows.length; i += 1) {
+      const row = visibleRows[i];
+      if (renderedCardRows < currentLimit || row.card?.focused) {
+        listChildren.push(renderAgentCard(t, row, cardCtx));
+        renderedCardRows += 1;
+      }
     }
+  }
+  const hiddenCardRows = Math.max(0, totalCardRows - renderedCardRows);
+  if (hiddenCardRows > 0 || (totalCardRows > DEFAULT_SIDEBAR_LIMIT && currentLimit > DEFAULT_SIDEBAR_LIMIT)) {
+    listChildren.push(renderSidebarPager(view, t, renderedCardRows, totalCardRows, hiddenCardRows, currentLimit));
   }
 
   return v_flex()
@@ -450,7 +479,7 @@ function renderSidebarAgentList(view, t, state, {
     .children(listChildren);
 }
 
-function resolveSidebarSpaceGrouping(visibleRows, machineOptions, { attentionFirst, t }) {
+function resolveSidebarSpaceGrouping(visibleRows, machineOptions, { attentionFirst, t, spacesList = null }) {
   const groupBySpace = isGroupBySpaceEnabled();
   if (!groupBySpace) {
     return {
@@ -462,8 +491,8 @@ function resolveSidebarSpaceGrouping(visibleRows, machineOptions, { attentionFir
     };
   }
   const collapsedSpaces = getCollapsedSpacesSet();
-  const spacesList = (typeof spaces === "function" ? spaces() : []) || [];
-  const spaceGroups = groupSidebarRowsBySpace(visibleRows, spacesList, { attentionFirst, t });
+  const effSpaces = Array.isArray(spacesList) ? spacesList : ((typeof spaces === "function" ? spaces() : []) || []);
+  const spaceGroups = groupSidebarRowsBySpace(visibleRows, effSpaces, { attentionFirst, t });
   const distinctMachines = new Set(machineOptions || []);
   for (const g of spaceGroups) {
     if (g.machine) distinctMachines.add(g.machine);
@@ -530,32 +559,12 @@ function prepareSidebarModel(view, cx, t, state) {
     : SENTINELS.FILTER_ALL;
 
   const collapsedLeads = getCollapsedLeadsSet();
-  const orphanedLeads = collectOrphanedLeadCards(allCards, state, allTerminals, {
-    idCtx: fleetIndexes.idCtx,
-    termsByCanonical: fleetIndexes.termsByCanonical,
-    t,
-  });
-  const statusCounts = computeSidebarStatusCounts(sortedCards, orphanedLeads, {
-    scopeFilter,
-    machineFilter,
-    effectiveProject,
-    query,
-  });
+  const orphanedLeads = collectOrphanedLeadCards(allCards, state, allTerminals, { idCtx: fleetIndexes.idCtx, termsByCanonical: fleetIndexes.termsByCanonical, t });
+  const statusCounts = computeSidebarStatusCounts(sortedCards, orphanedLeads, { scopeFilter, machineFilter, effectiveProject, query });
   const filteredCards = sortedCards.filter((card) =>
-    cardMatchesSidebarFilters(card, {
-      statusFilter,
-      scopeFilter,
-      machineFilter,
-      effectiveProject,
-      query,
-    }),
+    cardMatchesSidebarFilters(card, { statusFilter, scopeFilter, machineFilter, effectiveProject, query }),
   );
-  const hasActiveFilters = hasActiveSidebarFilters(view, {
-    statusFilter,
-    scopeFilter,
-    machineFilter,
-    effectiveProject,
-  });
+  const hasActiveFilters = hasActiveSidebarFilters(view, { statusFilter, scopeFilter, machineFilter, effectiveProject });
 
   const allTreeRows = buildAgentTree(sortedCards, { skipRollup: true });
   const { treeRows, filteredKidsByLeadAddr, orphanChildrenByAddr } = projectFilteredTree(
@@ -576,10 +585,19 @@ function prepareSidebarModel(view, cx, t, state) {
     ...collectChildrenByLeadAddr(allTreeRows),
     ...orphanChildrenByAddr,
   };
+  const collapsibleLeadAddrs = treeRows
+    .filter((row) => row.depth === 0 && row.childCount > 0 && row.card?.address)
+    .map((row) => row.card.address);
+  const allTeamsCollapsed = collapsibleLeadAddrs.length > 0 &&
+    collapsibleLeadAddrs.every((addr) => collapsedLeads.has(addr));
   const visibleRows = treeRows.filter(
     (row) => !(row.depth === 1 && row.parentAddress && collapsedLeads.has(row.parentAddress)),
   );
-  const spaceGrouping = resolveSidebarSpaceGrouping(visibleRows, machineOptions, { attentionFirst, t });
+  const spaceGrouping = resolveSidebarSpaceGrouping(visibleRows, machineOptions, {
+    attentionFirst,
+    t,
+    spacesList: fleetIndexes.spacesList,
+  });
   const visibleCards = spaceGrouping.orderedVisibleRows.map((r) => r.card);
   const orphanOnlyRows = treeRows.filter((r) => r.card?.isOrphanedLead && r.childCount === 0).length;
   const matchedCount = filteredCards.length + orphanOnlyRows;
@@ -618,6 +636,8 @@ function prepareSidebarModel(view, cx, t, state) {
     effectiveProject,
     connectedMachines,
     collapsedLeads,
+    collapsibleLeadAddrs,
+    allTeamsCollapsed,
     statusCounts,
     hasActiveFilters,
     filteredKidsByLeadAddr,
@@ -713,6 +733,8 @@ export function renderSidebar(view, cx, t, state) {
         hasActiveFilters: m.hasActiveFilters,
         attentionFirst: m.attentionFirst,
         groupBySpace: m.groupBySpace,
+        collapsibleLeadAddrs: m.collapsibleLeadAddrs,
+        allTeamsCollapsed: m.allTeamsCollapsed,
       }),
     )
     .child(

@@ -549,3 +549,102 @@ test("5. Saved Views capture/apply/match/summarize groupBySpace with legacy comp
   assert.equal(env.sharedMap.get(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE), true);
   assert.equal(cxB.notifyCount, 1);
 });
+
+test("6. sortHerdrSpaces plans per-machine space.move batches (A-Z and Activity), skips unready machines, and wires Sidebar + Palette", () => {
+  const env = resetHerdrTestEnv();
+  const spacesList = [
+    { id: "sp-z", name: "Zebra", machine: null, status: "idle", tabs: [] },
+    { id: "sp-a", name: "Alpha", machine: null, status: "working", tabs: [] },
+    { id: "box/sp-c", name: "Gamma", machine: "box", status: "idle", tabs: [] },
+    { id: "box/sp-b", name: "Beta", machine: "box", status: "blocked", tabs: [] },
+    { id: "box/sp-a", name: "Alpha", machine: "box", status: "idle", tabs: [] },
+    { id: "offline/sp-2", name: "Zulu", machine: "offline", status: "idle", tabs: [] },
+    { id: "offline/sp-1", name: "Apex", machine: "offline", status: "idle", tabs: [] },
+  ];
+  const machinesList = [
+    { name: null, layout: "ready" },
+    { name: "box", layout: "ready" },
+    { name: "offline", layout: "loading" },
+  ];
+
+  // A-Z sort stays within each ready machine's block and leaves unready machine untouched
+  const applyMoves = (list, moves) => {
+    const ids = list.map((s) => s.id);
+    for (const mv of moves) {
+      const from = ids.indexOf(mv.id);
+      assert.ok(from >= 0);
+      ids.splice(mv.index - 1, 0, ids.splice(from, 1)[0]);
+    }
+    return ids;
+  };
+  const azMoves = spaceGroupsMod.planSpaceSortMoves(spacesList, "name", { machinesList });
+  assert.deepEqual(applyMoves(spacesList, azMoves), [
+    "sp-a",
+    "sp-z",
+    "box/sp-a",
+    "box/sp-b",
+    "box/sp-c",
+    "offline/sp-2",
+    "offline/sp-1",
+  ]);
+  // Already sorted list emits 0 moves
+  const sortedSpaces = applyMoves(spacesList, azMoves).map((id) => spacesList.find((s) => s.id === id));
+  assert.deepEqual(spaceGroupsMod.planSpaceSortMoves(sortedSpaces, "name", { machinesList }), []);
+
+  // Activity sort puts blocked > working > idle within each machine, then A-Z
+  const actMoves = spaceGroupsMod.planSpaceSortMoves(spacesList, "activity", { machinesList });
+  assert.deepEqual(applyMoves(spacesList, actMoves), [
+    "sp-a", // working
+    "sp-z", // idle
+    "box/sp-b", // blocked
+    "box/sp-a", // idle A
+    "box/sp-c", // idle G
+    "offline/sp-2",
+    "offline/sp-1",
+  ]);
+
+  // checking() mode skips all space.move calls
+  env.spaces = spacesList;
+  env.machines = machinesList;
+  env.checking = true;
+  const skipped = spaceGroupsMod.sortHerdrSpaces("name");
+  assert.equal(skipped.skipped, true);
+  assert.equal(env.runCalls.length, 0);
+  env.checking = false;
+
+  // Sidebar shows #team-sort-spaces-az only when By space is enabled, and clicking it runs space.move
+  env.terminals = [{ address: "t1", state: "live", status: "idle", space: "sp-z", program: { key: "pi", agent: true }, labels: {} }];
+  env.agents = [{ address: "t1", status: "idle", focused: true, space: "sp-z" }];
+  env.focused = { agent: "t1", terminal: "t1" };
+  const state = makeBaseState();
+  const sbView = createView("sidebar", {}, state);
+
+  env.sharedMap.set(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE, false);
+  let tree = renderWithGuard(env, () => sidebarMod.renderSidebar(sbView, env.createCx(), env.theme, state));
+  assert.equal(findById(tree, "team-sort-spaces-az"), null, "A-Z button hidden when By space is off");
+
+  env.sharedMap.set(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE, true);
+  tree = renderWithGuard(env, () => sidebarMod.renderSidebar(sbView, env.createCx(), env.theme, state));
+  const sortBtn = findById(tree, "team-sort-spaces-az");
+  assert.ok(sortBtn, "A-Z button rendered when By space is on");
+  const tip = (sortBtn._calls || []).find(([m]) => m === "tooltip")?.[1]?.[0] || "";
+  assert.match(tip, /Sort Herdr Spaces A-Z/);
+
+  env.runCalls.length = 0;
+  sortBtn._handlers.click({}, env.createCx());
+  const moveCalls = env.runCalls.filter((c) => c.cmd === "space.move");
+  assert.equal(moveCalls.length, azMoves.length);
+  assert.deepEqual(moveCalls.map((c) => c.args), azMoves);
+
+  // Palette entries + handleSidebarCommand wiring
+  const modJson = JSON.parse(fs.readFileSync(path.join(MOD_ROOT, "mod.json"), "utf8"));
+  assert.ok((modJson.palette || []).some((p) => p.command === "team.sort-spaces-az"));
+  assert.ok((modJson.palette || []).some((p) => p.command === "team.sort-spaces-activity"));
+
+  env.runCalls.length = 0;
+  lifecycleMod.handleSidebarCommand("team.sort-spaces-activity", sbView, env.createCx());
+  assert.deepEqual(
+    env.runCalls.filter((c) => c.cmd === "space.move").map((c) => c.args),
+    actMoves,
+  );
+});

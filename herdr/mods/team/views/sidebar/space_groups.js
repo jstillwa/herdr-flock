@@ -2,7 +2,7 @@
 
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { checking, shared, setShared } from "herdr";
+import { checking, machines, notify, run, shared, setShared, spaces } from "herdr";
 import { SHARED_KEYS } from "../../constants.js";
 import { compareAgentCards } from "../helpers.js";
 import { sidebarStatusBucket } from "./filter_helpers.js";
@@ -236,6 +236,158 @@ export function groupSidebarRowsBySpace(visibleRows, spacesList, { attentionFirs
     });
   }
   return groups;
+}
+
+function spaceDisplayLabel(sp) {
+  const name = String(sp?.name || "").trim();
+  if (name) return name;
+  const folderBase = sp?.folder ? String(sp.folder).split(/[\\/]/).filter(Boolean).pop() : "";
+  return folderBase || String(sp?.id || "");
+}
+
+function compareSpaceNames(a, b) {
+  const na = spaceDisplayLabel(a);
+  const nb = spaceDisplayLabel(b);
+  const la = na.toLowerCase();
+  const lb = nb.toLowerCase();
+  if (la !== lb) return la < lb ? -1 : 1;
+  if (na !== nb) return na < nb ? -1 : 1;
+  const ia = String(a?.id || "");
+  const ib = String(b?.id || "");
+  return ia < ib ? -1 : (ia > ib ? 1 : 0);
+}
+
+function isMachineLayoutReadyForSort(machineName, machinesList) {
+  if (!Array.isArray(machinesList) || machinesList.length === 0) return true;
+  const target = machineName || null;
+  const entry = machinesList.find((m) => m && ((m.name ?? null) === target));
+  return entry ? entry.layout === "ready" : true;
+}
+
+function computeSpaceActivityTierMap(spacesList, cards = []) {
+  const tierById = new Map();
+  const raise = (id, tier) => {
+    if (!id) return;
+    if ((tierById.get(id) || 0) < tier) tierById.set(id, tier);
+  };
+  const statusTier = (raw) => {
+    const s = String(raw || "").trim().toLowerCase();
+    if (s === "blocked" || s === "error" || s === "attention" || s === "orphaned") return 2;
+    if (s === "working" || s === "subagents") return 1;
+    return 0;
+  };
+  for (const sp of spacesList) {
+    if (!sp?.id) continue;
+    raise(sp.id, statusTier(sp.status));
+    for (const tb of Array.isArray(sp.tabs) ? sp.tabs : []) {
+      raise(sp.id, statusTier(tb?.status));
+    }
+  }
+  if (Array.isArray(cards) && cards.length > 0) {
+    const lookup = buildSpaceLookup(spacesList);
+    for (const card of cards) {
+      if (!card) continue;
+      const info = resolveCardSpaceInfo(card, lookup);
+      if (!info || info.key === UNSPACED_GROUP_KEY) continue;
+      const bucket = sidebarStatusBucket(card);
+      if (bucket === "attention" || Boolean(card.isOrphanedLead)) raise(info.key, 2);
+      else if (bucket === "working") raise(info.key, 1);
+    }
+  }
+  return tierById;
+}
+
+export function planSpaceSortMoves(spacesList, mode = "name", { machinesList = null, cards = [] } = {}) {
+  const list = Array.isArray(spacesList) ? spacesList.filter((sp) => sp && sp.id) : [];
+  if (list.length < 2) return [];
+  const sortMode = mode === "activity" ? "activity" : "name";
+  const tierById = sortMode === "activity" ? computeSpaceActivityTierMap(list, cards) : null;
+
+  // Partition into contiguous per-machine blocks so moves never cross machine boundaries.
+  const desired = [];
+  let blockStart = 0;
+  while (blockStart < list.length) {
+    const mach = list[blockStart].machine ?? null;
+    let blockEnd = blockStart + 1;
+    while (blockEnd < list.length && (list[blockEnd].machine ?? null) === mach) {
+      blockEnd += 1;
+    }
+    const block = list.slice(blockStart, blockEnd);
+    if (block.length > 1 && isMachineLayoutReadyForSort(mach, machinesList)) {
+      block.sort((a, b) => {
+        if (tierById) {
+          const td = (tierById.get(b.id) || 0) - (tierById.get(a.id) || 0);
+          if (td !== 0) return td;
+        }
+        return compareSpaceNames(a, b);
+      });
+    }
+    for (const sp of block) desired.push(sp);
+    blockStart = blockEnd;
+  }
+
+  const order = list.map((sp) => sp.id);
+  const moves = [];
+  for (let i = 0; i < desired.length; i += 1) {
+    const targetId = desired[i].id;
+    const from = order.indexOf(targetId);
+    if (from === i || from < 0) continue;
+    moves.push({ id: targetId, index: i + 1 });
+    order.splice(i, 0, order.splice(from, 1)[0]);
+  }
+  return moves;
+}
+
+export function sortHerdrSpaces(mode = "name", opts = {}) {
+  const sortMode = mode === "activity" ? "activity" : "name";
+  if (checking()) return { moved: 0, moves: [], mode: sortMode, skipped: true };
+  const spacesList = Array.isArray(opts?.spacesList)
+    ? opts.spacesList
+    : ((typeof spaces === "function" ? spaces() : []) || []);
+  const machinesList = Array.isArray(opts?.machinesList)
+    ? opts.machinesList
+    : ((typeof machines === "function" ? machines() : []) || []);
+  const moves = planSpaceSortMoves(spacesList, sortMode, {
+    machinesList,
+    cards: Array.isArray(opts?.cards) ? opts.cards : [],
+  });
+  for (const mv of moves) {
+    run("space.move", { id: mv.id, index: mv.index });
+  }
+  const label = sortMode === "activity" ? "by activity" : "A-Z";
+  if (opts?.silent !== true && typeof notify === "function") {
+    notify({
+      level: "info",
+      title: "Sort Spaces",
+      body: moves.length > 0
+        ? `Sorted Herdr Spaces ${label} (${moves.length} move${moves.length === 1 ? "" : "s"}).`
+        : `Herdr Spaces are already sorted ${label}.`,
+    });
+  }
+  if (opts?.cx && typeof opts.cx.notify === "function") opts.cx.notify();
+  return { moved: moves.length, moves, mode: sortMode, skipped: false };
+}
+
+export function renderSortSpacesButton(t) {
+  return div()
+    .id("team-sort-spaces-az")
+    .flex_none()
+    .px(5)
+    .py(2)
+    .rounded(4)
+    .bg(t.raised)
+    .border_1()
+    .border_color(t.border)
+    .text_size(10)
+    .font_medium()
+    .text_color(t.muted)
+    .cursor_pointer()
+    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+    .tooltip("Sort Herdr Spaces A-Z within each machine (updates both Team and Herdr layouts)")
+    .on_click((_e, evCx) => {
+      sortHerdrSpaces("name", { cx: evCx });
+    })
+    .child("A-Z");
 }
 
 export function renderSpaceGroupHeader(t, group, { collapsed = false, multiMachine = false } = {}) {

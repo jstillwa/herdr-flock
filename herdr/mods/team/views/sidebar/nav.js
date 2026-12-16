@@ -4,7 +4,8 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { run, setShared, openOverlay } from "herdr";
 import { SHARED_KEYS, SENTINELS } from "../../constants.js";
-import { iconPath, summonShepherd, isShepherdBusy, openRoomView, openShellsView } from "../helpers.js";
+import { btn } from "../ui.js";
+import { iconPath, summonShepherd, isShepherdBusy, openRoomView, openShellsView, setCollapsedLeads } from "../helpers.js";
 import { computeUpdateBannerState, openUpgradeOverlay } from "../helpers/updates.js";
 
 const NAV_VIEWS = [
@@ -354,5 +355,87 @@ export function renderSidebarActions(t, { machineFilter, canSpawnFromSidebar, sp
         )
         .child(svg(iconPath("teams")).size(12).flex_none().text_color(canSpawnFromSidebar ? t.foreground : t.dim))
         .child("Load team"),
+    );
+}
+
+export function renderCollapseTeamsButton(t, collapsibleLeadAddrs, allTeamsCollapsed) {
+  const count = collapsibleLeadAddrs.length;
+  return div()
+    .id("team-collapse-all-leads")
+    .flex_none()
+    .px(5)
+    .py(2)
+    .rounded(4)
+    .bg(allTeamsCollapsed ? t.selected : t.raised)
+    .border_1()
+    .border_color(allTeamsCollapsed ? `${t.accent}88` : t.border)
+    .text_size(10)
+    .font_medium()
+    .text_color(allTeamsCollapsed ? t.foreground : t.muted)
+    .cursor_pointer()
+    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+    .tooltip(
+      allTeamsCollapsed
+        ? `Expand all ${count} collapsed agent team${count === 1 ? "" : "s"}`
+        : `Collapse all ${count} agent team${count === 1 ? "" : "s"} to show Leads only`,
+    )
+    .on_click((_e, evCx) => {
+      setCollapsedLeads(allTeamsCollapsed ? [] : collapsibleLeadAddrs);
+      evCx?.notify?.();
+    })
+    .child(allTeamsCollapsed ? "Expand teams" : "Collapse teams");
+}
+
+export const DEFAULT_SIDEBAR_LIMIT = 40;
+
+export function renderSidebarPager(view, t, shownCount, totalCount, hiddenCount, currentLimit) {
+  return h_flex()
+    .id("team-sidebar-pager")
+    .flex_none()
+    .mt(4)
+    .px(6)
+    .py(5)
+    .gap(5)
+    .items_center()
+    .rounded(6)
+    .bg(t.surface)
+    .border_1()
+    .border_color(t.border)
+    .child(
+      div()
+        .flex_1()
+        .min_w(0)
+        .truncate()
+        .text_size(9.5)
+        .text_color(t.muted)
+        .child(hiddenCount > 0 ? `${shownCount}/${totalCount} shown` : `All ${totalCount}`),
+    )
+    .when(hiddenCount > 0, (el) =>
+      el.child(
+        btn(t, "team-sidebar-show-more", `+${Math.min(DEFAULT_SIDEBAR_LIMIT, hiddenCount)} more`, {
+          px: 6,
+          py: 2,
+          textSize: 9.5,
+          tooltip: `Show ${Math.min(DEFAULT_SIDEBAR_LIMIT, hiddenCount)} more agent cards in Sidebar`,
+          onClick: (_e, evCx) => {
+            if (view) view.sidebarLimit = currentLimit + DEFAULT_SIDEBAR_LIMIT;
+            evCx?.notify?.();
+          },
+        }),
+      ),
+    )
+    .when(currentLimit > DEFAULT_SIDEBAR_LIMIT, (el) =>
+      el.child(
+        btn(t, "team-sidebar-reset-limit", `Top ${DEFAULT_SIDEBAR_LIMIT}`, {
+          px: 6,
+          py: 2,
+          textSize: 9.5,
+          tooltip: `Collapse Sidebar list back to top ${DEFAULT_SIDEBAR_LIMIT} agents`,
+          onClick: (_e, evCx) => {
+            if (view) view.sidebarLimit = DEFAULT_SIDEBAR_LIMIT;
+            evCx?.notify?.();
+          },
+        }),
+      ),
     );
 }
