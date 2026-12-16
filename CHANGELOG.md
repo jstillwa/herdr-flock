@@ -7,6 +7,20 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-16
+
+### Added
+
+- Add Herdr Space sorting (`A-Z` and `Activity`) via per-machine `space.move` batches (`views/sidebar/space_groups.js`, `views/sidebar/index.js`, `lifecycle.js`, `mod.json`): adds a compact **A-Z** button next to **By space** and Command Palette commands (`team.sort-spaces-az`, `team.sort-spaces-activity`) that reorder spaces in Herdr Desktop so both `team` and `main` layouts reflect the sorted order.
+- Add **Collapse teams** / **Expand teams** pill (`#team-collapse-all-leads`) and Command Palette command (`team.toggle-collapse-teams`) to fold all nested team workers in the Sidebar and skip rendering collapsed worker cards (`views/sidebar/{index,nav}.js`, `views/helpers/focus.js`, `lifecycle.js`, `mod.json`).
+- Add inline actions (**Open Room** when live, **Move to Ready**, and two-click **Close**) to Inbox `Needs You` bead cards (`views/inbox/{bead_alerts,attention_queue}.js`).
+- Add throttled `render_slow` (`>= 35 ms`) QuickJS frame telemetry in `herdr/mods/team/main.js` and an FFI-call-count (`<= 1` per view) plus GPUI node-budget regression gate across all 12 views (`tests/test_mod_render_perf_indexes.mjs`).
+
+### Fixed
+
+- Fix Inbox QuickJS render-budget `interrupted` errors (including `everyone_feed.js`) and Sidebar `40-61 ms` tick spikes (`views/inbox/**`, `views/helpers/{fleet_indexes,beads,cards}.js`, `views/room/composer.js`, `views/sidebar/{index,nav}.js`): eliminate per-card `terminals()` FFI calls in Inbox (`21 -> 1`) and Room composer (`2 -> 1`), cache `spacesList`, `latestHandoffsByBead`, `latestMqByBead`, `reviewCtx`, and `getAttentionItems` on `staticIdx` across `turn++`/`working` ticks, replace 600-key `addrProject`/`addrInfo` clones with `Object.create`, skip closed Inbox `To:` dropdown item builds, and paginate Sidebar (`40`), Inbox Ask Me (`15`), and Inbox Everyone (`20`).
+- Fix Inbox surfacing project-scoped `stage:review` beads without runs/assignees and Lead-owned `stage:failed` subtasks when a live Lead already owns that project (`views/helpers/review_ownership.js`, `views/helpers/attention_collect.js`), while continuing to surface explicit `human`-owned items, `stage:needs-human`, and beads with dead or absent Leads.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added
