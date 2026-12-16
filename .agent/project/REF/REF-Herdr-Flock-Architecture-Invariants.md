@@ -260,3 +260,27 @@ Rule: On Windows (`os.name == "nt"`), resolve `drain.log` from `%LOCALAPPDATA%\h
 `pyproject.toml` reads dynamic `__version__` from `src/herdr_team/__init__.py` via Hatchling. Plain `uv sync` skips rebuilding an already-installed editable wheel, leaving `importlib.metadata.version("herdr-team")` at the prior version and failing `tests/test_hub_routes_and_runs.py::test_auth_and_cors_preflight` (Observed 2026-12-16; upstream candidate for `STD-Language-Tooling.md`).
 
 Rule: Run `uv sync --reinstall-package herdr-team` after bumping `src/herdr_team/__init__.py`.
+
+### Guard QuickJS FFI call counts and GPUI node budgets in tests and live telemetry
+
+Node.js tests run under V8 JIT with zero-cost mock FFI, and `herdr-app check` renders only an empty sidebar (`0` terminals, beads, runs, or messages). As a result, `renderInbox` passed all 416 JS tests while invoking `terminals()` 21 times per frame (~3,297 QuickJS struct serializations) and building 1,348 GPUI nodes, aborting with `interrupted` in live Herdr Desktop (Observed 2026-12-16).
+
+Rule: Keep `tests/test_mod_render_perf_indexes.mjs` Test 16 enforcing `<= 1` call per FFI primitive (`terminals`, `agents`, `spaces`, `panes`, `machines`, `focused`) and GPUI node caps across all views, and check `team logs --event render_slow` after live mod installs to verify real QuickJS frame times.
+
+### Key static-tier caches by the minimal terminal fields they actually read
+
+`buildReviewOwnershipContext` reads only terminal `address`, `state`, `machine`, and `team.{lead,agent,project,parent}` labels (never `turn`, `status`, `cwd`, `space`, or `focused`). Rebuilding `reviewCtx` and `getAttentionItems` on every `turn++` tick kept live Sidebar frames at 41-61 ms in QuickJS; keying `staticIdx._reviewCtxCache` and `_attentionItemsCache` on `reviewTermSig` and `blockedPromptSig` dropped live ticks below 35 ms (Observed 2026-12-16).
+
+Rule: Cache expensive derived indexes on `staticIdx` keyed by the minimal field subset they consume so high-frequency `turn` and `working` ticks hit cache.
+
+### Apply live project-Lead ownership consistently across runless reviews and failed subtasks
+
+Nesting the `liveLeadsByProject` check inside `if (!latestRun && ownerSlug ...)` in `views/helpers/review_ownership.js` leaked runless unassigned `stage:review` beads into the human Inbox while a live Lead owned that project; omitting `operatorMustActOnReview` on non-`stage:needs-human` `Needs You` beads (`stage:failed`) leaked worker failures owned by a live Lead too (Observed 2026-12-16).
+
+Rule: Check `liveLeadsByProject` whenever `!latestRun && ownerSlug !== "human"`, and gate non-`stage:needs-human` `Needs You` beads on `operatorMustActOnReview` while always surfacing explicit `human` assignments and `stage:needs-human`.
+
+### Reorder Herdr spaces within contiguous per-machine blocks using simulated indexes
+
+Herdr Desktop's `space.move { id, index }` takes a 1-based global position in `spaces()`, stays inside its machine's contiguous block, and fails on machines whose `layout !== "ready"` (Observed 2026-12-16 in Herdr Desktop's `sheet-side/spaces.js`).
+
+Rule: Compute space reorder batches per ready machine block while simulating `order.splice(i, 0, order.splice(from, 1)[0])` so subsequent `index` values reflect prior moves in the batch.
