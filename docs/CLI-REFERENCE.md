@@ -589,6 +589,28 @@ team upgrade [--client] [--server] [--all] [--channel {releases,main}] [--ref TA
 - **`team upgrade --all`**: upgrades the Hub Server first and stops before modifying the local client if the server upgrade fails or rolls back.
 - **`team upgrade status`**: reads the detached helper status JSON (`running`, `completed`, `failed`, `idle`).
 
+### `team logs`
+
+Inspect, filter, summarize, or clear local structured JSONL diagnostic logs across the Desktop mod (`client.log.jsonl`), `team-hub` (`hub.log.jsonl`), `team` CLI (`cli.log.jsonl`), and local drain service (`drain.log`) under `~/.local/state/herdr-team/`. All log entries are local-only (no external telemetry) and scrub Bearer tokens, secrets, and URL query strings.
+
+```text
+team logs [--source {all,client,hub,cli,drain}] [--level {debug,info,warn,error}] [--since DURATION_OR_ISO] [--event SUBSTR] [--grep SUBSTR] [--limit N] [--summary] [--paths] [--clear] [--state-dir DIR] [--json]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--source` | `all` | Log source to read (`all`, `client`, `hub`, `cli`, or `drain`) |
+| `--level` | `warn` | Minimum log level (`debug`, `info`, `warn`, or `error`) |
+| `--since` | None | Relative duration (`15m`, `2h`, `7d`) or UTC ISO-8601 timestamp |
+| `--event` | None | Substring filter on event kind (for example `timeout`, `http_`, `sse_`) |
+| `--grep` | None | Case-insensitive substring filter across serialized log entries |
+| `--limit` | `50` | Maximum recent matching entries to return |
+| `--summary` | `false` | Summarize counts by source, level, event, timeout total, and top failing targets/commands |
+| `--paths` | `false` | Show canonical local log file paths and sizes |
+| `--clear` | `false` | Truncate local log files (and rotated backups) for `--source` |
+| `--state-dir` | `~/.local/state/herdr-team` | Override state directory (also honors `HERDR_TEAM_STATE_DIR`) |
+| `--json` | `false` | Print JSON output |
+
 ### `team import-roster`
 
 Import agent profiles, team presets, and global role memory (`memory.md`) from a roster folder (`roster.json` and `hive/agents/`).
@@ -614,6 +636,9 @@ Start `team-hub` with these flags. Most hosts run it through `deploy/herdr-team-
 | `--teams-dir` | Config `teams_dir` | Directory holding `teams/<slug>.yaml` presets |
 | `--runbooks-dir` | Config `runbooks_dir` | Directory holding custom `runbooks/<slug>.yaml` templates |
 | `--max-concurrent-runs` | Config `max_concurrent_runs` (`8`) | Default limit for active temporary worker runs |
+| `--log-file` | `<db-dir>/hub.log.jsonl` (`HERDR_HUB_LOG_FILE`) | Rotating `0600` JSONL diagnostic log path (`5 MiB x 3` backups). Pass `none` to disable file logging |
+| `--log-level` | `INFO` (`HERDR_HUB_LOG_LEVEL`) | Python log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) for stderr (`journalctl`) and JSONL log output |
+| `--slow-request-ms` | `2000` | Log non-SSE HTTP requests slower than this threshold in milliseconds (`0` disables) |
 
 ## 3. Configuration and Definition Schemas
 

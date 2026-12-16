@@ -42,6 +42,7 @@ import {
 import { teamClientActions } from "./client_actions.js";
 import { projectOptimisticState } from "./client_optimistic.js";
 import { createOverviewSummariesStore } from "./views/overview/state.js";
+import { isTimeoutErrorMessage, recordDiagEvent } from "./diag_log.js";
 
 export const BG_MAX_CONCURRENCY = 6;
 const IDENTITY_DEFAULT_MAX_AGE_MS = 120000;
@@ -458,6 +459,15 @@ export class TeamClient {
       } catch (err) {
         if (myEpoch !== this.identityEpoch) return this.state.identityContext;
         const errMsg = String(err?.message || err || "Desktop identity discovery failed");
+        const isTimeout = isTimeoutErrorMessage(errMsg);
+        recordDiagEvent({
+          level: "warn",
+          event: isTimeout ? "identity_timeout" : "identity_error",
+          command: "hc identity discovery",
+          timeout_ms: isTimeout ? timeoutMs : undefined,
+          error: isTimeout ? "timeout" : "identity_unavailable",
+          detail: errMsg,
+        });
         const hasValidCached = Boolean(
           this.state.identityContext && this.state.identityStatus === "ready",
         );

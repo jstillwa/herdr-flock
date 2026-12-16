@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import functools
 import hmac
+import logging
 import re
 import subprocess
+import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -34,6 +36,7 @@ from herdr_team.hub.delivery import (
     deliver_queued_messages_once,
     flush_pending_message_acks,
 )
+from herdr_team.hub.logging_setup import format_http_diag_message
 from herdr_team.hub.reconciler import reconcile_once
 from herdr_team.hub.routes import ROUTE_BUILDERS
 from herdr_team.hub.runtime import (
@@ -49,6 +52,10 @@ from herdr_team.identity import (
     discover_identity_context,
     is_canonical_machine,
 )
+
+logger = logging.getLogger("herdr_team.hub_server")
+
+_CLIENT_ERROR_LOG_STATUSES: frozenset[int] = frozenset({400, 401, 403, 408, 409, 422, 429})
 
 
 def _hub_version() -> str:
@@ -70,35 +77,141 @@ def _default_hub_git_sha() -> str:
 
 def _register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(_BadRequest)
-    async def _handle_bad_request(_: Request, exc: _BadRequest) -> JSONResponse:
+    async def _handle_bad_request(request: Request, exc: _BadRequest) -> JSONResponse:
+        request.state.diag_error = {"error": "bad_request", "detail": exc.detail}
         return JSONResponse(status_code=400, content={"detail": exc.detail})
 
     @app.exception_handler(_Conflict)
-    async def _handle_conflict(_: Request, exc: _Conflict) -> JSONResponse:
+    async def _handle_conflict(request: Request, exc: _Conflict) -> JSONResponse:
+        request.state.diag_error = {"error": "conflict", "detail": exc.detail}
         return JSONResponse(status_code=409, content={"detail": exc.detail})
 
     @app.exception_handler(HubError)
-    async def _handle_hub_error(_: Request, exc: HubError) -> JSONResponse:
+    async def _handle_hub_error(request: Request, exc: HubError) -> JSONResponse:
         content = dict(exc.payload) if isinstance(exc.payload, dict) else {"detail": exc.detail}
         content.setdefault("detail", exc.detail)
+        timeout_sec = content.get("timeout_sec")
+        request.state.diag_error = {
+            "error": str(content.get("error") or f"http_{exc.status_code}"),
+            "command": str(content.get("command") or ""),
+            "timeout_ms": round(float(timeout_sec) * 1000) if isinstance(timeout_sec, (int, float)) else None,
+            "detail": str(content.get("detail") or exc.detail),
+        }
         return JSONResponse(status_code=exc.status_code, content=content)
 
     @app.exception_handler(subprocess.TimeoutExpired)
-    async def _handle_timeout_expired(_: Request, exc: subprocess.TimeoutExpired) -> JSONResponse:
+    async def _handle_timeout_expired(request: Request, exc: subprocess.TimeoutExpired) -> JSONResponse:
         raw_cmd = exc.cmd if isinstance(exc.cmd, (list, tuple)) else [str(exc.cmd)]
         cmd_name = describe_command([str(x) for x in raw_cmd])
         detail = format_timeout_error(exc, cmd=[str(x) for x in raw_cmd])
+        timeout_ms = round(float(exc.timeout) * 1000) if exc.timeout is not None else None
+        request.state.diag_error = {
+            "error": "timeout",
+            "command": cmd_name,
+            "timeout_ms": timeout_ms,
+            "detail": detail,
+        }
         return JSONResponse(
             status_code=504,
             content={"detail": detail, "error": "timeout", "command": cmd_name},
         )
 
     @app.exception_handler(IdentityError)
-    async def _handle_identity_error(_: Request, exc: IdentityError) -> JSONResponse:
+    async def _handle_identity_error(request: Request, exc: IdentityError) -> JSONResponse:
+        request.state.diag_error = {
+            "error": str(exc.payload.get("error") or "identity_error"),
+            "detail": str(exc.payload.get("detail") or exc),
+        }
         return JSONResponse(status_code=exc.status_code, content=exc.payload)
 
 
-def _install_middlewares(app: FastAPI, hub_token: str) -> None:
+def _log_http_response(
+    *,
+    method: str,
+    path: str,
+    status: int,
+    duration_ms: float,
+    diag_err: Any,
+    slow_request_ms: float,
+) -> None:
+    info = diag_err if isinstance(diag_err, dict) else {}
+    if status >= 500:
+        is_timeout = status == 504 or str(info.get("error") or "") == "timeout"
+        ev = "http_timeout" if is_timeout else "http_error"
+        msg = format_http_diag_message(
+            event=ev,
+            method=method,
+            path=path,
+            status=status,
+            duration_ms=duration_ms,
+            diag_error=info,
+        )
+        logger.error(
+            "%s",
+            msg,
+            extra={
+                "diag": {
+                    "event": ev,
+                    "method": method,
+                    "target": path,
+                    "status": status,
+                    "duration_ms": duration_ms,
+                    "timeout_ms": info.get("timeout_ms"),
+                    "command": str(info.get("command") or ""),
+                    "error": str(info.get("error") or ("timeout" if is_timeout else f"http_{status}")),
+                    "detail": str(info.get("detail") or ""),
+                }
+            },
+        )
+    elif status in _CLIENT_ERROR_LOG_STATUSES:
+        ev = "http_auth_error" if status in (401, 403) else "http_client_error"
+        msg = format_http_diag_message(
+            event=ev,
+            method=method,
+            path=path,
+            status=status,
+            duration_ms=duration_ms,
+            diag_error=info,
+        )
+        logger.warning(
+            "%s",
+            msg,
+            extra={
+                "diag": {
+                    "event": ev,
+                    "method": method,
+                    "target": path,
+                    "status": status,
+                    "duration_ms": duration_ms,
+                    "error": str(info.get("error") or f"http_{status}"),
+                    "detail": str(info.get("detail") or ""),
+                }
+            },
+        )
+    elif path != "/events" and slow_request_ms > 0 and duration_ms >= slow_request_ms:
+        msg = format_http_diag_message(
+            event="http_slow",
+            method=method,
+            path=path,
+            status=status,
+            duration_ms=duration_ms,
+        )
+        logger.warning(
+            "%s",
+            msg,
+            extra={
+                "diag": {
+                    "event": "http_slow",
+                    "method": method,
+                    "target": path,
+                    "status": status,
+                    "duration_ms": duration_ms,
+                }
+            },
+        )
+
+
+def _install_middlewares(app: FastAPI, hub_token: str, *, slow_request_ms: float = 2000.0) -> None:
     @app.middleware("http")
     async def bearer_auth_middleware(request: Request, call_next: Callable[..., Any]) -> Any:
         if request.method == "OPTIONS":
@@ -108,6 +221,7 @@ def _install_middlewares(app: FastAPI, hub_token: str) -> None:
         auth = request.headers.get("authorization") or ""
         prefix = "Bearer "
         if not auth.startswith(prefix):
+            request.state.diag_error = {"error": "unauthorized", "detail": "missing bearer token"}
             return JSONResponse(
                 status_code=401,
                 content={"detail": "unauthorized"},
@@ -115,12 +229,57 @@ def _install_middlewares(app: FastAPI, hub_token: str) -> None:
             )
         presented = auth[len(prefix) :].strip()
         if not hmac.compare_digest(presented.encode("utf-8"), hub_token.encode("utf-8")):
+            request.state.diag_error = {"error": "unauthorized", "detail": "invalid bearer token"}
             return JSONResponse(
                 status_code=401,
                 content={"detail": "unauthorized"},
                 headers={"WWW-Authenticate": "Bearer"},
             )
         return await call_next(request)
+
+    @app.middleware("http")
+    async def diag_request_middleware(request: Request, call_next: Callable[..., Any]) -> Any:
+        started = time.monotonic()
+        path = request.url.path
+        method = request.method
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            duration_ms = round((time.monotonic() - started) * 1000.0, 1)
+            msg = format_http_diag_message(
+                event="http_exception",
+                method=method,
+                path=path,
+                status=500,
+                duration_ms=duration_ms,
+                diag_error={"error": type(exc).__name__, "detail": str(exc)},
+            )
+            logger.exception(
+                "%s",
+                msg,
+                extra={
+                    "diag": {
+                        "event": "http_exception",
+                        "method": method,
+                        "target": path,
+                        "status": 500,
+                        "duration_ms": duration_ms,
+                        "error": type(exc).__name__,
+                        "detail": str(exc),
+                    }
+                },
+            )
+            raise
+        duration_ms = round((time.monotonic() - started) * 1000.0, 1)
+        _log_http_response(
+            method=method,
+            path=path,
+            status=int(response.status_code),
+            duration_ms=duration_ms,
+            diag_err=getattr(request.state, "diag_error", None),
+            slow_request_ms=slow_request_ms,
+        )
+        return response
 
     app.add_middleware(
         CORSMiddleware,
@@ -248,7 +407,7 @@ def create_app(
     app.state.refresh_activity_cache = ctx.refresh_activity_cache
 
     _register_exception_handlers(app)
-    _install_middlewares(app, hub_token)
+    _install_middlewares(app, hub_token, slow_request_ms=eff_options.slow_request_ms)
     for build_router in ROUTE_BUILDERS:
         app.include_router(build_router(ctx))
     return app

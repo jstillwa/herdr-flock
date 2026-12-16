@@ -3,11 +3,8 @@
 import { checking } from "herdr";
 import { makeSleepFn, withTimeout } from "./client_transport.js";
 import { subscribeRevisionEvents } from "./sse_client.js";
-import {
-  bumpDataVersion,
-  reconcilePendingOverlays,
-  spliceBeadIntoState,
-} from "./client_optimistic.js";
+import { bumpDataVersion, reconcilePendingOverlays, spliceBeadIntoState } from "./client_optimistic.js";
+import { recordDiagEvent, recordServiceTransition } from "./diag_log.js";
 
 const HUB_ENTITY_TYPES = [
   "question",
@@ -205,6 +202,7 @@ export const teamClientRefreshMethods = {
     this._hubFailStreak = 0;
     this._hasSyncedHub = true;
     this.lastTransientHubError = "";
+    recordServiceTransition("team-hub", this.state.hubOnline, true);
     this.state.hubOnline = true;
   },
 
@@ -212,6 +210,7 @@ export const teamClientRefreshMethods = {
     this._hubFailStreak = (this._hubFailStreak || 0) + 1;
     const shouldGoOffline = immediate || !this._hasSyncedHub || this._hubFailStreak >= 2;
     if (shouldGoOffline) {
+      recordServiceTransition("team-hub", this.state.hubOnline, false, errMsg);
       this.hubEtag = null;
       this.state.hubOnline = false;
       this.lastTransientHubError = "";
@@ -225,6 +224,7 @@ export const teamClientRefreshMethods = {
     this._bdFailStreak = 0;
     this._hasSyncedBd = true;
     this.lastTransientBdError = "";
+    recordServiceTransition("bd-serve", this.state.bdOnline, true);
     this.state.bdOnline = true;
   },
 
@@ -232,6 +232,7 @@ export const teamClientRefreshMethods = {
     this._bdFailStreak = (this._bdFailStreak || 0) + 1;
     const shouldGoOffline = !this._hasSyncedBd || this._bdFailStreak >= 2;
     if (shouldGoOffline) {
+      recordServiceTransition("bd-serve", this.state.bdOnline, false, errMsg);
       this.state.bdOnline = false;
       this.lastTransientBdError = "";
       return true;
@@ -470,6 +471,7 @@ export const teamClientRefreshMethods = {
     const idx = Math.min(this.sseReconnectAttempt || 0, SSE_BACKOFF_MS.length - 1);
     const delayMs = SSE_BACKOFF_MS[idx];
     this.sseReconnectAttempt = (this.sseReconnectAttempt || 0) + 1;
+    recordDiagEvent({ level: "warn", event: "sse_reconnect", target: this.sseHubUrl || "/events", attempt: this.sseReconnectAttempt, detail: `retry in ${delayMs}ms` });
     this.sseReconnectTimer = cx.timer.after(delayMs, (timerCx) => {
       this.sseReconnectTimer = null;
       this.startEventStream(timerCx, { onChange });
@@ -681,6 +683,7 @@ export const teamClientRefreshMethods = {
       } catch (err) {
         if (myEpoch !== this.refreshEpoch) return { changed: false, state: this.snapshot(), stale: true, epoch: myEpoch };
         const reason = String(err?.message || err || "refresh timed out");
+        recordDiagEvent({ level: "error", event: "refresh_timeout", timeout_ms: overallTimeoutMs, detail: reason });
         const hubOffline = this._recordHubFailure(reason);
         const bdOffline = this._recordBdFailure(reason);
         this.state.hasSynced = true;

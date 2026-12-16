@@ -1,6 +1,7 @@
 // Optimistic mutation overlay store, pure render-time projection, and targeted commit/rollback helpers.
 
 import { checking, shared, setShared, notify, terminals } from "herdr";
+import { recordDiagEvent } from "./diag_log.js";
 import { SHARED_KEYS } from "./constants.js";
 import { makeSleepOpts } from "./client_transport.js";
 import { normalizeTerminalAddress } from "./views/helpers/identity.js";
@@ -578,6 +579,12 @@ export function runOptimistic(view, cx, opts = {}) {
         clearPendingOverlay(client, spec.entityType, spec.entityId, token);
       }
       const errMsg = String(err?.detail || err?.message || err || "Action failed");
+      recordDiagEvent({
+        level: "error",
+        event: "optimistic_action_error",
+        target: registered[0]?.spec ? `${registered[0].spec.entityType}:${registered[0].spec.entityId}` : "",
+        detail: errMsg,
+      });
       if (opts.errorTarget && opts.errorKey && (!opts.isActive || opts.isActive())) {
         opts.errorTarget[opts.errorKey] = errMsg;
       }

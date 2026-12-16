@@ -3,6 +3,15 @@
 import { home, readTextFile, writeTextFile, exec, hc, checking } from "herdr";
 import { hasHubFeature, isCanonicalMachine, routeForCanonicalMachine } from "./views/helpers/identity.js";
 import { isValidBranchName } from "./views/helpers/git.js";
+import {
+  SLOW_CLI_MS,
+  SLOW_FETCH_MS,
+  SLOW_HC_MS,
+  describeCommandArgs,
+  isTimeoutErrorMessage,
+  recordDiagEvent,
+  sanitizeDiagUrl,
+} from "./diag_log.js";
 
 export function parseJsonSafe(raw) {
   if (!raw || typeof raw !== "string") return null;
@@ -185,8 +194,9 @@ export async function requestWithTimeout(url, token, options = {}, activeSleep =
 
   let attempt = 0;
   for (;;) {
+    const attemptStart = Date.now();
     try {
-      return await runFetchOnce(
+      const result = await runFetchOnce(
         fetchImpl,
         url,
         method,
@@ -196,11 +206,42 @@ export async function requestWithTimeout(url, token, options = {}, activeSleep =
         Boolean(options.allowNotModified),
         sleepFn,
       );
-    } catch (err) {
-      if (attempt >= maxRetries || !isRetryableGetError(err)) {
-        throw err;
+      const durationMs = Date.now() - attemptStart;
+      if (durationMs >= SLOW_FETCH_MS) {
+        recordDiagEvent({
+          level: "warn",
+          event: "fetch_slow",
+          method,
+          target: url,
+          status: result?.resp?.status,
+          duration_ms: durationMs,
+        });
       }
-      if (typeof options.shouldRetry === "function" && !options.shouldRetry()) {
+      return result;
+    } catch (err) {
+      const durationMs = Date.now() - attemptStart;
+      const errMsg = String(err?.message || err || "fetch failed");
+      const status = Number.isFinite(Number(err?.status)) ? Number(err.status) : undefined;
+      const isTimeout = isTimeoutErrorMessage(errMsg) || status === 504;
+      const retryBlocked =
+        attempt >= maxRetries ||
+        !isRetryableGetError(err) ||
+        (typeof options.shouldRetry === "function" && !options.shouldRetry());
+      recordDiagEvent({
+        level: retryBlocked ? (status === 404 ? "warn" : "error") : "warn",
+        event: isTimeout
+          ? (retryBlocked ? "fetch_timeout" : "fetch_timeout_retry")
+          : (retryBlocked ? "fetch_error" : "fetch_error_retry"),
+        method,
+        target: url,
+        status,
+        duration_ms: durationMs,
+        timeout_ms: isTimeout ? timeoutMs : undefined,
+        attempt: attempt + 1,
+        error: isTimeout ? "timeout" : (status ? `http_${status}` : "network_error"),
+        detail: isTimeout ? `${method} ${sanitizeDiagUrl(url)} timed out after ${timeoutMs}ms` : errMsg,
+      });
+      if (retryBlocked) {
         throw err;
       }
       attempt += 1;
@@ -347,24 +388,49 @@ export async function runTeamCli(args, opts = {}) {
       return await exec("team", args, { timeout: timeoutMs });
     }
   };
+  const startedAt = Date.now();
+  const cmdLabel = describeCommandArgs("team", args);
   let res;
   try {
     res = await withTimeout(runExec(), timeoutMs, label, sleepFn);
   } catch (e) {
+    const durationMs = Date.now() - startedAt;
+    const errMsg = String(e?.message || e || `${label} failed`);
+    const isTimeout = isTimeoutErrorMessage(errMsg);
+    recordDiagEvent({
+      level: "error",
+      event: isTimeout ? "cli_timeout" : "cli_error",
+      command: cmdLabel,
+      duration_ms: durationMs,
+      timeout_ms: isTimeout ? timeoutMs : undefined,
+      error: isTimeout ? "timeout" : "exec_error",
+      detail: isTimeout ? `${cmdLabel} timed out after ${timeoutMs}ms` : errMsg,
+    });
     return {
       ok: false,
       code: 1,
-      error: String(e?.message || e || `${label} failed`),
+      error: errMsg,
       data: null,
       stdout: "",
       stderr: "",
     };
   }
+  const durationMs = Date.now() - startedAt;
   const outJson = parseJsonSafe(res.stdout);
   const errJson = parseJsonSafe(res.stderr);
   const parsed = outJson ?? errJson;
   if (res.code !== 0) {
     const errMsg = formatCliError(parsed, res);
+    const isTimeout = isTimeoutErrorMessage(errMsg) || parsed?.error === "timeout";
+    recordDiagEvent({
+      level: "error",
+      event: isTimeout ? "cli_timeout" : "cli_exit_error",
+      command: cmdLabel,
+      status: res.code,
+      duration_ms: durationMs,
+      error: isTimeout ? "timeout" : String(parsed?.error || `exit_${res.code}`),
+      detail: errMsg,
+    });
     return {
       ok: false,
       code: res.code,
@@ -374,6 +440,15 @@ export async function runTeamCli(args, opts = {}) {
       stdout: res.stdout,
       stderr: res.stderr,
     };
+  }
+  if (durationMs >= SLOW_CLI_MS) {
+    recordDiagEvent({
+      level: "warn",
+      event: "cli_slow",
+      command: cmdLabel,
+      status: 0,
+      duration_ms: durationMs,
+    });
   }
   return {
     ok: true,
@@ -391,7 +466,47 @@ export async function runHc(args, opts = {}) {
   const timeoutMs = Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : 10000;
   const sleepFn = typeof opts?.sleep === "function" ? opts.sleep : null;
   const label = opts?.label || `hc ${Array.isArray(args) ? args.join(" ") : String(args || "")}`;
-  return await withTimeout(hc(args), timeoutMs, label, sleepFn);
+  const cmdLabel = describeCommandArgs("hc", args);
+  const startedAt = Date.now();
+  try {
+    const res = await withTimeout(hc(args), timeoutMs, label, sleepFn);
+    const durationMs = Date.now() - startedAt;
+    if (res && res.code !== 0) {
+      const detail = (res.stderr || res.stdout || `${cmdLabel} exited ${res.code}`).trim();
+      recordDiagEvent({
+        level: "warn",
+        event: isTimeoutErrorMessage(detail) ? "hc_timeout" : "hc_exit_error",
+        command: cmdLabel,
+        status: res.code,
+        duration_ms: durationMs,
+        error: `exit_${res.code}`,
+        detail,
+      });
+    } else if (durationMs >= SLOW_HC_MS) {
+      recordDiagEvent({
+        level: "warn",
+        event: "hc_slow",
+        command: cmdLabel,
+        status: 0,
+        duration_ms: durationMs,
+      });
+    }
+    return res;
+  } catch (e) {
+    const durationMs = Date.now() - startedAt;
+    const errMsg = String(e?.message || e || `${cmdLabel} failed`);
+    const isTimeout = isTimeoutErrorMessage(errMsg);
+    recordDiagEvent({
+      level: "error",
+      event: isTimeout ? "hc_timeout" : "hc_error",
+      command: cmdLabel,
+      duration_ms: durationMs,
+      timeout_ms: isTimeout ? timeoutMs : undefined,
+      error: isTimeout ? "timeout" : "hc_error",
+      detail: isTimeout ? `${cmdLabel} timed out after ${timeoutMs}ms` : errMsg,
+    });
+    throw e;
+  }
 }
 
 export async function runHcJson(args, opts = {}) {
@@ -496,6 +611,13 @@ export async function inspectRunDiff(run, identityCtx = null) {
       error: "",
     };
   } catch (e) {
+    const errMsg = String(e?.message || e);
+    recordDiagEvent({
+      level: "warn",
+      event: isTimeoutErrorMessage(errMsg) ? "git_diff_timeout" : "git_diff_error",
+      command: "git diff",
+      detail: errMsg,
+    });
     return {
       worktree: run.worktree,
       base_commit: run.base_commit || "",
@@ -505,7 +627,7 @@ export async function inspectRunDiff(run, identityCtx = null) {
       workingDiffStat: "",
       commitCount: 0,
       dirty: false,
-      error: String(e?.message || e),
+      error: errMsg,
     };
   }
 }
@@ -549,7 +671,14 @@ export async function inspectRunDiffHunks(run, identityCtx = null, { maxLines = 
       error: "",
     };
   } catch (e) {
-    return { ok: false, lines: [], truncated: false, error: String(e?.message || e) };
+    const errMsg = String(e?.message || e);
+    recordDiagEvent({
+      level: "warn",
+      event: isTimeoutErrorMessage(errMsg) ? "git_diff_timeout" : "git_diff_error",
+      command: "git diff",
+      detail: errMsg,
+    });
+    return { ok: false, lines: [], truncated: false, error: errMsg };
   }
 }
 

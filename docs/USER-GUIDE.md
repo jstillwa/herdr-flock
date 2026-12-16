@@ -563,6 +563,34 @@ Click **Automations** in the left rail to open this view. The left pane lists **
 
 ## 8. Troubleshooting
 
+### Inspecting Diagnostic Logs and Timeouts
+
+Herdr Flock collects zero external telemetry. All operational errors, timeouts, and slow calls are written locally as bounded JSONL logs under `~/.local/state/herdr-team/` (with `0600` permissions on POSIX and automatic token/URL redaction):
+
+- **`client.log.jsonl`**: Desktop mod errors, `fetch`/`hc`/`team` CLI/SSE timeouts, slow requests, and `team-hub` / `bd serve` online/offline transitions (capped at 500 lines / 256 KiB).
+- **`hub.log.jsonl`**: `team-hub` HTTP `5xx`/`504`/`4xx` responses (including timed-out subprocess command and duration), slow HTTP requests (`>= 2000ms`), `bd serve` snapshot failures, and background loop exceptions (rotating `5 MiB x 3` backups).
+- **`cli.log.jsonl`**: `team` CLI errors, timeouts, and slow invocations (rotating `2 MiB x 2` backups).
+- **`drain.log`**: Local message drain service output when installed via `scripts/install_drain_service.sh` or `.ps1`.
+
+Run `team logs` to inspect or summarize recent issues across all local logs:
+
+```bash
+# Quick summary of timeouts and top failing endpoints/commands in the last hour
+team logs --since 1h --summary
+
+# Show recent timeout events across client, hub, and CLI logs
+team logs --event timeout --limit 50
+
+# Filter to Desktop mod errors only
+team logs --source client --level error --since 30m
+
+# Check file paths/sizes or clear local logs
+team logs --paths
+team logs --clear --source client
+```
+
+On a remote hub host, run `team logs --source hub --since 1h --summary` over SSH or `hc exec`, or inspect `journalctl --user -u herdr-team-hub -n 50 --no-pager`.
+
 ### `team-hub` or `bd serve` Unreachable
 
 1. Run `team doctor` to check CLI, hub, and mod versions, `0600` token perms, harness trust files, `hub_url`, and `hc` reachability.

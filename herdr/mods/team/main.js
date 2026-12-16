@@ -6,6 +6,7 @@ import { checking, props, theme, shared, setShared, nextCommand } from "herdr";
 import { SHARED_KEYS } from "./constants.js";
 import { consumePendingViewFilters } from "./views/helpers/saved_views.js";
 import { TeamClient } from "./client.js";
+import { _resetDiagLogForTests, flushDiagLog, maybeFlushDiagLog } from "./diag_log.js";
 import {
   LOCAL_MAINTENANCE_INTERVAL_MS,
 } from "./client_refresh.js";
@@ -74,6 +75,7 @@ function getClient() {
 }
 
 export function _resetClientForTests() {
+  _resetDiagLogForTests();
   if (sharedClient) {
     sharedClient.stopEventStream?.();
     sharedClient.stopBgLoop?.();
@@ -119,6 +121,7 @@ const ROLES = {
         view.maybeRecoverExitedRoomShell(timerCx);
         view.maybeSyncWindowLabels(timerCx);
         view.maybeBackgroundSummaryTick(timerCx);
+        maybeFlushDiagLog(timerCx);
       });
     },
     render: (view, cx, t, state) => renderSidebar(view, cx, t, state),
@@ -369,6 +372,7 @@ export default class TeamMod extends View {
       if (typeof this.client.stopBgLoop === "function") {
         this.client.stopBgLoop();
       }
+      await flushDiagLog().catch(() => null);
     }
   }
 

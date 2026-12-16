@@ -3,6 +3,7 @@
 import { checking } from "herdr";
 import { connect as netConnect } from "net";
 import { parseJsonSafe, withTimeout } from "./client_transport.js";
+import { isTimeoutErrorMessage, recordDiagEvent } from "./diag_log.js";
 
 export function parseHttpUrl(rawUrl) {
   const raw = String(rawUrl || "").trim();
@@ -155,6 +156,36 @@ export function consumeSseBuffer(textBuf, onEvent) {
   return rest;
 }
 
+function logSseFailure(url, err, startedAt, timeoutMs, level, fallbackErr) {
+  const errMsg = String(err?.message || err || fallbackErr);
+  const isTimeout = isTimeoutErrorMessage(errMsg);
+  recordDiagEvent({
+    level,
+    event: isTimeout ? "sse_timeout" : "sse_error",
+    method: "GET",
+    target: url,
+    duration_ms: Date.now() - startedAt,
+    timeout_ms: isTimeout ? timeoutMs : undefined,
+    error: isTimeout ? "timeout" : fallbackErr,
+    detail: errMsg,
+  });
+}
+
+function classifySseHttpStatus(url, status, startedAt) {
+  if (status >= 200 && status < 300) return null;
+  const reason = status === 404 ? "not_found" : (status === 401 || status === 403 ? "unauthorized" : "http_error");
+  recordDiagEvent({
+    level: status === 404 ? "warn" : "error",
+    event: "sse_http_error",
+    method: "GET",
+    target: url,
+    status,
+    duration_ms: Date.now() - startedAt,
+    error: reason === "http_error" ? `http_${status}` : reason,
+  });
+  return { reason, status };
+}
+
 export async function subscribeRevisionEvents({
   url,
   token = "",
@@ -173,13 +204,15 @@ export async function subscribeRevisionEvents({
   const parsed = parseHttpUrl(url);
   if (!parsed) return { reason: "unsupported" };
 
+  const startedAt = Date.now();
   const dial = typeof connectFn === "function" ? connectFn : netConnect;
-  const socket = await withTimeout(
-    dial(parsed.host, parsed.port),
-    connectTimeoutMs,
-    `sse connect ${url}`,
-    sleep,
-  );
+  let socket;
+  try {
+    socket = await withTimeout(dial(parsed.host, parsed.port), connectTimeoutMs, `sse connect ${url}`, sleep);
+  } catch (err) {
+    logSseFailure(url, err, startedAt, connectTimeoutMs, "error", "sse_connect_error");
+    throw err;
+  }
 
   if (signal) {
     signal.closeSocket = () => {
@@ -205,23 +238,13 @@ export async function subscribeRevisionEvents({
     if (lastRevision !== null && lastRevision !== undefined && Number.isFinite(Number(lastRevision))) {
       reqLines.push(`Last-Event-ID: ${Number(lastRevision)}`);
     }
-    await withTimeout(
-      socket.write(`${reqLines.join("\r\n")}\r\n\r\n`),
-      connectTimeoutMs,
-      `sse request ${url}`,
-      sleep,
-    );
+    await withTimeout(socket.write(`${reqLines.join("\r\n")}\r\n\r\n`), connectTimeoutMs, `sse request ${url}`, sleep);
 
     let rawBytes = new Uint8Array(0);
     let headerInfo = null;
     while (!headerInfo) {
       if (signal?.aborted) return { reason: "aborted" };
-      const chunk = await withTimeout(
-        socket.read(8192),
-        connectTimeoutMs,
-        `sse headers ${url}`,
-        sleep,
-      );
+      const chunk = await withTimeout(socket.read(8192), connectTimeoutMs, `sse headers ${url}`, sleep);
       if (chunk === null) return { reason: "eof" };
       rawBytes = concatBytes(rawBytes, chunk);
       headerInfo = findHeaderBoundary(rawBytes);
@@ -234,9 +257,8 @@ export async function subscribeRevisionEvents({
     const headerLines = headerText.split(/\r?\n/);
     const statusMatch = (headerLines[0] || "").match(/^HTTP\/\d+\.\d+\s+(\d{3})/i);
     const status = statusMatch ? Number(statusMatch[1]) : 0;
-    if (status === 404) return { reason: "not_found", status };
-    if (status === 401 || status === 403) return { reason: "unauthorized", status };
-    if (status < 200 || status >= 300) return { reason: "http_error", status };
+    const statusErr = classifySseHttpStatus(url, status, startedAt);
+    if (statusErr) return statusErr;
 
     let isChunked = false;
     for (let i = 1; i < headerLines.length; i += 1) {
@@ -244,9 +266,7 @@ export async function subscribeRevisionEvents({
       if (idx <= 0) continue;
       const name = headerLines[i].slice(0, idx).trim().toLowerCase();
       const value = headerLines[i].slice(idx + 1).trim().toLowerCase();
-      if (name === "transfer-encoding" && value.includes("chunked")) {
-        isChunked = true;
-      }
+      if (name === "transfer-encoding" && value.includes("chunked")) isChunked = true;
     }
 
     if (typeof onOpen === "function") onOpen();
@@ -266,17 +286,18 @@ export async function subscribeRevisionEvents({
     if (remainder.length > 0) pushBodyBytes(remainder);
 
     while (!signal?.aborted && !(chunkDecoder && chunkDecoder.done)) {
-      const chunk = await withTimeout(
-        socket.read(8192),
-        readTimeoutMs,
-        `sse read ${url}`,
-        sleep,
-      );
+      const chunk = await withTimeout(socket.read(8192), readTimeoutMs, `sse read ${url}`, sleep);
       if (chunk === null) return { reason: "eof" };
       pushBodyBytes(chunk);
     }
 
     return { reason: signal?.aborted ? "aborted" : "eof" };
+  } catch (err) {
+    if (!signal?.aborted) {
+      const tMs = String(err?.message || "").includes("sse read") ? readTimeoutMs : connectTimeoutMs;
+      logSseFailure(url, err, startedAt, tMs, "warn", "sse_stream_error");
+    }
+    throw err;
   } finally {
     if (signal) signal.closeSocket = null;
     try {

@@ -20,6 +20,7 @@ from herdr_team.hub.delivery import (
     deliver_queued_messages_once,
     flush_pending_message_acks,
 )
+from herdr_team.hub.logging_setup import attach_hub_log_file, detach_hub_logging
 from herdr_team.hub.reconciler import reconcile_once
 from herdr_team.hub.scheduler import dispatch_webhook_event, run_claimed_automation
 from herdr_team.hub.wave import wave_has_pending_work
@@ -62,6 +63,9 @@ class HubOptions:
     updates_repo: str = DEFAULT_UPGRADE_REPO
     updates_interval_hours: int = 6
     updates_auto_check: bool = True
+    log_file: str | Path | None = None
+    log_level: str = "INFO"
+    slow_request_ms: float = 2000.0
 
 
 @dataclass
@@ -147,6 +151,11 @@ class HubSupervisor:
         self.chain_tasks: set[asyncio.Task[None]] = set()
         self.question_tasks: set[asyncio.Task[None]] = set()
         self.merge_queue_tasks: dict[str, asyncio.Task[None]] = {}
+        self._diag_handlers: list[logging.Handler] = (
+            attach_hub_log_file(self.options.log_file, log_level=self.options.log_level)
+            if self.options.log_file is not None
+            else []
+        )
 
     @property
     def is_stopping(self) -> bool:
@@ -731,3 +740,6 @@ class HubSupervisor:
         self.updates_task = None
         self.ctx.close()
         self.ctx.store.close()
+        if self._diag_handlers:
+            detach_hub_logging(self._diag_handlers)
+            self._diag_handlers = []

@@ -545,7 +545,18 @@ class HubContext:
                 self._has_bd_snapshot = True
             return beads, ready_ids, True
         except Exception as exc:
-            logger.debug("Snapshot bd_client fetch failed: %s", exc)
+            logger.warning(
+                "Snapshot bd_client fetch failed: %s",
+                exc,
+                extra={
+                    "diag": {
+                        "event": "bd_snapshot_error",
+                        "target": "bd-serve",
+                        "error": type(exc).__name__,
+                        "detail": str(exc),
+                    }
+                },
+            )
             with self.activity_lock:
                 cached_beads, cached_ready = self._last_bd_snapshot
                 return [dict(b) for b in cached_beads], set(cached_ready), False

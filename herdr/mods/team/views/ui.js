@@ -4,6 +4,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea, TextView } from "gpui-base";
 import { checking, notify } from "herdr";
 import { makeSleepOpts } from "../client_transport.js";
+import { recordDiagEvent } from "../diag_log.js";
 import {
   bumpDataVersion,
   hasPendingOverlay,
@@ -350,6 +351,12 @@ function runWithLock(cx, target, opts, fn, lockOps) {
       await fn(asyncCx, sleepOpts);
     } catch (e) {
       const errMsg = String(e?.detail || e?.message || e || "Action failed");
+      recordDiagEvent({
+        level: "error",
+        event: "ui_action_error",
+        target: errorKey || "",
+        detail: errMsg,
+      });
       if (errorKey && (!isActive || isActive())) {
         target[errorKey] = errMsg;
       }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import os
 import re
 import shutil
@@ -31,6 +32,7 @@ from herdr_team._herdr_harness import (
     strip_pi_thinking_suffix,
     validate_capability_enforcement,
 )
+from herdr_team.core.diag_log import log_subprocess_timeout
 from herdr_team.core.errors import HubError
 from herdr_team.identity import (
     InvalidIdentityError,
@@ -38,6 +40,7 @@ from herdr_team.identity import (
     is_canonical_terminal,
 )
 
+_LOG = logging.getLogger(__name__)
 TERMINAL_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 _INVALID_NAME_CHARS_RE = re.compile(r"[^a-z0-9_-]+")
 
@@ -213,12 +216,9 @@ def default_hc_runner(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        raise HerdrError(
-            format_timeout_error(exc, cmd=argv, timeout=eff_timeout),
-            returncode=124,
-            kind="timeout",
-            stderr=str(exc),
-        ) from exc
+        detail = format_timeout_error(exc, cmd=argv, timeout=eff_timeout)
+        log_subprocess_timeout(_LOG, describe_command(argv), eff_timeout, detail)
+        raise HerdrError(detail, returncode=124, kind="timeout", stderr=str(exc)) from exc
 
 
 def _runner_accepts_timeout(run_fn: HcRunner) -> bool:
@@ -722,11 +722,8 @@ def _run_json_cli(cmd: list[str], label: str) -> dict[str, Any]:
     except subprocess.TimeoutExpired as exc:
         cmd_name = describe_command(cmd)
         detail = format_timeout_error(exc, cmd=cmd, timeout=timeout)
-        raise HubError(
-            504,
-            detail,
-            payload={"error": "timeout", "command": cmd_name, "timeout_sec": timeout},
-        ) from exc
+        log_subprocess_timeout(_LOG, cmd_name, timeout, detail)
+        raise HubError(504, detail, payload={"error": "timeout", "command": cmd_name, "timeout_sec": timeout}) from exc
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"{label} failed ({proc.returncode})")
     return json.loads(proc.stdout or "{}")

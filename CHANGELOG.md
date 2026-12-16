@@ -7,6 +7,10 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Add local structured JSONL diagnostic logging across the Desktop mod (`~/.local/state/herdr-team/client.log.jsonl`), `team-hub` (`hub.log.jsonl` + formatted stderr with `--log-file`, `--log-level`, and `--slow-request-ms`), and `team` CLI (`cli.log.jsonl`), plus `team logs` (`--source`, `--level`, `--since`, `--event`, `--grep`, `--summary`, `--paths`, `--clear`, `--json`) with `0600` file permissions and automatic credential/URL/payload redaction.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added
