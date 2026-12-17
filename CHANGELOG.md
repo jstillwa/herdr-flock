@@ -7,6 +7,16 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-17
+
+### Added
+
+- Add terminal origin context (`<agent> @ <machine> (<status>)` with live-Lead fallback or `exited` badge), bead title and project chips, and `Peek`, `Open Room`, `Detail`, and inline `Tail` actions to Inbox `QUESTION` (`team ask`) cards, plus queue-header `Peek` and `Tail` for live-terminal `needs_you_bead`, `review_bead`, and `failed_message` items (`herdr/mods/team/views/inbox/{ask_me,attention_evidence,attention_queue,queue_keys,index}.js`).
+
+### Fixed
+
+- Fix `team ask` caller attribution when a Team Lead or live terminal asks a question on a bead whose latest run belongs to another or completed worker (`src/herdr_team/commands/_messaging_questions.py`): resolve the calling terminal's own agent, terminal, and run instead of inheriting the completed worker's agent.
+
 ## [0.4.3] - 2026-12-17
 
 ### Changed

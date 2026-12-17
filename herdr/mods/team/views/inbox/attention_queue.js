@@ -2,7 +2,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { shared, setShared } from "herdr";
+import { run, shared, setShared } from "herdr";
 import { SHARED_KEYS } from "../../constants.js";
 import { btn, pill } from "../ui.js";
 import { ATTENTION_FILTERS, formatPriority, priorityColor } from "../helpers.js";
@@ -255,7 +255,7 @@ export function renderQueuePager(t, ib, shownCount, totalCount, hiddenCount, que
 
 function renderSingleItemCoreCard(view, cx, t, state, connectedMachines, item, data, openBeadDetail) {
   if (item.kind === "question") {
-    return renderOpenQuestionCards(view, t, state, [item.question], openBeadDetail)[0];
+    return renderOpenQuestionCards(view, t, state, [item.question], openBeadDetail, data)[0];
   }
   if (item.kind === "prompt") {
     return renderBlockedPromptCards(view, cx, t, connectedMachines, [item.promptItem], openBeadDetail)[0];
@@ -340,7 +340,12 @@ export function renderRankedQueueItem(view, cx, t, state, connectedMachines, ite
   const coreCard = renderSingleItemCoreCard(view, cx, t, state, connectedMachines, item, data, openBeadDetail);
   const tailVisible = selected || Boolean(ib.expandedEvidenceKeys?.has?.(item.key));
   const tailEl = tailVisible ? renderTerminalTailEvidence(t, item, ib, view) : null;
-  const canTail = Boolean(resolveTerminalReadTarget(item, state, data?.termsLookup || data?.allTerms || null));
+  const termsLookup = data?.termsByCanonical || data?.termsLookup || data?.allTerms || null;
+  const readTarget = resolveTerminalReadTarget(item, state, termsLookup, data);
+  const canTail = Boolean(readTarget);
+  const showHeaderPeek = Boolean(
+    readTarget && item.kind !== "prompt" && item.kind !== "stalled_run" && item.kind !== "question",
+  );
 
   return v_flex()
     .id(`inbox-queue-item-${idx}`)
@@ -396,6 +401,18 @@ export function renderRankedQueueItem(view, cx, t, state, connectedMachines, ite
           ),
         )
         .child(div().flex_1())
+        .when(showHeaderPeek, (el) =>
+          el.child(
+            btn(t, `inbox-queue-peek-${idx}`, "Peek", {
+              px: 6,
+              py: 2,
+              textSize: 9.5,
+              stopMouseDown: true,
+              tooltip: "Peek at recent terminal output",
+              onClick: () => run("terminal.peek", { terminal: readTarget }),
+            }),
+          ),
+        )
         .when(canTail, (el) =>
           el.child(
             btn(t, `inbox-queue-tail-${idx}`, tailEl ? "Hide Tail" : "Tail", {
@@ -415,7 +432,7 @@ export function renderRankedQueueItem(view, cx, t, state, connectedMachines, ite
                 ib.selectedAttentionKey = item.key;
                 ib.lastSelectedIdx = idx;
                 ib.expandedEvidenceKeys.add(item.key);
-                scheduleLoadItemEvidence(view, evCx, item, state, { force: true });
+                scheduleLoadItemEvidence(view, evCx, item, state, { force: true, termsLookup, data });
                 evCx.notify();
               },
             }),

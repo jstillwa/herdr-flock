@@ -223,7 +223,7 @@ function handleSecondaryShortcut(view, evCx, item, state, data, openBeadDetail) 
   return false;
 }
 
-function handleEnterShortcut(view, evCx, item, state, openBeadDetail, resolveTerminalReadTarget) {
+function handleEnterShortcut(view, evCx, item, state, data, openBeadDetail, resolveTerminalReadTarget) {
   if (item.kind === "prompt" && item.promptItem?.address) {
     focusAgentInRoom(item.promptItem.address, evCx);
     return true;
@@ -236,8 +236,9 @@ function handleEnterShortcut(view, evCx, item, state, openBeadDetail, resolveTer
     }
     return true;
   }
+  const termsLookup = data?.termsByCanonical || data?.termsLookup || data?.allTerms || null;
   if (item.kind === "stalled_run" || item.kind === "stalled_agent_queue") {
-    const readTarget = resolveTerminalReadTarget(item, state);
+    const readTarget = resolveTerminalReadTarget(item, state, termsLookup, data);
     if (readTarget) {
       run("terminal.peek", { terminal: readTarget });
       return true;
@@ -245,6 +246,11 @@ function handleEnterShortcut(view, evCx, item, state, openBeadDetail, resolveTer
   }
   if (item.beadId) {
     openBeadDetail(item.beadId);
+    return true;
+  }
+  const fallbackTarget = resolveTerminalReadTarget(item, state, termsLookup, data);
+  if (fallbackTarget) {
+    run("terminal.peek", { terminal: fallbackTarget });
     return true;
   }
   return false;
@@ -375,7 +381,7 @@ export function handleInboxKeyDown(view, evCx, e, {
   }
 
   if (rawKey === "enter" || rawKey === "return") {
-    if (handleEnterShortcut(view, evCx, currentItem, state, openBeadDetail, resolveTerminalReadTarget)) {
+    if (handleEnterShortcut(view, evCx, currentItem, state, data, openBeadDetail, resolveTerminalReadTarget)) {
       evCx.stop_propagation();
     }
   }

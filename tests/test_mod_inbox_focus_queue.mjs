@@ -422,3 +422,157 @@ test("82. Focus mode and keyboard navigation (j/k, 1-9, a, r, s, f, Esc) respect
     globalThis.fetch = origFetch;
   }
 });
+
+test("83. Inbox Question cards show origin context, Peek/Open Room/Detail/Tail, Lead fallback, and queue header Peek on live items", async () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = helpersMod.buildIdentityContext(
+    { core: { id: "core-local", name: "local-box" } },
+    { machines: [{ id: "core-remote", name: "dev-box", state: "connected" }] },
+  );
+  env.machines = [{ name: null, layout: "ready" }, { name: "dev-box", layout: "ready" }];
+  env.terminals = [
+    {
+      address: "dev-box/t10",
+      name: "planner-neon-a59aab",
+      state: "live",
+      status: "idle",
+      labels: { "team.agent": "planner-neon", "team.lead": "1", "team.project": "alpha" },
+    },
+    {
+      address: "dev-box/t20",
+      name: "coder-bd-2",
+      state: "live",
+      status: "working",
+      labels: { "team.agent": "coder", "team.bead": "bd-2", "team.project": "alpha" },
+    },
+  ];
+  env.agents = [
+    { address: "dev-box/t10", status: "idle", focused: false },
+    { address: "dev-box/t20", status: "working", focused: false },
+  ];
+  env.hcImpl = async (args) => {
+    if (args[0] === "read" && args[1] === "dev-box/t10") {
+      return { code: 0, stdout: "line 1\nWaiting on operator answer for protected PRs\n", stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  const state = makeBaseState({
+    identityContext: idCtx,
+    identityStatus: "ready",
+    beads: [
+      { id: "bd-1", title: "Publish protected PRs for alpha", status: "open", priority: 1, labels: ["project:alpha", "stage:needs-human"] },
+      { id: "bd-2", title: "Fix worker build pipeline", status: "open", priority: 2, labels: ["project:alpha", "stage:needs-human"] },
+      { id: "bd-3", title: "Archive retired workflow", status: "open", priority: 2, labels: ["project:alpha", "stage:needs-human"] },
+    ],
+    runs: [
+      {
+        id: "r-worker-live",
+        bead_id: "bd-2",
+        agent: "coder",
+        machine: "core:core-remote",
+        terminal: "core:core-remote/t20",
+        lead_addr: "core:core-remote/t10",
+        project: "alpha",
+        status: "running",
+      },
+    ],
+    questions: [
+      {
+        id: "q-live",
+        bead_id: "bd-1",
+        agent: "devops",
+        terminal: "core:core-remote/t10",
+        lead_addr: "core:core-remote/t10",
+        question: "Which publisher should push protected PRs?",
+        options: ["Maintainer", "Service"],
+        recommended: 0,
+        status: "pending",
+        created_at: "2026-12-17T10:00:00Z",
+      },
+      {
+        id: "q-fallback-lead",
+        bead_id: "bd-1",
+        agent: "devops",
+        terminal: "core:core-remote/t99-dead",
+        lead_addr: "core:core-remote/t10",
+        question: "Worker exited; ask Lead?",
+        options: ["Yes", "No"],
+        status: "pending",
+        created_at: "2026-12-17T09:59:00Z",
+      },
+      {
+        id: "q-dead",
+        bead_id: "bd-3",
+        agent: "ghost",
+        terminal: "core:core-remote/t88-dead",
+        lead_addr: "core:core-remote/t89-dead",
+        question: "Both worker and lead exited?",
+        options: ["Archive"],
+        status: "pending",
+        created_at: "2026-12-17T09:58:00Z",
+      },
+    ],
+  });
+
+  const ibView = createView("panel", {}, state);
+  const tree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+
+  // 1. Live question card shows project, bead title, origin terminal/machine/status, Peek, Open Room, Detail
+  const qLiveCard = findById(tree, "inbox-q-q-live");
+  assert.ok(qLiveCard);
+  assert.match(collectText(findById(qLiveCard, "inbox-q-project-q-live")).join(""), /alpha/);
+  assert.match(collectText(findById(qLiveCard, "inbox-q-bead-title-q-live")).join(""), /Publish protected PRs for alpha/);
+  assert.match(collectText(findById(qLiveCard, "inbox-q-origin-q-live")).join(""), /devops via planner-neon-a59aab @ dev-box \(idle\)/);
+
+  const peekBtn = findById(qLiveCard, "inbox-q-peek-q-live");
+  assert.ok(peekBtn, "live question card must expose Peek button");
+  peekBtn._handlers.click({}, env.createCx());
+  assert.ok(env.runCalls.some((c) => c.cmd === "terminal.peek" && c.args?.terminal === "dev-box/t10"));
+
+  const roomBtn = findById(qLiveCard, "inbox-q-room-q-live");
+  assert.ok(roomBtn, "live question card must expose Open Room button");
+  roomBtn._handlers.click({}, env.createCx());
+  assert.ok(env.runCalls.some((c) => c.cmd === "agent.focus" && c.args?.terminal === "dev-box/t10"));
+
+  assert.ok(findById(qLiveCard, "inbox-q-detail-q-live"), "question card with bead_id must expose Detail button");
+
+  // 2. Queue header Tail on live question fetches and renders inline TERMINAL EVIDENCE
+  const queueCards = (findById(tree, "inbox-ask-scroll")?._children || [])
+    .filter((c) => c?._id?.startsWith("inbox-queue-item-"));
+  const qLiveIdx = queueCards.findIndex((c) => Boolean(findById(c, "inbox-q-q-live")));
+  const qDeadIdx = queueCards.findIndex((c) => Boolean(findById(c, "inbox-q-q-dead")));
+  assert.ok(qLiveIdx >= 0, "expected q-live in queue");
+  assert.ok(qDeadIdx >= 0, "expected q-dead in queue");
+  assert.equal(findById(tree, `inbox-queue-tail-${qDeadIdx}`), null, "exited question must omit Tail button");
+  const tailBtnLive = findById(tree, `inbox-queue-tail-${qLiveIdx}`);
+  assert.ok(tailBtnLive, "live question queue item must expose Tail button");
+  tailBtnLive._handlers.click({}, env.createCx());
+  await env.flushSpawns();
+  const treeWithTail = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  const evBox = findById(treeWithTail, "inbox-evidence-tail-question:q-live");
+  assert.ok(evBox, "Tail click on question must render TERMINAL EVIDENCE panel");
+  assert.match(collectText(evBox).join("\n"), /Waiting on operator answer for protected PRs/);
+
+  // 3. Fallback to live Lead when asking worker terminal exited
+  const qLeadCard = findById(tree, "inbox-q-q-fallback-lead");
+  assert.ok(qLeadCard);
+  assert.match(collectText(findById(qLeadCard, "inbox-q-origin-q-fallback-lead")).join(""), /devops \(exited\) -> Lead planner-neon-a59aab @ dev-box \(idle\)/);
+  assert.ok(findById(qLeadCard, "inbox-q-peek-q-fallback-lead"), "fallback Lead must still offer Peek");
+
+  // 4. Both exited -> shows (exited) and omits broken Peek / Open Room
+  const qDeadCard = findById(tree, "inbox-q-q-dead");
+  assert.ok(qDeadCard);
+  assert.match(collectText(findById(qDeadCard, "inbox-q-origin-q-dead")).join(""), /ghost @ dev-box \(exited\)/);
+  assert.equal(findById(qDeadCard, "inbox-q-peek-q-dead"), null);
+  assert.equal(findById(qDeadCard, "inbox-q-room-q-dead"), null);
+
+  // 5. Live-terminal needs_you_bead (bd-2) exposes queue header Peek and Tail
+  const qItemNeedYouIdx = (findById(tree, "inbox-ask-scroll")?._children || [])
+    .findIndex((c) => c?._id?.startsWith("inbox-queue-item-") && collectText(c).join(" ").includes("bd-2"));
+  assert.ok(qItemNeedYouIdx >= 0, "expected bd-2 needs_you_bead item in queue");
+  const headerPeek = findById(tree, `inbox-queue-peek-${qItemNeedYouIdx}`);
+  assert.ok(headerPeek, "live needs_you_bead must expose queue header Peek button");
+  headerPeek._handlers.click({}, env.createCx());
+  assert.ok(env.runCalls.some((c) => c.cmd === "terminal.peek" && c.args?.terminal === "dev-box/t20"));
+});

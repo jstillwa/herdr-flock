@@ -753,3 +753,79 @@ def test_answer_cli_batches_label_removal_and_hub_endpoint_async_followup(
         await sup.shutdown()
 
     asyncio.run(_exercise())
+
+
+def test_ask_question_attributes_calling_lead_over_completed_or_other_worker_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a Lead terminal calls `team ask <bead>` without --run/--agent, attribute to the caller, not a dead/other worker."""
+    cfg, app, hub, bd, hc = _make_env(tmp_path, monkeypatch, strict=True)
+    del cfg
+    try:
+        lead_run = hub.create_run_intent(
+            "",
+            "planner-neon",
+            "core:dev-box-core",
+            project="alpha",
+            terminal="core:dev-box-core/t0",
+            is_temp=False,
+        )
+        hub.update_run(lead_run["id"], status="running")
+
+        worker_run = hub.create_run_intent(
+            "bd-1",
+            "devops",
+            "core:dev-box-core",
+            project="alpha",
+            terminal="core:dev-box-core/t1",
+            lead_addr="core:dev-box-core/t0",
+        )
+        hub.update_run(worker_run["id"], status="completed")
+
+        # Lead terminal t0 calls `team ask bd-1` without TEAM_AGENT_NAME / TEAM_RUN_ID env vars
+        monkeypatch.setenv("HC_TERMINAL_ID", "t0")
+        monkeypatch.delenv("TEAM_AGENT_NAME", raising=False)
+        monkeypatch.delenv("TEAM_RUN_ID", raising=False)
+        monkeypatch.delenv("TEAM_LEAD_ADDR", raising=False)
+
+        q_after_complete = cli.ask_question(
+            bead_id="bd-1",
+            question="Who publishes protected PRs?",
+            options=["Maintainer", "Service"],
+            hub_client=hub,
+            bd_client=bd,
+            hc_runner=hc,
+        )
+        assert q_after_complete["terminal"] == "core:dev-box-core/t0"
+        assert q_after_complete["agent"] == "planner-neon"
+        assert q_after_complete["run_id"] == lead_run["id"]
+
+        # Even when worker_run is running on t1, Lead t0 asking without --run attributes to Lead t0
+        hub.update_run(worker_run["id"], status="running")
+        q_while_worker_live = cli.ask_question(
+            bead_id="bd-1",
+            question="Confirm release channel?",
+            hub_client=hub,
+            bd_client=bd,
+            hc_runner=hc,
+        )
+        assert q_while_worker_live["terminal"] == "core:dev-box-core/t0"
+        assert q_while_worker_live["agent"] == "planner-neon"
+        assert q_while_worker_live["run_id"] == lead_run["id"]
+
+        # Passing explicit run_id still binds to the explicitly specified worker run
+        q_explicit = cli.ask_question(
+            bead_id="bd-1",
+            question="Explicit worker question?",
+            run_id=worker_run["id"],
+            hub_client=hub,
+            bd_client=bd,
+            hc_runner=hc,
+        )
+        assert q_explicit["terminal"] == "core:dev-box-core/t1"
+        assert q_explicit["agent"] == "devops"
+        assert q_explicit["run_id"] == worker_run["id"]
+    finally:
+        hub.close()
+        app.state.store.close()
