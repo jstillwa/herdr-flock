@@ -444,7 +444,10 @@ export function renderInbox(view, cx, t, rawState) {
     ib.selectedAttentionKey = selectedItem.key;
     ib.lastSelectedIdx = selectedIdx;
     if (focusMode) {
-      scheduleLoadItemEvidence(view, cx, selectedItem, state);
+      scheduleLoadItemEvidence(view, cx, selectedItem, state, {
+        termsLookup: data.termsByCanonical || data.allTerms,
+        data,
+      });
     }
   } else {
     ib.selectedAttentionKey = "";

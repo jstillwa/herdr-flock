@@ -2,9 +2,11 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input } from "gpui-base";
-import { checking } from "herdr";
+import { checking, run } from "herdr";
 import { clearPendingOverlay, commitOverlayInState } from "../../client_optimistic.js";
-import { hasNeedsHumanLabel } from "../helpers/beads.js";
+import { beadProjectSlug, hasNeedsHumanLabel } from "../helpers/beads.js";
+import { focusAgentInRoom, getIdentityContext, truncateText } from "../helpers.js";
+import { resolveQuestionTerminalContext } from "./attention_evidence.js";
 import { btn, bumpDataVersion, hasPendingOverlay, renderCopyBtn, runOptimistic } from "../ui.js";
 
 function getAskBusySet(ib) {
@@ -247,8 +249,77 @@ function formatQuestionCopyText(q) {
   return parts.join("\n");
 }
 
-function renderQuestionReplyActions(view, t, state, q, chosenSet, isSelected, isBusy) {
+function formatQuestionOriginLabel(q, termCtx) {
+  const qAgent = String(q?.agent || "").trim();
+  if (termCtx?.live) {
+    const baseName = termCtx.displayName || qAgent || termCtx.uiAddress;
+    const machPart = termCtx.machine ? ` @ ${termCtx.machine}` : "";
+    const statusPart = termCtx.status ? ` (${termCtx.status})` : "";
+    if (termCtx.isFallbackLead && qAgent) {
+      return `${qAgent} (exited) -> Lead ${baseName}${machPart}${statusPart}`;
+    }
+    if (qAgent && termCtx.termAgent && qAgent !== termCtx.termAgent) {
+      return `${qAgent} via ${baseName}${machPart}${statusPart}`;
+    }
+    if (qAgent && !baseName.toLowerCase().includes(qAgent.toLowerCase())) {
+      return `${qAgent} / ${baseName}${machPart}${statusPart}`;
+    }
+    return `${baseName}${machPart}${statusPart}`;
+  }
+  if (termCtx?.hasTerminal) {
+    const machPart = termCtx.machine ? ` @ ${termCtx.machine}` : "";
+    return `${qAgent || "agent"}${machPart} (exited)`;
+  }
+  return qAgent;
+}
+
+function renderQuestionContextButtons(t, state, q, termCtx, openBeadDetail, ctx) {
+  const idCtx = getIdentityContext(state);
+  const allTerms = Array.isArray(ctx?.allTerms) ? ctx.allTerms : null;
+  const items = [];
+  if (termCtx?.live && termCtx.uiAddress) {
+    const label = termCtx.displayName || termCtx.uiAddress;
+    items.push(
+      btn(t, `inbox-q-peek-${q.id}`, "Peek", {
+        px: 7,
+        py: 4,
+        textSize: 10.5,
+        tooltip: `Peek at recent terminal output from ${label}`,
+        onClick: () => run("terminal.peek", { terminal: termCtx.uiAddress }),
+      }),
+    );
+    items.push(
+      btn(t, `inbox-q-room-${q.id}`, "Open Room", {
+        px: 7,
+        py: 4,
+        textSize: 10.5,
+        tooltip: `Open ${label} in Room`,
+        onClick: (_e, evCx) => {
+          focusAgentInRoom(termCtx.uiAddress, evCx, {
+            identityContext: idCtx,
+            ...(allTerms ? { terminals: allTerms } : {}),
+          });
+        },
+      }),
+    );
+  }
+  if (q.bead_id && typeof openBeadDetail === "function") {
+    items.push(
+      btn(t, `inbox-q-detail-${q.id}`, "Detail", {
+        px: 7,
+        py: 4,
+        textSize: 10.5,
+        tooltip: `Inspect bead ${q.bead_id} description, comments, and handoffs`,
+        onClick: () => openBeadDetail(q.bead_id),
+      }),
+    );
+  }
+  return items;
+}
+
+function renderQuestionReplyActions(view, t, state, q, chosenSet, isSelected, isBusy, termCtx, openBeadDetail, ctx) {
   const ib = view.inbox;
+  const ctxBtns = renderQuestionContextButtons(t, state, q, termCtx, openBeadDetail, ctx);
   if (isSelected) {
     return h_flex()
       .gap(6)
@@ -284,10 +355,12 @@ function renderQuestionReplyActions(view, t, state, q, chosenSet, isSelected, is
           tooltip: "Submit selected option or custom reply to answer this question",
           onClick: (_e, evCx) => submitQuestionAnswer(view, evCx, q),
         }),
-      );
+      )
+      .children(ctxBtns);
   }
   return h_flex()
     .gap(6)
+    .items_center()
     .child(
       btn(t, `inbox-q-select-${q.id}`, "Reply...", {
         px: 8,
@@ -315,10 +388,11 @@ function renderQuestionReplyActions(view, t, state, q, chosenSet, isSelected, is
           },
         }),
       ),
-    );
+    )
+    .when(ctxBtns.length > 0, (inner) => inner.child(div().flex_1()).children(ctxBtns));
 }
 
-function renderSingleQuestionCard(view, t, state, q, openBeadDetail) {
+function renderSingleQuestionCard(view, t, state, q, openBeadDetail, ctx = null) {
   const ib = view.inbox;
   const busySet = getAskBusySet(ib);
   const options = Array.isArray(q.options) ? q.options : [];
@@ -326,6 +400,13 @@ function renderSingleQuestionCard(view, t, state, q, openBeadDetail) {
   const isSelected = ib.selectedQid === q.id;
   const isBusy = busySet.has(q.id);
   const copyText = formatQuestionCopyText(q);
+  const termCtx = resolveQuestionTerminalContext(q, state, ctx);
+  const originLabel = formatQuestionOriginLabel(q, termCtx);
+  const bead = q.bead_id
+    ? (ctx?.beadsById?.[q.bead_id] || (state?.beads || []).find((b) => b?.id === q.bead_id) || null)
+    : null;
+  const beadTitle = String(bead?.title || "").trim();
+  const projectSlug = bead ? beadProjectSlug(bead) : String(ctx?.latestRunsByBead?.[q.bead_id]?.project || "").trim();
   return v_flex()
     .id(`inbox-q-${q.id}`)
     .flex_none()
@@ -348,6 +429,7 @@ function renderSingleQuestionCard(view, t, state, q, openBeadDetail) {
             .text_size(10)
             .font_semibold()
             .text_color(t.blocked)
+            .tooltip("Async agent question submitted via team ask (agent may be idle rather than blocked in a terminal prompt)")
             .child("QUESTION"),
         )
         .when(Boolean(q.bead_id), (el) =>
@@ -369,10 +451,34 @@ function renderSingleQuestionCard(view, t, state, q, openBeadDetail) {
               .child(q.bead_id),
           ),
         )
-        .when(Boolean(q.agent), (el) =>
-          el.child(div().text_size(11).font_medium().text_color(t.muted).child(q.agent)),
+        .when(Boolean(projectSlug), (el) =>
+          el.child(
+            div()
+              .id(`inbox-q-project-${q.id}`)
+              .px(5)
+              .py(1)
+              .rounded(4)
+              .bg(t.done + "18")
+              .text_size(10)
+              .font_medium()
+              .text_color(t.done)
+              .child(projectSlug),
+          ),
         )
-        .child(div().flex_1())
+        .when(Boolean(originLabel), (el) =>
+          el.child(
+            div()
+              .id(`inbox-q-origin-${q.id}`)
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(11)
+              .font_medium()
+              .text_color(termCtx.live ? t.muted : t.dim)
+              .child(originLabel),
+          ),
+        )
+        .when(!originLabel, (el) => el.child(div().flex_1()))
         .child(div().text_size(10).text_color(t.dim).child(q.multi ? "multi-select" : "single-select"))
         .when(Boolean(copyText), (el) =>
           el.child(
@@ -381,6 +487,16 @@ function renderSingleQuestionCard(view, t, state, q, openBeadDetail) {
             }),
           ),
         ),
+    )
+    .when(Boolean(beadTitle), (el) =>
+      el.child(
+        div()
+          .id(`inbox-q-bead-title-${q.id}`)
+          .text_size(11)
+          .text_color(t.muted)
+          .truncate()
+          .child(truncateText(beadTitle, 110)),
+      ),
     )
     .child(div().text_size(12.5).text_color(t.foreground).child(q.question))
     .when(options.length > 0, (el) =>
@@ -416,9 +532,9 @@ function renderSingleQuestionCard(view, t, state, q, openBeadDetail) {
           ),
       ),
     )
-    .child(renderQuestionReplyActions(view, t, state, q, chosenSet, isSelected, isBusy));
+    .child(renderQuestionReplyActions(view, t, state, q, chosenSet, isSelected, isBusy, termCtx, openBeadDetail, ctx));
 }
 
-export function renderOpenQuestionCards(view, t, state, openQuestions, openBeadDetail) {
-  return openQuestions.map((q) => renderSingleQuestionCard(view, t, state, q, openBeadDetail));
+export function renderOpenQuestionCards(view, t, state, openQuestions, openBeadDetail, ctx = null) {
+  return openQuestions.map((q) => renderSingleQuestionCard(view, t, state, q, openBeadDetail, ctx));
 }

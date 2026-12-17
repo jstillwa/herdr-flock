@@ -10,12 +10,103 @@ import {
   getIdentityContext,
   isCanonicalTerminal,
   machineDisplayLabel,
+  parseCanonicalTerminal,
   routeForCanonicalTerminal,
 } from "../helpers.js";
 import { scheduleLoadReviewDiff } from "./bead_alerts.js";
 import { renderCopyBtn, renderCopyableErrorBanner } from "../ui.js";
 
-export function resolveTerminalReadTarget(item, state, termsLookup = null) {
+function findLiveTerminalByRawAddr(rawAddr, state, termsLookup) {
+  const clean = String(rawAddr || "").trim();
+  if (!clean) return null;
+  const idCtx = getIdentityContext(state);
+  const allTerms = termsLookup != null ? termsLookup : (terminals() || []);
+  if (isCanonicalTerminal(clean)) {
+    const route = idCtx ? routeForCanonicalTerminal(clean, idCtx, allTerms) : null;
+    if (!route?.ok || !route.term || route.term.state === "finished") return null;
+    const term = route.term;
+    const mach = machineDisplayLabel(route.machine, idCtx) || route.machine || "";
+    return {
+      live: true,
+      uiAddress: route.uiAddress,
+      canonical: clean,
+      term,
+      displayName: String(term.name || term.labels?.["team.agent"] || route.uiAddress).trim(),
+      termAgent: String(term.labels?.["team.agent"] || "").trim(),
+      machine: mach,
+      status: String(term.status || "live").trim().toLowerCase(),
+    };
+  }
+  const iter = allTerms instanceof Map ? allTerms.values() : (Array.isArray(allTerms) ? allTerms : []);
+  let matched = null;
+  for (const term of iter) {
+    if (!term || term.state === "finished") continue;
+    const addr = String(term.address || "").trim();
+    if (addr === clean) {
+      matched = term;
+      break;
+    }
+  }
+  if (!matched) return null;
+  const slashIdx = clean.indexOf("/");
+  const mach = slashIdx > 0 ? clean.slice(0, slashIdx) : "local";
+  return {
+    live: true,
+    uiAddress: String(matched.address || clean).trim(),
+    canonical: "",
+    term: matched,
+    displayName: String(matched.name || matched.labels?.["team.agent"] || clean).trim(),
+    termAgent: String(matched.labels?.["team.agent"] || "").trim(),
+    machine: mach,
+    status: String(matched.status || "live").trim().toLowerCase(),
+  };
+}
+
+export function resolveQuestionTerminalContext(q, state, ctx = null) {
+  if (!q) {
+    return { live: false, uiAddress: "", displayName: "", termAgent: "", machine: "", status: "", isFallbackLead: false, hasTerminal: false };
+  }
+  const termsLookup = ctx?.termsByCanonical || ctx?.termsLookup || ctx?.allTerms || null;
+  const primary = String(q.terminal || "").trim();
+  const leadAddr = String(q.lead_addr || "").trim();
+  const latestRun = q.bead_id && ctx?.latestRunsByBead ? ctx.latestRunsByBead[q.bead_id] : null;
+  const runTerm = String(latestRun?.terminal || "").trim();
+
+  const candidates = [];
+  if (primary) candidates.push({ addr: primary, isFallbackLead: false });
+  if (leadAddr && leadAddr !== primary) candidates.push({ addr: leadAddr, isFallbackLead: true });
+  if (runTerm && runTerm !== primary && runTerm !== leadAddr) candidates.push({ addr: runTerm, isFallbackLead: false });
+
+  for (const cand of candidates) {
+    const resolved = findLiveTerminalByRawAddr(cand.addr, state, termsLookup);
+    if (resolved) {
+      return { ...resolved, isFallbackLead: cand.isFallbackLead, hasTerminal: true };
+    }
+  }
+
+  let machine = "";
+  const idCtx = getIdentityContext(state);
+  const rawMachSource = primary || leadAddr || "";
+  if (isCanonicalTerminal(rawMachSource)) {
+    const [mach] = parseCanonicalTerminal(rawMachSource);
+    machine = machineDisplayLabel(mach, idCtx) || mach || "";
+  } else if (rawMachSource.includes("/")) {
+    machine = rawMachSource.split("/")[0];
+  }
+  return {
+    live: false,
+    uiAddress: "",
+    canonical: isCanonicalTerminal(primary) ? primary : "",
+    displayName: "",
+    termAgent: "",
+    machine,
+    status: primary || leadAddr ? "exited" : "",
+    isFallbackLead: false,
+    hasTerminal: Boolean(primary || leadAddr),
+  };
+}
+
+export function resolveTerminalReadTarget(item, state, termsLookup = null, ctx = null) {
   if (!item) return "";
   if (item.kind === "prompt" && item.promptItem?.address) {
     return item.promptItem.address;
@@ -25,14 +116,41 @@ export function resolveTerminalReadTarget(item, state, termsLookup = null) {
     if (!raw) return "";
     if (!isCanonicalTerminal(raw)) return raw;
     const idCtx = getIdentityContext(state);
-    const allTerms = termsLookup || terminals() || [];
+    const allTerms = termsLookup != null ? termsLookup : (terminals() || []);
     const route = idCtx ? routeForCanonicalTerminal(raw, idCtx, allTerms) : null;
     return route?.ok ? route.uiAddress : "";
+  }
+  if (item.kind === "question" && item.question) {
+    const qCtx = resolveQuestionTerminalContext(item.question, state, {
+      ...(ctx || {}),
+      termsLookup: termsLookup != null ? termsLookup : (ctx?.termsByCanonical || ctx?.termsLookup || ctx?.allTerms || null),
+    });
+    return qCtx.live ? qCtx.uiAddress : "";
+  }
+  if (item.kind === "review_bead" && item.run?.terminal) {
+    const resolved = findLiveTerminalByRawAddr(item.run.terminal, state, termsLookup);
+    return resolved?.uiAddress || "";
+  }
+  if (item.kind === "needs_you_bead" && item.beadId) {
+    const assigned = ctx?.assignmentsByBead?.[item.beadId] || null;
+    const run = item.run || ctx?.latestRunsByBead?.[item.beadId] || null;
+    for (const raw of [assigned?.terminal, run?.terminal]) {
+      const resolved = findLiveTerminalByRawAddr(raw, state, termsLookup);
+      if (resolved?.uiAddress) return resolved.uiAddress;
+    }
+    return "";
+  }
+  if (item.kind === "failed_message" && item.message) {
+    for (const raw of [item.message.to_addr, item.message.from_addr]) {
+      const resolved = findLiveTerminalByRawAddr(raw, state, termsLookup);
+      if (resolved?.uiAddress) return resolved.uiAddress;
+    }
+    return "";
   }
   return "";
 }
 
-export function scheduleLoadItemEvidence(view, cx, item, state, { force = false } = {}) {
+export function scheduleLoadItemEvidence(view, cx, item, state, { force = false, termsLookup = null, data = null } = {}) {
   if (checking() || !item?.key) return;
   const ib = view.inbox;
   if (!ib.evidenceByKey) ib.evidenceByKey = {};
@@ -43,7 +161,8 @@ export function scheduleLoadItemEvidence(view, cx, item, state, { force = false 
     return;
   }
 
-  const readAddr = resolveTerminalReadTarget(item, state);
+  const effTerms = termsLookup != null ? termsLookup : (data?.termsByCanonical || data?.termsLookup || data?.allTerms || null);
+  const readAddr = resolveTerminalReadTarget(item, state, effTerms, data);
   if (!readAddr) return;
   const entry = ib.evidenceByKey[item.key] || {};
   const now = Date.now();
@@ -90,7 +209,7 @@ export function scheduleLoadItemEvidence(view, cx, item, state, { force = false 
 }
 
 export function renderTerminalTailEvidence(t, item, ib, view = null) {
-  if (item.kind !== "prompt" && item.kind !== "stalled_run" && item.kind !== "stalled_agent_queue") return null;
+  if (!item?.key) return null;
   const ev = ib?.evidenceByKey?.[item.key];
   if (!ev) return null;
   if (!ev.loading && !ev.error && (!Array.isArray(ev.tailLines) || ev.tailLines.length === 0)) return null;
@@ -207,6 +326,14 @@ export function itemLabelSummary(item) {
 export function itemMachineLabel(item, state, assignmentsByBead = null) {
   const idCtx = getIdentityContext(state);
   if (item.kind === "prompt") return item.promptItem?.machine || "local";
+  if (item.kind === "question") {
+    const rawTerm = String(item.question?.terminal || item.question?.lead_addr || "").trim();
+    if (isCanonicalTerminal(rawTerm)) {
+      const [mach] = parseCanonicalTerminal(rawTerm);
+      return machineDisplayLabel(mach, idCtx) || mach || "";
+    }
+    if (rawTerm.includes("/")) return rawTerm.split("/")[0];
+  }
   const assigned = item.beadId && assignmentsByBead ? assignmentsByBead[item.beadId] : null;
   if (assigned?.identity_state === "unresolved") return "unresolved";
   const rawMach = item.run?.machine || assigned?.machine || item.launchFailure?.machine || "";

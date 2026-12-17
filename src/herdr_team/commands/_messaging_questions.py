@@ -79,6 +79,8 @@ def ask_question(
         )
 
     caller_ctx = identity_ctx or discover_identity_context(hc_runner=hc_runner)
+    explicit_run = bool(run_id and run_id.strip())
+    explicit_agent = bool(agent and agent.strip())
     eff_run_id = (run_id or os.environ.get("TEAM_RUN_ID") or "").strip()
     eff_agent = (agent or os.environ.get("TEAM_AGENT_NAME") or "").strip()
     raw_env_terminal = os.environ.get("HC_TERMINAL_ID", "").strip()
@@ -87,34 +89,56 @@ def ask_question(
     env_lead = caller_ctx.normalize_terminal(raw_env_lead, allow_empty=True, allow_human=True)
 
     active = _resolve_active_run(hub_client, run_id=eff_run_id or None, bead_id=bead_id)
-    caller_info = CallerTerminalContext()
-    if active is None and env_terminal and raw_env_terminal not in (HUMAN_SENTINEL, *SERVICE_SENDERS):
-        caller_info = _resolve_caller_terminal_context(
-            sender=env_terminal,
-            hub_client=hub_client,
-            caller_ctx=caller_ctx,
-            hc_runner=hc_runner,
-        )
-        active = caller_info.run
-
+    run_term = ""
     if active is not None:
-        eff_run_id = eff_run_id or str(active.get("id") or "")
-        eff_agent = eff_agent or str(active.get("agent") or "") or caller_info.caller_agent
         run_term_raw = str(active.get("terminal") or "").strip()
         run_term = (
             qualify_run_terminal(active.get("machine") or "", run_term_raw, identity_ctx=caller_ctx)
             if run_term_raw
             else ""
         )
+
+    caller_info = CallerTerminalContext()
+    has_live_caller_env = bool(env_terminal and raw_env_terminal not in (HUMAN_SENTINEL, *SERVICE_SENDERS))
+    caller_differs_from_active = bool(
+        active is not None
+        and not explicit_run
+        and has_live_caller_env
+        and (active.get("status") not in ("starting", "running") or (run_term and run_term != env_terminal))
+    )
+    if has_live_caller_env and (active is None or caller_differs_from_active):
+        caller_info = _resolve_caller_terminal_context(
+            sender=env_terminal,
+            hub_client=hub_client,
+            caller_ctx=caller_ctx,
+            hc_runner=hc_runner,
+        )
+        if active is None:
+            active = caller_info.run
+
+    if active is not None:
         run_lead_raw = str(active.get("lead_addr") or "").strip()
         run_lead = caller_ctx.normalize_terminal(run_lead_raw, allow_empty=True, allow_human=True)
-        explicit_run = bool(run_id and run_id.strip())
-        if explicit_run or active.get("status") in ("starting", "running"):
-            eff_terminal = run_term or env_terminal
-            eff_lead = run_lead or env_lead or caller_info.caller_parent
-        else:
+        caller_run = caller_info.run if isinstance(caller_info.run, dict) else None
+        caller_agent = (
+            caller_info.caller_agent or (str(caller_run.get("agent") or "") if caller_run is not None else "")
+        ).strip()
+        if caller_differs_from_active:
             eff_terminal = env_terminal or run_term
-            eff_lead = env_lead or run_lead or caller_info.caller_parent
+            if not eff_run_id:
+                eff_run_id = str(caller_run.get("id") or "") if caller_run is not None else str(active.get("id") or "")
+            if not explicit_agent and not eff_agent:
+                eff_agent = caller_agent or str(active.get("agent") or "")
+            eff_lead = env_lead or caller_info.caller_parent or run_lead
+        else:
+            eff_run_id = eff_run_id or str(active.get("id") or "")
+            eff_agent = eff_agent or str(active.get("agent") or "") or caller_agent
+            if explicit_run or active.get("status") in ("starting", "running"):
+                eff_terminal = run_term or env_terminal
+                eff_lead = run_lead or env_lead or caller_info.caller_parent
+            else:
+                eff_terminal = env_terminal or run_term
+                eff_lead = env_lead or run_lead or caller_info.caller_parent
     else:
         eff_terminal = env_terminal
         eff_agent = eff_agent or caller_info.caller_agent
