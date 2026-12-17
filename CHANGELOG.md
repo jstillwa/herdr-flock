@@ -7,6 +7,8 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-16
+
 ### Added
 
 - Add tiered Desktop `bd serve` bead fetching and delta caching (`herdr/mods/team/client_beads.js`, `client.js`, `client_refresh.js`, `client_optimistic.js`, `views/board/toolbar.js`): steady-state polls fetch only open beads, targeted detail reads resolve 1-3 disappeared open beads, cold loads parallelize open full + closed brief pages, `Show archived` triggers an on-demand closed refresh, and unchanged polls preserve `state.beads`/`readyIds` references for `FleetIndexes`.

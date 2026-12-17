@@ -249,11 +249,11 @@ Rule: Record `client._activeSidebar = this` in `sidebar.init()`, tear down SSE a
 
 Rule: On Windows, install mods from a local checkout with `herdr_team._mod_installer.install_mods_from_source(".", run_check=True)`, which runs `herdr-app check`, creates a backup, and atomically writes the tree in seconds.
 
-### Resolve Windows `drain.log` from `%LOCALAPPDATA%\herdr-team\drain.log`
+### Resolve Windows `drain.log` from `%LOCALAPPDATA%\herdr-team\drain.log` via `sys.platform`
 
-`scripts/install_drain_service.ps1` writes drain logs to `%LOCALAPPDATA%\herdr-team\drain.log`, whereas POSIX installs write `~/.local/state/herdr-team/drain.log`. Checking only `~/.local/state/herdr-team/drain.log` makes `team logs` report `drain.log` missing on Windows (Observed 2026-12-16).
+`scripts/install_drain_service.ps1` writes drain logs to `%LOCALAPPDATA%\herdr-team\drain.log`, whereas POSIX installs write `~/.local/state/herdr-team/drain.log`. Checking `os.name == "nt"` breaks Python 3.13 unit tests on POSIX (`UnsupportedOperation: cannot instantiate 'WindowsPath'` when `os.name` is monkeypatched), and `drain --watch` now emits both structured `drain.log.jsonl` and UTC-timestamped `drain.log` (Observed 2026-12-16).
 
-Rule: On Windows (`os.name == "nt"`), resolve `drain.log` from `%LOCALAPPDATA%\herdr-team\drain.log` when neither an explicit `state_dir` / `HERDR_TEAM_STATE_DIR` override nor `~/.local/state/herdr-team/drain.log` exists.
+Rule: Gate Windows `%LOCALAPPDATA%` fallback on `sys.platform == "win32"` (never `os.name == "nt"`) when neither an explicit `state_dir` / `HERDR_TEAM_STATE_DIR` override nor `~/.local/state/herdr-team/drain.log(.jsonl)` exists, and merge `drain.log.jsonl` with pre-cutover `drain.log` lines and folded traceback continuations without duplicates.
 
 ### Refresh editable `.venv` metadata after Hatchling version bumps
 
@@ -284,3 +284,27 @@ Rule: Check `liveLeadsByProject` whenever `!latestRun && ownerSlug !== "human"`,
 Herdr Desktop's `space.move { id, index }` takes a 1-based global position in `spaces()`, stays inside its machine's contiguous block, and fails on machines whose `layout !== "ready"` (Observed 2026-12-16 in Herdr Desktop's `sheet-side/spaces.js`).
 
 Rule: Compute space reorder batches per ready machine block while simulating `order.splice(i, 0, order.splice(from, 1)[0])` so subsequent `index` values reflect prior moves in the batch.
+
+### Scope gzip compression to `GET /snapshot` with weak ETags (never global `GZipMiddleware`)
+
+Global Starlette `GZipMiddleware` buffers streaming SSE responses on `/events`, breaking live event delivery. Meanwhile, serving uncompressed `2.53 MB` `/snapshot` JSON over VPN saturates bandwidth, and `tests/_asgi.py`'s `SyncASGITransport` broke on gzipped responses when `await resp.aread()` decompressed bytes while preserving the `Content-Encoding: gzip` header (Observed 2026-12-16).
+
+Rule: Compress `GET /snapshot` directly via `json_response_maybe_gzip` (`src/herdr_team/hub/http.py`) with RFC 9110 weak ETags (`W/"rev-..."`), `Vary: Accept-Encoding` on both 200 and 304 responses, and a deterministic `mtime=0` byte-verified cache; leave `/events` uncompressed, and stream raw wire bytes in `SyncASGITransport` via `resp.aiter_raw()` + `httpx.ByteStream`.
+
+### Tier `bd serve` fetches, gate Hub commits by `fetch_gen`, and preserve `state.beads` identity
+
+Fetching all ~868 open and closed beads in serial `limit=100` pages took ~3.5s per poll over VPN. Replacing `state.beads` / `readyIds` with fresh allocations on unchanged polls also invalidates `v0.4.1` `FleetIndexes` static caches, and unguarded concurrent Hub BD polls can overwrite newer snapshots with slower older responses (Observed 2026-12-16).
+
+Rule: On Desktop (`client_beads.js`), parallelize cold open-full + closed-brief fetches, poll open beads only in steady state, resolve 1-3 disappeared open IDs via `getBeadDetail`, and reuse `state.beads`/`readyIds` array/Set references when digests match. On Hub (`_bd_snapshot.py`), fetch a single `all_issues=True, limit=1000, brief=True` page (with `400`/`422` fallback) and commit cache/revision updates atomically under `activity_lock` gated by monotonic `fetch_gen`.
+
+### Keep `httpx.Client` keep-alive below server idle timeout and bound `drain --watch` memory
+
+Long-lived `httpx.Client` pools reuse sockets that `uvicorn` (`timeout_keep_alive=65`) has just closed, raising `RemoteProtocolError`/`ReadError`/`WriteError`; `watch_local_messages` also retained every tick dict indefinitely in infinite `--watch` mode and ran redundant `hc` identity probes on idle polls (Observed 2026-12-16).
+
+Rule: Set `httpx.Limits(keepalive_expiry=55.0)` with a 1-shot stale-socket retry strictly for idempotent `GET` calls inside `HubError`/`BeadsError` normalization (`_hub_client_base.py`, `beads.py`), set `collect_ticks=False` in infinite `--watch`, cache idle `IdentityContext` for 60s while forcing fresh discovery before claiming local messages or flushing `pending_acks`, and apply clamped exponential backoff with coalesced error logging.
+
+### Stop-before-swap, verify dist-info, and rollback SQLite on schema bumps in Hub deploys
+
+Swapping `herdr-team-src` while `herdr-team-hub.service` is still running risks partial imports; `uv tool install --editable --force` without `--reinstall-package herdr-team` leaves stale `importlib.metadata` versions; omitting `LICENSE` from `git archive` breaks Hatchling builds; and rolling back code after a forward SQLite migration leaves an incompatible `hub.db` (Observed 2026-12-16).
+
+Rule: In `scripts/deploy.sh`, `scripts/deploy_hub_swap.sh`, and `_upgrade_server_scripts.py`, guard with `flock`, include `LICENSE` and atomic `install-meta.json`, stop `herdr-team-hub.service` before swapping directories, pass `--reinstall-package herdr-team` and assert `importlib.metadata.version("herdr-team") == herdr_team.__version__`, and restore the pre-deploy SQLite backup inside the transactional rollback trap whenever `schema_after != schema_before`.
