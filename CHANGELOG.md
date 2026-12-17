@@ -7,6 +7,12 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-17
+
+### Fixed
+
+- Fix Inbox Question, Prompt, and Request-Changes inline inputs losing focus immediately on click and Question/Structured option highlights not visibly switching (`herdr/mods/team/views/inbox/{ask_me,prompt_card,prompt_structured,review_card,index}.js`): stop `mouse_down:left` propagation on inline input wrappers, option rows, and action buttons so the parent `inbox-queue-item` focus handler does not steal focus to `queueHandle`, move Question context buttons (`Peek`, `Open Room`, `Detail`) to their own row so the custom answer input gets full width, wire Enter-to-submit on `replyInput`, reserve the accent outline exclusively for the selected option (rendering a `Recommended` pill instead of a blue border on unselected recommended options), and guard hover styling so it never masks the selected highlight.
+
 ## [0.4.4] - 2026-12-17
 
 ### Added
