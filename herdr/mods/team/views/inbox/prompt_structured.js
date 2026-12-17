@@ -33,6 +33,87 @@ function buildAnswersPayload(structuredQuestions, addrSelections) {
   return answersPayload;
 }
 
+function renderStructuredCustomRow(ib, t, item, sq, qi, sqOpts, qSel, qKey, isEditingCustom, isCustomActive, savedCustomText, canInteract) {
+  return v_flex()
+    .id(`inbox-prompt-custom-row-${item.address}-${qi}`)
+    .px(8)
+    .py(5)
+    .gap(4)
+    .rounded(6)
+    .border_1()
+    .border_color(isCustomActive ? t.accent : t.border)
+    .bg(isCustomActive ? t.selected : t.raised)
+    .when(!canInteract, (b) => b.opacity(0.45))
+    .when(canInteract, (b) =>
+      b
+        .tooltip("Enter a custom answer")
+        .cursor_pointer()
+        .when(!isCustomActive, (oEl) => oEl.hover((s) => s.bg(t.hover)))
+        .on_mouse_down("left", (_e, evCx) => evCx?.stop_propagation?.())
+        .on_click((_e, evCx) => {
+          evCx?.stop_propagation?.();
+          if (!ib.promptSelectionsByAddr) ib.promptSelectionsByAddr = {};
+          if (!ib.promptSelectionsByAddr[item.address]) ib.promptSelectionsByAddr[item.address] = {};
+          const byQ = ib.promptSelectionsByAddr[item.address];
+          const prev = byQ[qi] || {};
+          const nextSel = { ...prev, useCustom: true, customText: prev.customText || "" };
+          if (!sq.multiSelect) delete nextSel.optionIndex;
+          byQ[qi] = nextSel;
+          ib.multiCustomKey = qKey;
+          if (ib.multiCustomInput) {
+            ib.multiCustomInput.set_value(nextSel.customText);
+            ib.multiCustomInput.focus();
+          }
+          evCx.notify();
+        }),
+    )
+    .child(
+      div()
+        .text_size(11)
+        .font_medium()
+        .text_color(isCustomActive ? t.foreground : t.muted)
+        .child(
+          `${sq.multiSelect ? (isCustomActive ? "\u2612 " : "\u2610 ") : ""}${sq.custom_selector || (sqOpts.length + 1)}. Type something...`,
+        ),
+    )
+    .when(isEditingCustom && Boolean(ib.multiCustomInput), (el) =>
+      el.child(
+        div()
+          .id(`inbox-prompt-custom-input-wrap-${item.address}-${qi}`)
+          .w_full()
+          .min_w(0)
+          .h(28)
+          .px(8)
+          .flex()
+          .items_center()
+          .rounded(5)
+          .border_1()
+          .border_color(ib.multiCustomFocused ? t.accent : t.input)
+          .bg(t.background)
+          .on_mouse_down("left", (_e, evCx) => {
+            evCx?.stop_propagation?.();
+            if (!ib.multiCustomFocused && ib.multiCustomInput) ib.multiCustomInput.focus();
+          })
+          .child(
+            Input.new(ib.multiCustomInput)
+              .flex_1()
+              .min_w(0)
+              .text_size(11)
+              .text_color(t.foreground),
+          ),
+      ),
+    )
+    .when(!isEditingCustom && Boolean(qSel?.useCustom) && Boolean(savedCustomText), (el) =>
+      el.child(
+        div()
+          .id(`inbox-prompt-custom-saved-${item.address}-${qi}`)
+          .text_size(10.5)
+          .text_color(t.accent)
+          .child(`Custom: ${savedCustomText}`),
+      ),
+    );
+}
+
 function renderStructuredQuestionBox(view, t, item, sq, qi, addrSelections, structured, canInteract) {
   const ib = view.inbox;
   const sqOpts = Array.isArray(sq.options) ? sq.options : [];
@@ -108,8 +189,10 @@ function renderStructuredQuestionBox(view, t, item, sq, qi, addrSelections, stru
                 b
                   .tooltip(`Select option ${oi + 1}: ${optLabel}`)
                   .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
+                  .when(!isSelected, (oEl) => oEl.hover((s) => s.bg(t.hover)))
+                  .on_mouse_down("left", (_e, evCx) => evCx?.stop_propagation?.())
                   .on_click((_e, evCx) => {
+                    evCx?.stop_propagation?.();
                     if (!ib.promptSelectionsByAddr) ib.promptSelectionsByAddr = {};
                     if (!ib.promptSelectionsByAddr[item.address]) ib.promptSelectionsByAddr[item.address] = {};
                     const byQ = ib.promptSelectionsByAddr[item.address];
@@ -142,79 +225,9 @@ function renderStructuredQuestionBox(view, t, item, sq, qi, addrSelections, stru
           }),
         )
         .child(
-          v_flex()
-            .id(`inbox-prompt-custom-row-${item.address}-${qi}`)
-            .px(8)
-            .py(5)
-            .gap(4)
-            .rounded(6)
-            .border_1()
-            .border_color(isCustomActive ? t.accent : t.border)
-            .bg(isCustomActive ? t.selected : t.raised)
-            .when(!canInteract, (b) => b.opacity(0.45))
-            .when(canInteract, (b) =>
-              b
-                .tooltip("Enter a custom answer")
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover))
-                .on_click((_e, evCx) => {
-                  if (!ib.promptSelectionsByAddr) ib.promptSelectionsByAddr = {};
-                  if (!ib.promptSelectionsByAddr[item.address]) ib.promptSelectionsByAddr[item.address] = {};
-                  const byQ = ib.promptSelectionsByAddr[item.address];
-                  const prev = byQ[qi] || {};
-                  const nextSel = { ...prev, useCustom: true, customText: prev.customText || "" };
-                  if (!sq.multiSelect) delete nextSel.optionIndex;
-                  byQ[qi] = nextSel;
-                  ib.multiCustomKey = qKey;
-                  if (ib.multiCustomInput) {
-                    ib.multiCustomInput.set_value(nextSel.customText);
-                    ib.multiCustomInput.focus();
-                  }
-                  evCx.notify();
-                }),
-            )
-            .child(
-              div()
-                .text_size(11)
-                .font_medium()
-                .text_color(isCustomActive ? t.foreground : t.muted)
-                .child(
-                  `${sq.multiSelect ? (isCustomActive ? "\u2612 " : "\u2610 ") : ""}${sq.custom_selector || (sqOpts.length + 1)}. Type something...`,
-                ),
-            )
-            .when(isEditingCustom && Boolean(ib.multiCustomInput), (el) =>
-              el.child(
-                div()
-                  .id(`inbox-prompt-custom-input-wrap-${item.address}-${qi}`)
-                  .w_full()
-                  .min_w(0)
-                  .h(28)
-                  .px(8)
-                  .flex()
-                  .items_center()
-                  .rounded(5)
-                  .border_1()
-                  .border_color(ib.multiCustomFocused ? t.accent : t.input)
-                  .bg(t.background)
-                  .on_mouse_down("left", (_e, evCx) => evCx.stop_propagation())
-                  .child(
-                    Input.new(ib.multiCustomInput)
-                      .flex_1()
-                      .min_w(0)
-                      .text_size(11)
-                      .text_color(t.foreground),
-                  ),
-              ),
-            )
-            .when(!isEditingCustom && Boolean(qSel?.useCustom) && Boolean(savedCustomText), (el) =>
-              el.child(
-                div()
-                  .id(`inbox-prompt-custom-saved-${item.address}-${qi}`)
-                  .text_size(10.5)
-                  .text_color(t.accent)
-                  .child(`Custom: ${savedCustomText}`),
-              ),
-            ),
+          renderStructuredCustomRow(
+            ib, t, item, sq, qi, sqOpts, qSel, qKey, isEditingCustom, isCustomActive, savedCustomText, canInteract,
+          ),
         ),
     );
 }

@@ -327,6 +327,7 @@ function renderPromptHeader(t, item, { badgeLabel, badgeColor, openBeadDetail, e
               .text_color(t.accent)
               .tooltip(`Open bead ${item.beadId}`)
               .cursor_pointer()
+              .on_mouse_down("left", (_e, evCx) => evCx?.stop_propagation?.())
               .on_click(() => openBeadDetail(item.beadId))
               .child(item.beadId),
           ),
@@ -360,6 +361,10 @@ function renderPromptReplyRow(view, t, item, isBusy, canInteract) {
         .border_1()
         .border_color(ib.promptReplyFocused ? t.accent : t.input)
         .bg(t.background)
+        .on_mouse_down("left", (_e, evCx) => {
+          evCx?.stop_propagation?.();
+          if (!ib.promptReplyFocused && ib.promptReplyInput) ib.promptReplyInput.focus();
+        })
         .child(
           Input.new(ib.promptReplyInput)
             .flex_1()
@@ -426,6 +431,7 @@ function renderPromptOptionsBlock(view, t, item, options, recIdx, canInteract) {
                   .tooltip(`Send option ${idx + 1}: ${opt}`)
                   .cursor_pointer()
                   .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_mouse_down("left", (_e, evCx) => evCx?.stop_propagation?.())
                   .on_click((_e, evCx) =>
                     sendPromptKey(view, evCx, item, String(idx + 1), `Selected prompt option ${idx + 1}: ${opt}`),
                   ),

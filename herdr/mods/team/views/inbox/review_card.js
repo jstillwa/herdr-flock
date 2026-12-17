@@ -370,6 +370,7 @@ function renderSingleReviewBeadCard(view, t, state, connectedMachines, b, shared
               .border_1()
               .border_color(ib.requestChangesFocused ? t.accent : t.input)
               .bg(t.background)
+              .on_mouse_down("left", (_e, evCx) => { evCx?.stop_propagation?.(); if (!ib.requestChangesFocused) ib.requestChangesInput?.focus?.(); })
               .child(Input.new(ib.requestChangesInput).flex_1().min_w(0).text_size(11).text_color(t.foreground)),
           )
           .child(

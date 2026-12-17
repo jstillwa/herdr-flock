@@ -284,6 +284,7 @@ function renderQuestionContextButtons(t, state, q, termCtx, openBeadDetail, ctx)
         px: 7,
         py: 4,
         textSize: 10.5,
+        stopMouseDown: true,
         tooltip: `Peek at recent terminal output from ${label}`,
         onClick: () => run("terminal.peek", { terminal: termCtx.uiAddress }),
       }),
@@ -293,6 +294,7 @@ function renderQuestionContextButtons(t, state, q, termCtx, openBeadDetail, ctx)
         px: 7,
         py: 4,
         textSize: 10.5,
+        stopMouseDown: true,
         tooltip: `Open ${label} in Room`,
         onClick: (_e, evCx) => {
           focusAgentInRoom(termCtx.uiAddress, evCx, {
@@ -309,6 +311,7 @@ function renderQuestionContextButtons(t, state, q, termCtx, openBeadDetail, ctx)
         px: 7,
         py: 4,
         textSize: 10.5,
+        stopMouseDown: true,
         tooltip: `Inspect bead ${q.bead_id} description, comments, and handoffs`,
         onClick: () => openBeadDetail(q.bead_id),
       }),
@@ -321,7 +324,7 @@ function renderQuestionReplyActions(view, t, state, q, chosenSet, isSelected, is
   const ib = view.inbox;
   const ctxBtns = renderQuestionContextButtons(t, state, q, termCtx, openBeadDetail, ctx);
   if (isSelected) {
-    return h_flex()
+    const inputRow = h_flex()
       .gap(6)
       .items_center()
       .child(
@@ -337,6 +340,11 @@ function renderQuestionReplyActions(view, t, state, q, chosenSet, isSelected, is
           .border_1()
           .border_color(ib.replyFocused ? t.accent : t.input)
           .bg(t.background)
+          .on_mouse_down("left", (_e, evCx) => {
+            ib.selectedAttentionKey = `question:${q.id}`;
+            evCx?.stop_propagation?.();
+            if (!ib.replyFocused && ib.replyInput) ib.replyInput.focus();
+          })
           .child(
             Input.new(ib.replyInput)
               .flex_1()
@@ -352,23 +360,32 @@ function renderQuestionReplyActions(view, t, state, q, chosenSet, isSelected, is
           px: 8,
           py: 4,
           textSize: 11,
+          stopMouseDown: true,
           tooltip: "Submit selected option or custom reply to answer this question",
           onClick: (_e, evCx) => submitQuestionAnswer(view, evCx, q),
         }),
-      )
-      .children(ctxBtns);
+      );
+    if (ctxBtns.length === 0) return inputRow;
+    return v_flex()
+      .gap(6)
+      .child(inputRow)
+      .child(h_flex().gap(6).items_center().flex_wrap().children(ctxBtns));
   }
   return h_flex()
     .gap(6)
     .items_center()
+    .flex_wrap()
     .child(
       btn(t, `inbox-q-select-${q.id}`, "Reply...", {
         px: 8,
         py: 4,
         textSize: 11,
+        stopMouseDown: true,
         tooltip: "Open custom reply input for this question",
         onClick: (_e, evCx) => {
+          ib.selectedAttentionKey = `question:${q.id}`;
           selectQuestion(ib, q.id);
+          if (ib.replyInput) ib.replyInput.focus();
           evCx.notify();
         },
       }),
@@ -381,6 +398,7 @@ function renderQuestionReplyActions(view, t, state, q, chosenSet, isSelected, is
           px: 8,
           py: 4,
           textSize: 11,
+          stopMouseDown: true,
           tooltip: "Submit selected option(s) to answer this question",
           onClick: (_e, evCx) => {
             selectQuestion(ib, q.id);
@@ -390,6 +408,69 @@ function renderQuestionReplyActions(view, t, state, q, chosenSet, isSelected, is
       ),
     )
     .when(ctxBtns.length > 0, (inner) => inner.child(div().flex_1()).children(ctxBtns));
+}
+
+function renderQuestionOptionsList(t, ib, q, options, chosenSet) {
+  return v_flex()
+    .gap(5)
+    .children(
+      options.map((opt, idx) => {
+        const selected = chosenSet.has(idx);
+        const isRec = q.recommended === idx;
+        const optText = String(opt);
+        const tipLabel = isRec ? `${optText} (Recommended)` : optText;
+        const indicator = div()
+          .size(10)
+          .flex_none()
+          .rounded(q.multi ? 3 : 99)
+          .border_1()
+          .border_color(selected ? t.accent : t.border)
+          .bg(selected ? t.accent : t.background);
+        return h_flex()
+          .id(`inbox-q-${q.id}-opt-${idx}`)
+          .px(8)
+          .py(5)
+          .gap(7)
+          .items_center()
+          .rounded(6)
+          .border_1()
+          .border_color(selected ? t.accent : t.border)
+          .bg(selected ? t.selected : t.raised)
+          .text_size(11)
+          .when(selected, (oEl) => oEl.font_semibold().text_color(t.foreground))
+          .when(!selected, (oEl) =>
+            oEl
+              .font_medium()
+              .text_color(t.muted)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground)),
+          )
+          .tooltip(`Select option: ${tipLabel}`)
+          .cursor_pointer()
+          .on_mouse_down("left", (_e, evCx) => evCx?.stop_propagation?.())
+          .on_click((_e, evCx) => {
+            evCx?.stop_propagation?.();
+            ib.selectedAttentionKey = `question:${q.id}`;
+            selectQuestionOption(ib, q, idx);
+            evCx.notify();
+          })
+          .child(indicator)
+          .child(div().flex_1().min_w(0).child(optText))
+          .when(isRec, (oEl) =>
+            oEl.child(
+              div()
+                .flex_none()
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .bg(t.done + "18")
+                .text_size(9.5)
+                .font_medium()
+                .text_color(t.done)
+                .child("Recommended"),
+            ),
+          );
+      }),
+    );
 }
 
 function renderSingleQuestionCard(view, t, state, q, openBeadDetail, ctx = null) {
@@ -447,6 +528,7 @@ function renderSingleQuestionCard(view, t, state, q, openBeadDetail, ctx = null)
               .text_color(t.accent)
               .tooltip(`Open bead ${q.bead_id}`)
               .cursor_pointer()
+              .on_mouse_down("left", (_e, evCx) => evCx?.stop_propagation?.())
               .on_click(() => openBeadDetail(q.bead_id))
               .child(q.bead_id),
           ),
@@ -499,39 +581,7 @@ function renderSingleQuestionCard(view, t, state, q, openBeadDetail, ctx = null)
       ),
     )
     .child(div().text_size(12.5).text_color(t.foreground).child(q.question))
-    .when(options.length > 0, (el) =>
-      el.child(
-        h_flex()
-          .flex_wrap()
-          .gap(5)
-          .children(
-            options.map((opt, idx) => {
-              const selected = chosenSet.has(idx);
-              const isRec = q.recommended === idx;
-              const label = isRec ? `${opt} (Recommended)` : String(opt);
-              return div()
-                .id(`inbox-q-${q.id}-opt-${idx}`)
-                .px(8)
-                .py(4)
-                .rounded(6)
-                .border_1()
-                .border_color(selected ? t.accent : (isRec ? t.done : t.border))
-                .bg(selected ? t.selected : t.raised)
-                .text_size(11)
-                .font_medium()
-                .text_color(selected ? t.foreground : (isRec ? t.done : t.muted))
-                .tooltip(`Select option: ${label}`)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .on_click((_e, evCx) => {
-                  selectQuestionOption(ib, q, idx);
-                  evCx.notify();
-                })
-                .child(label);
-            }),
-          ),
-      ),
-    )
+    .when(options.length > 0, (el) => el.child(renderQuestionOptionsList(t, ib, q, options, chosenSet)))
     .child(renderQuestionReplyActions(view, t, state, q, chosenSet, isSelected, isBusy, termCtx, openBeadDetail, ctx));
 }
 
