@@ -4,6 +4,14 @@ import { checking } from "herdr";
 import { makeSleepFn, withTimeout } from "./client_transport.js";
 import { subscribeRevisionEvents } from "./sse_client.js";
 import { bumpDataVersion, reconcilePendingOverlays, spliceBeadIntoState } from "./client_optimistic.js";
+import {
+  applyBeadRefreshResult,
+  computeClientDigest,
+  ensureBeadCache,
+  fetchTieredBeads,
+  recordConfirmedBeadDelete,
+  resetBeadCache,
+} from "./client_beads.js";
 import { recordDiagEvent, recordServiceTransition } from "./diag_log.js";
 
 const HUB_ENTITY_TYPES = [
@@ -39,73 +47,7 @@ function cancelTimer(timer) {
 
 export const teamClientRefreshMethods = {
   computeDigest() {
-    const base = {
-      hubOnline: this.state.hubOnline,
-      bdOnline: this.state.bdOnline,
-      offlineReason: this.state.offlineReason,
-      localMutationSeq: this.localMutationSeq || 0,
-      hubApiVersion: this.state.hubApiVersion,
-      hubVersion: this.state.hubVersion || "",
-      hubGitSha: this.state.hubGitSha || "",
-      hubFeatures: this.state.hubFeatures,
-      localModMeta: this.state.localModMeta ? [this.state.localModMeta.version || "", this.state.localModMeta.git_sha || ""] : null,
-      updatesKey: this.state.updates ? [this.state.updates.checked_at || "", this.state.updates.releases?.[0]?.tag_name || "", this.state.updates.main?.sha || "", this.state.updates.last_error || ""] : null,
-      beads: this.state.beads.map((b) => [
-        b.id,
-        b.status,
-        b.updated_at,
-        (b.labels || []).join(","),
-        b.title || "",
-        b.assignee || "",
-        b.priority ?? "",
-        b.parent || b.parent_id || "",
-        b.issue_type || "",
-      ]),
-      ready: Array.from(this.state.readyIds).sort(),
-      memories: (this.state.memories || []).map((m) => [
-        m?.key || m?.id || m?.name || "",
-        m?.updated_at || "",
-        m?.content ?? m?.value ?? m?.body ?? m?.text ?? "",
-      ]),
-      bdTokenLoaded: this.state.bdTokenLoaded,
-      hubTokenLoaded: this.state.hubTokenLoaded,
-      summaryApiKeyStatus: this.state.summaryApiKeyStatus,
-      identityStatus: this.state.identityStatus,
-      identityError: this.state.identityError,
-      identityOwnMachine: this.state.identityContext?.ownMachine || "",
-      identityAliases: this.state.identityContext
-        ? Object.entries(this.state.identityContext.aliasToMachine || {}).sort()
-        : [],
-      config: this.state.config,
-      bdContext: this.state.bdContext,
-    };
-    if (this.hubEtag) {
-      base.hubEtag = this.hubEtag;
-      return JSON.stringify(base);
-    }
-    return JSON.stringify({
-      ...base,
-      hubEtag: null,
-      hubSettings: this.state.hubSettings,
-      assignments: (this.state.assignments || []).map((a) => [
-        a.bead_id || "",
-        a.owner || "",
-        a.column || "",
-        a.state || "",
-        a.run_id || "",
-        a.terminal || "",
-        a.lease_status || "",
-        a.escalation_stage || "",
-      ]),
-      messageStatuses: this.state.messages.map((m) => [m.id, m.status || "delivered"]),
-      mergeQueue: (this.state.mergeQueue || []).map((q) => [q.id, q.status || "", q.phase || "", q.updated_at || ""]),
-      attentionItems: (this.state.attentionItems || []).map((a) => [a.id || "", a.queued_count || 0]),
-      runEventsHead: [
-        (this.state.runEvents || []).length,
-        this.state.runEvents?.[0]?.id || 0,
-      ],
-      agentFolders: (this.state.agentProfiles || []).map((p) => [p.slug, p.folder || ""]),
-    });
+    return computeClientDigest(this);
   },
 
   async _resolveAgentsFallback(force, myEpoch, overallTimeoutMs, sleepFn) {
@@ -565,15 +507,7 @@ export const teamClientRefreshMethods = {
   async _applyRefreshAllResults(results, { myEpoch, overallTimeoutMs, sleepFn }) {
     const [beadsRes, readyRes, memoriesRes, bdContextRes, snapshotRes] = results;
     const bdErrors = [];
-    if (beadsRes.status === "fulfilled") this.state.beads = beadsRes.value;
-    else bdErrors.push(beadsRes.reason?.message || "beads fetch failed");
-
-    if (readyRes.status === "fulfilled") {
-      const readyItems = Array.isArray(readyRes.value) ? readyRes.value : [];
-      this.state.readyIds = new Set(readyItems.map((i) => i.id).filter(Boolean));
-    } else {
-      bdErrors.push(readyRes.reason?.message || "ready fetch failed");
-    }
+    applyBeadRefreshResult(this, beadsRes, readyRes, bdErrors);
 
     if (memoriesRes.status === "fulfilled") {
       this.state.memories = Array.isArray(memoriesRes.value?.items) ? memoriesRes.value.items : [];
@@ -630,7 +564,8 @@ export const teamClientRefreshMethods = {
       this.refreshEpoch = (this.refreshEpoch || 0) + 1;
       this.inFlight = null;
     }
-    if (!force && this.state.hasSynced && now - this.lastFetchAt < 1000) {
+    const wantsClosed = Boolean(opts?.includeClosed || this._beadCache?.wantClosed);
+    if (!force && !wantsClosed && this.state.hasSynced && now - this.lastFetchAt < 1000) {
       return { changed: false, state: this.snapshot(), epoch: this.refreshEpoch };
     }
     const myEpoch = ++this.refreshEpoch;
@@ -666,11 +601,25 @@ export const teamClientRefreshMethods = {
           this.hubRevision = null;
         }
 
+        const currentBdUrl = this.bdUrl("");
+        const beadCache = ensureBeadCache(this);
+        if (beadCache.bdUrl && beadCache.bdUrl !== currentBdUrl) {
+          resetBeadCache(beadCache, currentBdUrl);
+        }
+
         const refreshIdentity = Boolean(opts?.refreshIdentity);
         const identityMaxAgeMs = Number(opts?.identityMaxAgeMs) >= 0 ? Number(opts.identityMaxAgeMs) : 120000;
+        const beadReqOpts = {
+          ...reqOpts,
+          isStale: () => settled || myEpoch !== this.refreshEpoch || this.bdUrl("") !== currentBdUrl,
+        };
         const tasks = [
-          this.fetchAllBeads(reqOpts),
-          this.fetchAllReadyBeads(reqOpts),
+          fetchTieredBeads(this, {
+            force: Boolean(force),
+            includeClosed: Boolean(opts?.includeClosed),
+            options: beadReqOpts,
+          }),
+          this.fetchAllReadyBeads(beadReqOpts),
           this.bdRequest("GET", "/v0/beads/memories", { opts: reqOpts }),
           this.fetchBdContext(Boolean(force), reqOpts),
           this.fetchSnapshot(reqOpts),
@@ -746,13 +695,14 @@ export const teamClientRefreshMethods = {
     try {
       const fresh = await this.getBeadDetail(beadId, opts);
       if (fresh && fresh.id) {
-        this.spliceBead(fresh, opts);
+        this.spliceBead(fresh, { ...opts, fromRead: true });
       }
       this._recordBdSuccess();
       this._syncConnectivityReason(null, "");
       return fresh;
     } catch (err) {
       if (err?.status === 404) {
+        recordConfirmedBeadDelete(this, beadId);
         this.state.beads = (this.state.beads || []).filter((b) => b?.id !== beadId);
         if (this.state.readyIds instanceof Set) this.state.readyIds.delete(beadId);
         this.localMutationSeq = (this.localMutationSeq || 0) + 1;

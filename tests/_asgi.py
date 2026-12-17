@@ -23,11 +23,12 @@ class SyncASGITransport(httpx.BaseTransport):
                 content=request.read(),
             )
             resp = await self._async_transport.handle_async_request(async_req)
-            body = await resp.aread()
+            raw_chunks = [chunk async for chunk in resp.aiter_raw()]
+            await resp.aclose()
             return httpx.Response(
                 status_code=resp.status_code,
                 headers=resp.headers,
-                content=body,
+                stream=httpx.ByteStream(b"".join(raw_chunks)),
                 extensions=resp.extensions,
             )
 

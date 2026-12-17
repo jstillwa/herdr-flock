@@ -2,6 +2,7 @@
 
 import { checking, shared, setShared, notify, terminals } from "herdr";
 import { recordDiagEvent } from "./diag_log.js";
+import { recordConfirmedBeadWrite } from "./client_beads.js";
 import { SHARED_KEYS } from "./constants.js";
 import { makeSleepOpts } from "./client_transport.js";
 import { normalizeTerminalAddress } from "./views/helpers/identity.js";
@@ -445,10 +446,16 @@ export function spliceBeadIntoState(client, bead, opts = {}) {
   if (!Array.isArray(client.state.beads)) client.state.beads = [];
   const list = client.state.beads;
   const idx = list.findIndex((b) => b?.id === bead.id);
+  let mutated = false;
   if (idx >= 0) {
     list[idx] = bead;
+    mutated = true;
   } else if (opts?.insertIfMissing !== false) {
     list.push(bead);
+    mutated = true;
+  }
+  if (mutated) {
+    recordConfirmedBeadWrite(client, bead, opts);
   }
   if (opts?.column) {
     updateStateForBeadColumn(client.state, bead.id, opts.column);

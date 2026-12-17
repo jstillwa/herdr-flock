@@ -322,7 +322,7 @@ def test_diag_log_paths_resolves_windows_localappdata_drain_log(
 
     monkeypatch.delenv("HERDR_TEAM_STATE_DIR", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(fake_local))
-    monkeypatch.setattr(diag_log.os, "name", "nt")
+    monkeypatch.setattr(diag_log.sys, "platform", "win32")
     monkeypatch.setattr(diag_log.Path, "home", classmethod(lambda cls: fake_home))
 
     # Default state dir has no drain.log -> falls back to %LOCALAPPDATA%\herdr-team\drain.log on Windows

@@ -320,7 +320,7 @@ test("43. refreshAll uses GET /snapshot with ETag/304 Not Modified, surfaces upg
       const u = String(url);
       if (u.includes("/snapshot")) {
         sfCalls.push(init.headers || {});
-        if (init.headers?.["If-None-Match"] === '"rev-42"') {
+        if (init.headers?.["If-None-Match"] === 'W/"rev-42"') {
           return {
             ok: false,
             status: 304,
@@ -348,10 +348,10 @@ test("43. refreshAll uses GET /snapshot with ETag/304 Not Modified, surfaces upg
     };
     const sfR1 = await sfClient.refreshAll(true);
     assert.equal(sfR1.changed, true);
-    assert.equal(sfClient.hubEtag, '"rev-42"');
+    assert.equal(sfClient.hubEtag, 'W/"rev-42"');
     const sfR2 = await sfClient.refreshAll(true);
     assert.equal(sfR2.changed, false);
-    assert.equal(sfCalls[1]["If-None-Match"], '"rev-42"');
+    assert.equal(sfCalls[1]["If-None-Match"], 'W/"rev-42"');
 
     // 10) Path-traversal and invalid slug rejection never calls writeTextFile
     const writeCountBeforeBadSlug = env.writeTextFileCalls.length;

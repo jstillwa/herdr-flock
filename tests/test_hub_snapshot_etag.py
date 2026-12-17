@@ -191,8 +191,9 @@ def test_snapshot_etag_304_monotonic_mutations_and_hub_client(tmp_path: Path) ->
         assert r0.status_code == 200
         etag0 = r0.headers.get("etag")
         assert etag0 is not None
-        assert etag0.startswith('"rev-') and etag0.endswith('"')
+        assert etag0.startswith('W/"rev-') and etag0.endswith('"')
         assert r0.headers.get("cache-control") == "no-cache"
+        assert "Accept-Encoding" in str(r0.headers.get("vary") or "")
         body0 = r0.json()
         assert set(body0.keys()) == expected_keys
         assert body0["api_version"] == 1
@@ -214,12 +215,13 @@ def test_snapshot_etag_304_monotonic_mutations_and_hub_client(tmp_path: Path) ->
         assert body0["hub_machine"] == "dev-host-1"
         assert body0["assignments"] == []
         assert body0["leases"] == []
-        assert etag0 == f'"rev-{body0["revision"]}"'
+        assert etag0 == f'W/"rev-{body0["revision"]}"'
         assert isinstance(body0["settings"], dict)
         assert isinstance(body0["activity"], dict)
 
-        # Conditional 304 for exact, weak, comma-list, and wildcard If-None-Match
-        for header_val in (etag0, f"W/{etag0}", f'"rev-999", {etag0}', "*"):
+        # Conditional 304 for exact weak, strong, comma-list, and wildcard If-None-Match
+        strong_etag0 = f'"rev-{body0["revision"]}"'
+        for header_val in (etag0, strong_etag0, f'"rev-999", {etag0}', "*"):
             r_304 = client.get(
                 "/snapshot",
                 headers={**_auth_headers(), "If-None-Match": header_val},
@@ -227,6 +229,7 @@ def test_snapshot_etag_304_monotonic_mutations_and_hub_client(tmp_path: Path) ->
             assert r_304.status_code == 304
             assert r_304.content == b""
             assert r_304.headers.get("etag") == etag0
+            assert "Accept-Encoding" in str(r_304.headers.get("vary") or "")
 
         prev_rev = body0["revision"]
         prev_etag = etag0
@@ -241,7 +244,7 @@ def test_snapshot_etag_304_monotonic_mutations_and_hub_client(tmp_path: Path) ->
             new_etag = resp.headers.get("etag")
             data = resp.json()
             assert data["revision"] > prev_rev
-            assert new_etag == f'"rev-{data["revision"]}"'
+            assert new_etag == f'W/"rev-{data["revision"]}"'
             prev_rev = data["revision"]
             prev_etag = new_etag
             return data
@@ -560,7 +563,7 @@ def test_snapshot_revision_monotonic_across_restarts_and_high_write_volume(tmp_p
         assert r1.status_code == 200
         rev1 = r1.json()["revision"]
         etag1 = r1.headers["etag"]
-        assert etag1 == f'"rev-{rev1}"'
+        assert etag1 == f'W/"rev-{rev1}"'
 
         # Simulate >1000 writes within the same restart window to exercise 500-write high-water persistence
         store1: HubStore = app1.state.store
@@ -597,7 +600,7 @@ def test_snapshot_revision_monotonic_across_restarts_and_high_write_volume(tmp_p
         rev2 = r2.json()["revision"]
         etag2 = r2.headers["etag"]
         assert rev2 > rev_after_writes
-        assert etag2 == f'"rev-{rev2}"'
+        assert etag2 == f'W/"rev-{rev2}"'
         assert etag2 != etag_after_writes
 
 

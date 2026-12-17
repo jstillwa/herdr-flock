@@ -7,6 +7,7 @@ import logging
 import logging.handlers
 import os
 import re
+import sys
 import threading
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -39,6 +40,10 @@ _SECRET_KV_RE = re.compile(
 _CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _RELATIVE_SINCE_RE = re.compile(r"^(\d+)\s*([smhd])$", re.IGNORECASE)
 _DRAIN_NONZERO_FAIL_RE = re.compile(r"\b(?:failed|errors)=[1-9]\d*\b")
+_DRAIN_ISO_PREFIX_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+(?:(DEBUG|INFO|WARN|WARNING|ERROR)\s+)?(.*)$"
+)
+_DRAIN_TAIL_MAX_BYTES = 256 * 1024
 _CLI_LOG_LOCK = threading.Lock()
 
 
@@ -53,24 +58,32 @@ def default_state_dir(home_dir: Path | str | None = None) -> Path:
 
 def _default_drain_log_path(base: Path, *, explicit_state_dir: bool) -> Path:
     primary = base / "drain.log"
-    if explicit_state_dir or primary.is_file():
+    if explicit_state_dir or primary.is_file() or primary.with_name("drain.log.jsonl").is_file():
         return primary
-    if os.name == "nt":
+    if sys.platform == "win32":
         local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
         if local_app_data:
             return Path(local_app_data) / "herdr-team" / "drain.log"
     return primary
 
 
-def diag_log_paths(state_dir: Path | str | None = None) -> dict[str, Path]:
-    """Return canonical diagnostic log file paths keyed by source."""
+def drain_log_paths(state_dir: Path | str | None = None) -> tuple[Path, Path]:
+    """Return ``(drain_text_log_path, drain_jsonl_log_path)`` in the same canonical directory."""
     explicit = state_dir is not None or bool(os.environ.get("HERDR_TEAM_STATE_DIR", "").strip())
     base = Path(state_dir).expanduser() if state_dir is not None else default_state_dir()
+    text_path = _default_drain_log_path(base, explicit_state_dir=explicit)
+    return text_path, text_path.with_name("drain.log.jsonl")
+
+
+def diag_log_paths(state_dir: Path | str | None = None) -> dict[str, Path]:
+    """Return canonical diagnostic log file paths keyed by source."""
+    base = Path(state_dir).expanduser() if state_dir is not None else default_state_dir()
+    drain_text, _ = drain_log_paths(state_dir)
     return {
         "hub": base / "hub.log.jsonl",
         "client": base / "client.log.jsonl",
         "cli": base / "cli.log.jsonl",
-        "drain": _default_drain_log_path(base, explicit_state_dir=explicit),
+        "drain": drain_text,
     }
 
 
@@ -352,40 +365,124 @@ def _read_jsonl_file_entries(path: Path, *, default_source: str, max_files: int 
     return entries
 
 
-def _read_drain_log_entries(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
-    try:
-        mtime = (
-            datetime.fromtimestamp(path.stat().st_mtime, tz=UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
-        )
-        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-    out: list[dict[str, Any]] = []
-    for raw_line in raw_lines[-500:]:
-        line = raw_line.strip()
-        if not line:
+def _read_tail_lines(path: Path, *, max_bytes: int = _DRAIN_TAIL_MAX_BYTES) -> list[str]:
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        if size > max_bytes:
+            fh.seek(size - max_bytes)
+            raw = fh.read()
+            nl = raw.find(b"\n")
+            if nl >= 0:
+                raw = raw[nl + 1 :]
+        else:
+            raw = fh.read()
+    text = raw.decode("utf-8", errors="replace").lstrip("\ufeff")
+    return text.splitlines()
+
+
+def _group_drain_raw_lines(raw_lines: list[str]) -> list[str]:
+    grouped: list[str] = []
+    for raw_line in raw_lines:
+        if not raw_line.strip():
             continue
-        lower = line.lower()
-        is_timeout = "timed out" in lower or "timeout" in lower
-        is_err = (
-            is_timeout
-            or "drain tick error" in lower
-            or "error:" in lower
-            or "traceback" in lower
-            or bool(_DRAIN_NONZERO_FAIL_RE.search(lower))
-        )
-        out.append(
-            {
-                "ts": mtime,
-                "source": "drain",
-                "level": "error" if is_err else "info",
-                "event": "drain_timeout" if is_timeout else ("drain_error" if is_err else "drain_tick"),
-                "detail": sanitize_diag_text(line),
-            }
-        )
-    return out
+        is_indented = raw_line[:1] in (" ", "\t")
+        if is_indented and grouped:
+            grouped[-1] = f"{grouped[-1]} | {raw_line.strip()}"
+        else:
+            grouped.append(raw_line.strip())
+    return grouped
+
+
+def _parse_drain_text_line(line: str, fallback_ts: str) -> dict[str, Any]:
+    match = _DRAIN_ISO_PREFIX_RE.match(line)
+    if match:
+        ts = match.group(1)
+        explicit_lvl = match.group(2)
+        body = match.group(3).strip()
+        is_fanout = explicit_lvl is not None
+    else:
+        ts = fallback_ts
+        explicit_lvl = None
+        body = line
+        is_fanout = False
+
+    lower = body.lower()
+    is_timeout = "timed out" in lower or "timeout" in lower
+    is_err = (
+        (explicit_lvl is not None and normalize_diag_level(explicit_lvl) == "error")
+        or is_timeout
+        or "drain tick error" in lower
+        or "error:" in lower
+        or "traceback" in lower
+        or bool(_DRAIN_NONZERO_FAIL_RE.search(lower))
+    )
+    level = normalize_diag_level(explicit_lvl) if explicit_lvl else ("error" if is_err else "info")
+    if "recovered" in lower and level == "info":
+        event = "drain_recovered"
+    elif is_timeout:
+        event = "drain_timeout"
+    elif is_err:
+        event = "drain_error"
+    else:
+        event = "drain_tick"
+    return {
+        "ts": ts,
+        "source": "drain",
+        "level": level,
+        "event": event,
+        "detail": sanitize_diag_text(body),
+        "_fanout": is_fanout,
+    }
+
+
+def _read_drain_log_entries(path: Path) -> list[dict[str, Any]]:
+    jsonl_path = path.with_name("drain.log.jsonl")
+    jsonl_entries = _read_jsonl_file_entries(jsonl_path, default_source="drain") if jsonl_path.is_file() else []
+    min_jsonl_dt: datetime | None = None
+    for item in jsonl_entries:
+        raw_ts = str(item.get("ts") or "").strip()
+        if raw_ts:
+            try:
+                dt = parse_iso(raw_ts)
+                if min_jsonl_dt is None or dt < min_jsonl_dt:
+                    min_jsonl_dt = dt
+            except ValueError:
+                pass
+
+    text_entries: list[dict[str, Any]] = []
+    if path.is_file():
+        try:
+            mtime = (
+                datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+                .isoformat(timespec="seconds")
+                .replace("+00:00", "Z")
+            )
+            grouped = _group_drain_raw_lines(_read_tail_lines(path))
+        except OSError:
+            grouped = []
+            mtime = ""
+        for logical in grouped[-500:]:
+            rec = _parse_drain_text_line(logical, mtime)
+            is_fanout = bool(rec.pop("_fanout", False))
+            if is_fanout and min_jsonl_dt is not None:
+                try:
+                    if parse_iso(str(rec["ts"])) >= min_jsonl_dt:
+                        continue
+                except ValueError:
+                    pass
+            text_entries.append(rec)
+
+    return [*text_entries, *jsonl_entries]
+
+
+def _entry_sort_key(item: dict[str, Any]) -> tuple[int, float, str]:
+    raw_ts = str(item.get("ts") or "").strip()
+    if raw_ts:
+        try:
+            return (1, parse_iso(raw_ts).timestamp(), raw_ts)
+        except ValueError:
+            pass
+    return (0, 0.0, raw_ts)
 
 
 def read_diag_logs(
@@ -436,7 +533,7 @@ def read_diag_logs(
                 continue
         filtered.append(entry)
 
-    filtered.sort(key=lambda item: str(item.get("ts") or ""))
+    filtered.sort(key=_entry_sort_key)
     if limit > 0 and len(filtered) > limit:
         return filtered[-limit:]
     return filtered
@@ -526,6 +623,7 @@ __all__ = [
     "build_diag_record",
     "default_state_dir",
     "diag_log_paths",
+    "drain_log_paths",
     "log_subprocess_timeout",
     "normalize_diag_level",
     "parse_since_arg",

@@ -591,7 +591,7 @@ team upgrade [--client] [--server] [--all] [--channel {releases,main}] [--ref TA
 
 ### `team logs`
 
-Inspect, filter, summarize, or clear local structured JSONL diagnostic logs across the Desktop mod (`client.log.jsonl`), `team-hub` (`hub.log.jsonl`), `team` CLI (`cli.log.jsonl`), and local drain service (`drain.log`) under `~/.local/state/herdr-team/`. All log entries are local-only (no external telemetry) and scrub Bearer tokens, secrets, and URL query strings.
+Inspect, filter, summarize, or clear local structured JSONL diagnostic logs across the Desktop mod (`client.log.jsonl`), `team-hub` (`hub.log.jsonl`), `team` CLI (`cli.log.jsonl`), and local drain service (`drain.log.jsonl` + `drain.log`) under `~/.local/state/herdr-team/`. All log entries are local-only (no external telemetry) and scrub Bearer tokens, secrets, and URL query strings.
 
 ```text
 team logs [--source {all,client,hub,cli,drain}] [--level {debug,info,warn,error}] [--since DURATION_OR_ISO] [--event SUBSTR] [--grep SUBSTR] [--limit N] [--summary] [--paths] [--clear] [--state-dir DIR] [--json]

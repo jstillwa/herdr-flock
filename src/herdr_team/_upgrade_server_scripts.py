@@ -427,48 +427,180 @@ if imp.returncode != 0:
     shutil.rmtree(staged_new, ignore_errors=True)
     fail({"error": "cold_import_failed", "detail": imp.stderr.strip(), "rolled_back": False})
 
+def read_schema_version(db_file):
+    if not db_file.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(str(db_file))
+        try:
+            row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+            return int(row[0]) if row and row[0] is not None else None
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+def restore_sqlite_backup(db_file, bak_path_str):
+    if not bak_path_str:
+        return False
+    bak_file = pathlib.Path(bak_path_str)
+    if not bak_file.is_file():
+        return False
+    for suffix in ("-wal", "-shm"):
+        side = pathlib.Path(f"{db_file}{suffix}")
+        if side.exists():
+            try:
+                side.unlink()
+            except OSError:
+                pass
+    tmp = db_file.parent / f".{db_file.name}.restore-{stamp}"
+    shutil.copy2(str(bak_file), str(tmp))
+    os.replace(str(tmp), str(db_file))
+    try:
+        os.chmod(db_file, 0o600)
+    except OSError:
+        pass
+    return True
+
+def verify_provenance(py_exe, target_live):
+    if not py_exe.is_file():
+        return False, f"python missing: {py_exe}"
+    chk = run_sys(
+        [
+            str(py_exe),
+            "-c",
+            "import importlib.metadata as m, pathlib, sys, herdr_team; "
+            "exp=(pathlib.Path(sys.argv[1]).resolve()/'src'/'herdr_team').resolve(); "
+            "act=pathlib.Path(herdr_team.__file__).resolve().parent; "
+            "dv=m.version('herdr-team'); "
+            "sys.exit(0 if (act==exp and dv==herdr_team.__version__) else 1)",
+            str(target_live),
+        ],
+        timeout=30,
+    )
+    return chk.returncode == 0, (chk.stderr.strip() or chk.stdout.strip())
+
+def run_uv_editable(target_live, *, offline_first=False):
+    if offline_first:
+        p = run_sys(
+            ["uv", "tool", "install", "--editable", "--force", "--reinstall-package", "herdr-team", "--offline", str(target_live)],
+            timeout=120,
+        )
+        if p.returncode == 0:
+            return p
+    return run_sys(
+        ["uv", "tool", "install", "--editable", "--force", "--reinstall-package", "herdr-team", str(target_live)],
+        timeout=120,
+    )
+
 bak = backup_sqlite(db_path, stamp)
+schema_before = read_schema_version(db_path)
+service_stopped = False
 moved_live = False
+new_installed = False
+uv_modified = False
+uv_py = home / ".local/share/uv/tools/herdr-team/bin/python"
+
+def recover_and_fail(err_code, detail="", include_journal=False):
+    if mode in ("systemd_uv", "systemd_src"):
+        run_sys(["systemctl", "--user", "stop", "--", unit], timeout=30)
+    if new_installed and live_dir.exists():
+        try:
+            os.rename(live_dir, live_dir.parent / f"{live_dir.name}.failed-{stamp}")
+        except OSError:
+            pass
+    restored_src = False
+    if moved_live and prev_dir.exists() and not live_dir.exists():
+        try:
+            os.rename(prev_dir, live_dir)
+            restored_src = True
+        except OSError:
+            restored_src = False
+    db_restored = False
+    schema_after = read_schema_version(db_path)
+    if schema_before is not None and schema_after is not None and schema_after != schema_before and bak:
+        try:
+            db_restored = restore_sqlite_backup(db_path, bak)
+        except Exception:
+            db_restored = False
+    uv_rb_ok = True
+    if mode == "systemd_uv" and restored_src and uv_modified:
+        uv_rb = run_uv_editable(live_dir, offline_first=True)
+        uv_rb_ok = uv_rb.returncode == 0
+    rb_restart_ok = False
+    rb_healthz_ok = False
+    rb_prov_ok = True
+    if service_stopped and (restored_src or not moved_live) and uv_rb_ok:
+        rb = run_sys(["systemctl", "--user", "restart", "--", unit], timeout=30)
+        rb_restart_ok = rb.returncode == 0
+        if rb_restart_ok:
+            rb_healthz_ok = poll_healthz(30.0)
+        if mode == "systemd_uv" and restored_src:
+            rb_prov_ok, _ = verify_provenance(uv_py, live_dir)
+    rollback_ok = bool((restored_src or not moved_live) and uv_rb_ok and (not service_stopped or (rb_restart_ok and rb_healthz_ok and rb_prov_ok)))
+    payload = {
+        "error": err_code,
+        "detail": detail,
+        "rolled_back": rollback_ok,
+        "rollback": {
+            "ok": rollback_ok,
+            "restored": str(prev_dir) if restored_src else "",
+            "db_restored": db_restored,
+            "uv_ok": uv_rb_ok,
+            "restarted": rb_restart_ok,
+            "healthz_ok": rb_healthz_ok,
+            "provenance_ok": rb_prov_ok,
+        },
+        "backed_up_db": bak,
+    }
+    if include_journal:
+        j = run_sys(["journalctl", "--user", "-u", unit, "-n", "30", "--no-pager"], timeout=15)
+        payload["journal"] = j.stdout.strip()
+    fail(payload)
+
+if mode in ("systemd_uv", "systemd_src"):
+    stp = run_sys(["systemctl", "--user", "stop", "--", unit], timeout=30)
+    if stp.returncode != 0:
+        shutil.rmtree(staged_new, ignore_errors=True)
+        fail({"error": "stop_failed", "detail": stp.stderr.strip(), "rolled_back": False, "backed_up_db": bak})
+    service_stopped = True
+
 try:
     if live_dir.exists():
         os.rename(live_dir, prev_dir)
         moved_live = True
     os.rename(staged_new, live_dir)
+    new_installed = True
 except OSError as exc:
-    if moved_live and prev_dir.exists() and not live_dir.exists():
-        os.rename(prev_dir, live_dir)
     shutil.rmtree(staged_new, ignore_errors=True)
-    fail({"error": "swap_failed", "detail": str(exc), "rolled_back": moved_live, "backed_up_db": bak})
+    recover_and_fail("swap_failed", str(exc))
 
 if mode == "systemd_uv":
-    uv_p = run_sys(["uv", "tool", "install", "--force", str(live_dir)], timeout=120)
+    uv_modified = True
+    uv_p = run_uv_editable(live_dir, offline_first=False)
     if uv_p.returncode != 0:
-        os.rename(live_dir, live_dir.parent / f"{live_dir.name}.failed-{stamp}")
-        if moved_live and prev_dir.exists():
-            os.rename(prev_dir, live_dir)
-            run_sys(["uv", "tool", "install", "--force", str(live_dir)], timeout=120)
-        fail({"error": "uv_install_failed", "detail": uv_p.stderr.strip(), "rolled_back": True, "backed_up_db": bak})
+        recover_and_fail("uv_install_failed", uv_p.stderr.strip())
+    prov_ok, prov_detail = verify_provenance(uv_py, live_dir)
+    if not prov_ok:
+        recover_and_fail("provenance_failed", prov_detail)
 
 rst = run_sys(["systemctl", "--user", "restart", "--", unit], timeout=30)
 if rst.returncode != 0 or not poll_healthz(30.0):
-    os.rename(live_dir, live_dir.parent / f"{live_dir.name}.failed-{stamp}")
-    if moved_live and prev_dir.exists():
-        os.rename(prev_dir, live_dir)
-        if mode == "systemd_uv":
-            run_sys(["uv", "tool", "install", "--force", str(live_dir)], timeout=120)
-    rb = run_sys(["systemctl", "--user", "restart", "--", unit], timeout=30)
-    j = run_sys(["journalctl", "--user", "-u", unit, "-n", "30", "--no-pager"], timeout=15)
-    fail({
-        "error": "healthz_failed" if rst.returncode == 0 else "restart_failed",
-        "rolled_back": True,
-        "rollback": {"ok": rb.returncode == 0, "restored": str(prev_dir)},
-        "backed_up_db": bak,
-        "journal": j.stdout.strip(),
-    })
+    recover_and_fail("healthz_failed" if rst.returncode == 0 else "restart_failed", rst.stderr.strip(), include_journal=True)
 
-prevs = sorted((p for p in live_dir.parent.iterdir() if p.is_dir() and p.name.startswith(f"{live_dir.name}.prev")), key=lambda p: p.name, reverse=True)
-for stale in prevs[3:]:
-    shutil.rmtree(stale, ignore_errors=True)
+if mode == "systemd_uv":
+    prov_ok, prov_detail = verify_provenance(uv_py, live_dir)
+    if not prov_ok:
+        recover_and_fail("provenance_failed", prov_detail, include_journal=True)
+
+for prefix in (f"{live_dir.name}.prev", f"{live_dir.name}.failed"):
+    stale_dirs = sorted(
+        (p for p in live_dir.parent.iterdir() if p.is_dir() and p.name.startswith(prefix)),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    for stale in stale_dirs[3:]:
+        shutil.rmtree(stale, ignore_errors=True)
 print(json.dumps({
     "ok": True,
     "layout": mode,

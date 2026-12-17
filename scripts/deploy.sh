@@ -50,7 +50,9 @@ git_auth() {
 cd "$REPO_ROOT"
 [[ "$(git branch --show-current)" == "main" ]] || { echo "error: deploy from main" >&2; exit 2; }
 [[ -z "$(git status --porcelain --untracked-files=no)" ]] || { echo "error: tracked changes are uncommitted" >&2; exit 2; }
-SHA=$(git rev-parse --short HEAD)
+git cat-file -e HEAD:LICENSE 2>/dev/null || { echo "error: LICENSE missing from HEAD" >&2; exit 2; }
+FULL_SHA=$(git rev-parse HEAD)
+SHA="${FULL_SHA:0:7}"
 say "deploying main $SHA"
 
 if [[ $SKIP_PUSH == 0 ]]; then
@@ -61,16 +63,48 @@ fi
 if [[ $SKIP_HUB == 0 ]]; then
   say "hub host $HUB_MACHINE: stage source, cold-import, back up DB, swap + restart (auto rollback)"
   if [[ $DRY == 0 ]]; then
-    git archive HEAD src pyproject.toml uv.lock README.md | base64 \
+    git archive "$FULL_SHA" src pyproject.toml uv.lock README.md LICENSE | base64 \
       | hc exec --on "$HUB_MACHINE" -i -- bash -c '
-          set -e; N="$HOME/.local/share/herdr-team-src.new"; rm -rf "$N"; mkdir -p "$N"
+          set -euo pipefail
+          STAGE_SHA="$1"
+          N="$HOME/.local/share/herdr-team-src.new"
+          rm -rf "$N"; mkdir -p "$N"
           base64 -d | tar -x -C "$N"
-          cd "$N" && PYTHONPATH=src "$HOME/.local/share/uv/tools/herdr-team/bin/python" \
-            -c "import herdr_team.hub_server, herdr_team.cli" && echo "cold import ok"'
-    hc exec --on "$HUB_MACHINE" -- bash -c '
-      D="$HOME/.local/state/herdr-team"; F="$D/backups/hub.db.pre-deploy.$(date -u +%Y%m%dT%H%M%SZ)"
-      mkdir -p "$D/backups"; sqlite3 "$D/hub.db" ".backup $F"; chmod 600 "$F"; echo "backup $F"'
-    hc exec --on "$HUB_MACHINE" -i --timeout 180 -- bash -s "$HUB_URL" < "$SCRIPT_DIR/deploy_hub_swap.sh"
+          UV_PY="$HOME/.local/share/uv/tools/herdr-team/bin/python"
+          if [[ -x "$UV_PY" ]]; then
+            PKG_VER=$(cd "$N" && PYTHONPATH=src "$UV_PY" -c "import herdr_team, herdr_team.hub_server, herdr_team.cli; print(herdr_team.__version__)")
+            echo "cold import ok (version $PKG_VER)"
+          else
+            PKG_VER=$(cd "$N" && PYTHONPATH=src python3 -c "import herdr_team; print(herdr_team.__version__)")
+            echo "cold import skipped (uv tool venv missing; version $PKG_VER)"
+          fi
+          python3 - "$N" "$PKG_VER" "$STAGE_SHA" <<"PYMETA"
+import json, pathlib, sys
+from datetime import UTC, datetime
+dest, ver, sha = pathlib.Path(sys.argv[1]), sys.argv[2].strip(), sys.argv[3].strip()
+meta = {
+    "version": ver,
+    "git_sha": sha,
+    "channel": "main",
+    "tag": "",
+    "source": "deploy.sh",
+    "installed_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+}
+tmp = dest / ".install-meta.json.tmp"
+tmp.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+tmp.replace(dest / "install-meta.json")
+PYMETA
+        ' _ "$FULL_SHA"
+    BACKUP_FILE=$(hc exec --on "$HUB_MACHINE" -- bash -c '
+      set -euo pipefail
+      D="$HOME/.local/state/herdr-team"
+      F="$D/backups/hub.db.pre-deploy.$(date -u +%Y%m%dT%H%M%SZ)"
+      mkdir -p "$D/backups"
+      sqlite3 "$D/hub.db" ".backup $F"
+      chmod 600 "$F"
+      printf "%s\n" "$F"' | tail -n 1 | tr -d '\r')
+    echo "backup $BACKUP_FILE"
+    hc exec --on "$HUB_MACHINE" -i --timeout 180 -- bash -s "$HUB_URL" "$FULL_SHA" "$BACKUP_FILE" < "$SCRIPT_DIR/deploy_hub_swap.sh"
   fi
   if [[ -n "$HUB_CHECKOUT" ]]; then
     say "hub host checkout $HUB_CHECKOUT: fast-forward (skips when dirty)"

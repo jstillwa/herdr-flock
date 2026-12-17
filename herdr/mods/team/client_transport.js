@@ -319,7 +319,7 @@ export async function fetchSnapshot(url, token, etag, options = {}, activeSleep 
       etag: respEtag || etag,
     };
   }
-  const nextEtag = respEtag || (data?.revision != null ? `"rev-${data.revision}"` : null);
+  const nextEtag = respEtag || (data?.revision != null ? `W/"rev-${data.revision}"` : null);
   return {
     notModified: false,
     etag: nextEtag,

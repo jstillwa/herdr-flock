@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 import httpx
 
+from herdr_team._hub_client_base import _STALE_SOCKET_RETRY_ERRORS, DEFAULT_HTTPX_LIMITS
 from herdr_team.core.errors import BeadsError
 from herdr_team.teams import validate_project_slug
 
@@ -50,6 +51,7 @@ class BeadsHttpClient:
         timeout: float = 15.0,
         project_id: str | None = None,
         transport: httpx.BaseTransport | None = None,
+        limits: httpx.Limits | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.actor = actor
@@ -58,12 +60,15 @@ class BeadsHttpClient:
             headers["Authorization"] = f"Bearer {token}"
         if project_id:
             headers["Bd-Project-Id"] = project_id
-        self._client = httpx.Client(
-            base_url=self.base_url,
-            headers=headers,
-            timeout=timeout,
-            transport=transport,
-        )
+        client_kwargs: dict[str, Any] = {
+            "base_url": self.base_url,
+            "headers": headers,
+            "timeout": timeout,
+            "transport": transport,
+        }
+        if transport is None:
+            client_kwargs["limits"] = limits or DEFAULT_HTTPX_LIMITS
+        self._client = httpx.Client(**client_kwargs)
 
     def close(self) -> None:
         self._client.close()
@@ -82,14 +87,24 @@ class BeadsHttpClient:
         params: dict[str, Any] | list[tuple[str, str]] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> Any:
+        max_attempts = 2 if method.upper() == "GET" else 1
+        resp: httpx.Response | None = None
         try:
-            resp = self._client.request(method, path, params=params, json=json_body)
+            for attempt in range(max_attempts):
+                try:
+                    resp = self._client.request(method, path, params=params, json=json_body)
+                    break
+                except _STALE_SOCKET_RETRY_ERRORS:
+                    if attempt + 1 < max_attempts:
+                        continue
+                    raise
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise BeadsError(
                 0,
                 str(exc) or exc.__class__.__name__,
                 code="transport_error",
             ) from exc
+        assert resp is not None
         if resp.status_code >= 400:
             payload: Any = None
             code = "http_error"
@@ -481,3 +496,41 @@ class BeadsHttpClient:
         params: list[tuple[str, str]] = [("issue_id", str(b)) for b in ids]
         data = self._request("GET", "/v0/beads/dependencies/blocking", params=params)
         return list(data.get("items") or []) if isinstance(data, dict) else []
+
+
+def list_issues_snapshot_compat(
+    bd_client: Any,
+    *,
+    use_legacy: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch all issues for hub snapshots using limit=1000&brief=True with 400/422 legacy fallback."""
+    if use_legacy:
+        raw = bd_client.list_issues(all_issues=True, limit=100)
+        return list(raw or []), True
+    try:
+        raw = bd_client.list_issues(all_issues=True, limit=1000, brief=True)
+        return list(raw or []), False
+    except BeadsError as exc:
+        if exc.status_code not in (400, 422):
+            raise
+        raw = bd_client.list_issues(all_issues=True, limit=100)
+        return list(raw or []), True
+
+
+def list_ready_snapshot_compat(
+    bd_client: Any,
+    *,
+    use_legacy: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch ready issues for hub snapshots using limit=1000&brief=True with 400/422 legacy fallback."""
+    if use_legacy:
+        raw = bd_client.list_ready(limit=100)
+        return list(raw or []), True
+    try:
+        raw = bd_client.list_ready(limit=1000, brief=True)
+        return list(raw or []), False
+    except BeadsError as exc:
+        if exc.status_code not in (400, 422):
+            raise
+        raw = bd_client.list_ready(limit=100)
+        return list(raw or []), True

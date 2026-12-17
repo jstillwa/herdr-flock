@@ -19,6 +19,15 @@ from herdr_team.config import RUNTIME_SETTINGS_SCHEMA, BoolSettingSpec, JsonObje
 from herdr_team.core import HUB_API_VERSION
 from herdr_team.core.time import _utc_iso
 from herdr_team.herdr import compute_effective_permissions_for_run
+from herdr_team.hub._bd_snapshot import (
+    compute_bd_digest,
+)
+from herdr_team.hub._bd_snapshot import (
+    fetch_bd_snapshot_raw as _fetch_bd_snapshot_raw,
+)
+from herdr_team.hub._bd_snapshot import (
+    sync_bd_snapshot_and_revision as _sync_bd_snapshot_and_revision,
+)
 from herdr_team.hub._roster_watch import RosterWatcher
 from herdr_team.hub.roster_loader import (
     _AgentEntry,
@@ -133,6 +142,18 @@ class HubContext:
     _last_bd_snapshot_at: float = field(default=0.0, init=False, repr=False)
     _has_bd_snapshot: bool = field(default=False, init=False, repr=False)
     _last_bd_digest: str | None = field(default=None, init=False, repr=False)
+    _bd_sync_meta: dict[str, Any] = field(
+        default_factory=lambda: {
+            "fetch_gen": 0,
+            "committed_gen": 0,
+            "issues_legacy_until": 0.0,
+            "ready_legacy_until": 0.0,
+        },
+        init=False,
+        repr=False,
+    )
+    _snapshot_gz_cache: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    _snapshot_gz_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _last_identity_refresh_at: float = field(default=0.0, init=False, repr=False)
     _last_identity_runner: Any = field(default=None, init=False, repr=False)
     _agent_cache: _FileCache[_AgentEntry] = field(default_factory=dict)
@@ -519,79 +540,35 @@ class HubContext:
         """Return True when any filesystem roster directory is configured for watching."""
         return self._roster_watcher is not None and self._roster_watcher._backend != "none"
 
+    def fetch_bd_snapshot_raw(self, force: bool = False) -> tuple[list[dict[str, Any]], set[str], bool, int]:
+        """Fetch (beads, ready_ids, ok, fetch_gen) outside locks without publishing freshness early."""
+        return _fetch_bd_snapshot_raw(self, force=force)
+
     def fetch_bd_snapshot_data(self, force: bool = False) -> tuple[list[dict[str, Any]], set[str], bool]:
-        """Fetch (beads, ready_ids, ok) from bd_client outside locks, using TTL cache and fallback on error."""
-        bd = self.bd_client
-        if bd is None or not callable(getattr(bd, "list_issues", None)):
-            return [], set(), False
-        if not force and self.has_fresh_bd_snapshot():
+        """Fetch (beads, ready_ids, ok) from bd_client outside locks, updating TTL cache atomically."""
+        beads, ready_ids, ok, fetch_gen = self.fetch_bd_snapshot_raw(force=force)
+        if ok:
             with self.activity_lock:
-                cached_beads, cached_ready = self._last_bd_snapshot
-                return [dict(b) for b in cached_beads], set(cached_ready), False
-        try:
-            issues = bd.list_issues(all_issues=True, limit=100)
-            beads = [dict(b) for b in (issues or []) if isinstance(b, Mapping)]
-            ready_ids: set[str] = set()
-            if callable(getattr(bd, "list_ready", None)):
-                ready_items = bd.list_ready(limit=100)
-                ready_ids = {
-                    str(r.get("id") or "").strip()
-                    for r in (ready_items or [])
-                    if isinstance(r, Mapping) and str(r.get("id") or "").strip()
-                }
-            with self.activity_lock:
-                self._last_bd_snapshot = ([dict(b) for b in beads], set(ready_ids))
-                self._last_bd_snapshot_at = time.monotonic()
-                self._has_bd_snapshot = True
-            return beads, ready_ids, True
-        except Exception as exc:
-            logger.warning(
-                "Snapshot bd_client fetch failed: %s",
-                exc,
-                extra={
-                    "diag": {
-                        "event": "bd_snapshot_error",
-                        "target": "bd-serve",
-                        "error": type(exc).__name__,
-                        "detail": str(exc),
-                    }
-                },
-            )
-            with self.activity_lock:
-                cached_beads, cached_ready = self._last_bd_snapshot
-                return [dict(b) for b in cached_beads], set(cached_ready), False
+                if fetch_gen >= int(self._bd_sync_meta.get("committed_gen", 0)):
+                    self._last_bd_snapshot = ([dict(b) for b in beads], set(ready_ids))
+                    self._last_bd_snapshot_at = time.monotonic()
+                    self._has_bd_snapshot = True
+                    self._bd_sync_meta["committed_gen"] = fetch_gen
+        return beads, ready_ids, ok
 
     @staticmethod
     def _compute_bd_digest(beads: list[dict[str, Any]], ready_ids: set[str]) -> str:
-        bead_sig = [
-            [
-                str(b.get("id") or ""),
-                str(b.get("status") or ""),
-                str(b.get("assignee") or ""),
-                sorted(str(x) for x in (b.get("labels") or ())),
-                str(b.get("parent_id") or b.get("parent") or ""),
-            ]
-            for b in sorted(beads, key=lambda x: str(x.get("id") or ""))
-        ]
-        return json.dumps([bead_sig, sorted(ready_ids)], separators=(",", ":"))
+        return compute_bd_digest(beads, ready_ids)
 
     def sync_bd_snapshot_and_revision(
         self,
         beads: list[dict[str, Any]],
         ready_ids: set[str],
+        *,
+        fetch_gen: int | None = None,
     ) -> bool:
-        """Update cached bd snapshot and bump store revision when bd assignment inputs change."""
-        digest = self._compute_bd_digest(beads, ready_ids)
-        self._last_bd_snapshot = ([dict(b) for b in beads], set(ready_ids))
-        self._last_bd_snapshot_at = time.monotonic()
-        self._has_bd_snapshot = True
-        prev = self._last_bd_digest
-        self._last_bd_digest = digest
-        if prev is not None and digest != prev:
-            self.store.bump_revision()
-            self.notify_wave_event()
-            return True
-        return False
+        """Atomically publish cached bd snapshot and bump store revision when assignment inputs change."""
+        return _sync_bd_snapshot_and_revision(self, beads, ready_ids, fetch_gen=fetch_gen)
 
     def _sync_roster_watcher_locked(self) -> None:
         if self._roster_watcher is None:

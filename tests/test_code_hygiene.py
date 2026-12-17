@@ -118,7 +118,6 @@ FUNCTION_SIZE_ALLOWLIST: dict[tuple[str, str], int] = {
     ("src/herdr_team/hub/routes/merge_queue.py", "build_router"): 183,
     ("src/herdr_team/agents.py", "_profile_from_mapping"): 182,
     ("src/herdr_team/commands/doctor.py", "_check_hub"): 174,
-    ("src/herdr_team/hub/routes/snapshot.py", "build_router"): 176,
     ("src/herdr_team/hub/store_automations.py", "AutomationsRepo.update_automation"): 177,
     ("src/herdr_team/_copilot_digest_retro.py", "generate_shepherd_digest"): 165,
     ("src/herdr_team/hub/wave.py", "_evaluate_completed_child_merge"): 164,

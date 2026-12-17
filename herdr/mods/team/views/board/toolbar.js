@@ -6,10 +6,12 @@ import { checking, setShared, openOverlay, notify } from "herdr";
 import { SHARED_KEYS, SENTINELS } from "../../constants.js";
 import {
   addBeadLabel,
+  bumpDataVersion,
   clearPendingOverlay,
   commitOverlayInState,
   spliceBeadIntoState,
 } from "../../client_optimistic.js";
+import { requestClosedBeadsRefresh } from "../../client_beads.js";
 import { pill, refreshIconBtn, runOptimistic, hasPendingOverlay } from "../ui.js";
 import { iconPath, summonShepherd, isShepherdBusy, hasHubFeature } from "../helpers.js";
 import { renderDropdown, renderProjectDropdown } from "../dropdown.js";
@@ -395,6 +397,9 @@ function renderFilterRow(view, t, ctx) {
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
               .on_click((_e, evCx) => {
                 b.showArchived = !Boolean(b.showArchived);
+                if (b.showArchived && view?.client) {
+                  requestClosedBeadsRefresh(view.client, { bumpVersionFn: bumpDataVersion, cx: evCx });
+                }
                 evCx.notify();
               })
               .child(`Archived (${archivedDoneCount})`),

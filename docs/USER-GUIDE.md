@@ -570,7 +570,7 @@ Herdr Flock collects zero external telemetry. All operational errors, timeouts, 
 - **`client.log.jsonl`**: Desktop mod errors, `fetch`/`hc`/`team` CLI/SSE timeouts, slow requests, and `team-hub` / `bd serve` online/offline transitions (capped at 500 lines / 256 KiB).
 - **`hub.log.jsonl`**: `team-hub` HTTP `5xx`/`504`/`4xx` responses (including timed-out subprocess command and duration), slow HTTP requests (`>= 2000ms`), `bd serve` snapshot failures, and background loop exceptions (rotating `5 MiB x 3` backups).
 - **`cli.log.jsonl`**: `team` CLI errors, timeouts, and slow invocations (rotating `2 MiB x 2` backups).
-- **`drain.log`**: Local message drain service output when installed via `scripts/install_drain_service.sh` or `.ps1`.
+- **`drain.log.jsonl`** / **`drain.log`**: Local message drain service structured JSONL log (`2 MiB x 2` backups, `0600` perms) and UTC-timestamped service text log when installed via `scripts/install_drain_service.sh` or `.ps1`. `team logs --source drain` merges both without duplicates and preserves raw crash tracebacks.
 
 Run `team logs` to inspect or summarize recent issues across all local logs:
 

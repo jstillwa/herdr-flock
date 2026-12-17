@@ -40,6 +40,12 @@ import {
   POLL_INTERVAL_DEGRADED_MS,
 } from "./client_refresh.js";
 import { teamClientActions } from "./client_actions.js";
+import {
+  createBeadCacheState,
+  fetchAllBeadsCompat,
+  fetchAllReadyBeadsCompat,
+  fetchPaginatedBdItems,
+} from "./client_beads.js";
 import { projectOptimisticState } from "./client_optimistic.js";
 import { createOverviewSummariesStore } from "./views/overview/state.js";
 import { isTimeoutErrorMessage, recordDiagEvent } from "./diag_log.js";
@@ -77,6 +83,7 @@ export class TeamClient {
     this.lastTransientIdentityError = "";
     this._bdContextLoadedAt = 0;
     this._bdContextUrl = "";
+    this._beadCache = createBeadCacheState();
     this.snapshotInFlight = null;
     this.snapshotEpoch = 0;
     this.sseConnected = false;
@@ -526,29 +533,16 @@ export class TeamClient {
   }
 
   async _fetchPaginatedBdItems(path, baseQuery, options = {}) {
-    const items = [];
-    const seenCursors = new Set();
-    let cursor = null;
-    for (let pageIdx = 0; pageIdx < 50; pageIdx++) {
-      if (cursor !== null) seenCursors.add(cursor);
-      const qs = cursor
-        ? `${baseQuery}&cursor=${encodeURIComponent(cursor)}`
-        : baseQuery;
-      const page = await this.bdRequest("GET", `${path}?${qs}`, { opts: options });
-      if (Array.isArray(page?.items)) items.push(...page.items);
-      const nextCursor = page?.has_more && page?.next_cursor ? String(page.next_cursor) : null;
-      if (!nextCursor || seenCursors.has(nextCursor)) break;
-      cursor = nextCursor;
-    }
-    return items;
+    const res = await fetchPaginatedBdItems(this, path, baseQuery, options);
+    return res.items;
   }
 
   async fetchAllBeads(options = {}) {
-    return this._fetchPaginatedBdItems("/v0/beads/issues", "all=true&limit=100", options);
+    return fetchAllBeadsCompat(this, options);
   }
 
   async fetchAllReadyBeads(options = {}) {
-    return this._fetchPaginatedBdItems("/v0/beads/ready", "limit=100", options);
+    return fetchAllReadyBeadsCompat(this, options);
   }
 
   async fetchBdContext(force = false, options = {}) {

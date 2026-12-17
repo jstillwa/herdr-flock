@@ -286,7 +286,7 @@ def _install_middlewares(app: FastAPI, hub_token: str, *, slow_request_ms: float
         allow_origins=["*"],
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["ETag"],
+        expose_headers=["ETag", "Content-Encoding", "Vary"],
     )
 
 

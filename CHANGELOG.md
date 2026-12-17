@@ -7,6 +7,19 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Add tiered Desktop `bd serve` bead fetching and delta caching (`herdr/mods/team/client_beads.js`, `client.js`, `client_refresh.js`, `client_optimistic.js`, `views/board/toolbar.js`): steady-state polls fetch only open beads, targeted detail reads resolve 1-3 disappeared open beads, cold loads parallelize open full + closed brief pages, `Show archived` triggers an on-demand closed refresh, and unchanged polls preserve `state.beads`/`readyIds` references for `FleetIndexes`.
+- Add scoped gzip compression (`Content-Encoding: gzip`, `Vary: Accept-Encoding`) with deterministic single-entry caching and RFC 9110 weak ETags (`W/"rev-..."`) on `GET /snapshot` (`src/herdr_team/hub/http.py`, `hub/routes/snapshot.py`, `hub/app.py`, `herdr/mods/team/client_transport.js`), leaving SSE `/events` uncompressed.
+- Add single-page brief `bd serve` snapshot polling (`all_issues=True, limit=1000, brief=True` with `400`/`422` fallback) and `fetch_gen`-ordered atomic cache/revision publication in `team-hub` (`src/herdr_team/hub/_bd_snapshot.py`, `hub/context.py`, `beads.py`).
+- Add structured rotating `drain.log.jsonl` (`2 MiB x 2` backups, `0600` perms) alongside UTC-timestamped, error-coalesced `drain.log` text output and duplicate-free `team logs --source drain` parsing (`src/herdr_team/commands/messages.py`, `core/diag_log.py`).
+
+### Fixed
+
+- Fix `team messages drain --watch` idle keep-alive disconnects (`RemoteProtocolError`/`ReadError`/`WriteError`), unbounded tick memory growth, and hot-loop error spam (`src/herdr_team/_hub_client_base.py`, `beads.py`, `commands/messages.py`): configure `httpx.Limits(keepalive_expiry=55.0)` with a single-shot stale-socket retry for idempotent `GET` requests, cache idle `IdentityContext` for 60s while forcing fresh discovery before claiming local work or flushing pending acks, stop retaining ticks in infinite watch mode (`collect_ticks=False`), and add clamped exponential backoff with jitter and chunked stop waits.
+- Fix `team logs` Windows drain-log path detection (`sys.platform == "win32"`) and preserve pre-cutover `drain.log` history and raw traceback continuation lines (`src/herdr_team/core/diag_log.py`).
+- Harden Hub deploy and `team upgrade --server` rollback scripts (`scripts/deploy.sh`, `scripts/deploy_hub_swap.sh`, `src/herdr_team/_upgrade_server_scripts.py`): enforce `flock` single-deploy exclusion, stop-before-swap, transactional `EXIT`-trap rollback with SQLite backup restore on schema bumps, `--reinstall-package herdr-team` + `importlib.metadata` version verification, `LICENSE` packaging, and bounded `.prev`/`.failed` directory pruning.
+
 ## [0.4.1] - 2026-12-16
 
 ### Added

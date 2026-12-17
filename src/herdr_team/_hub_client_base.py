@@ -14,6 +14,15 @@ from herdr_team.core.errors import HubError
 
 RequestFn = Callable[..., Any]
 
+# Keep idle pooled client sockets safely below uvicorn's timeout_keep_alive=65 (hub_server.py).
+DEFAULT_HTTPX_KEEPALIVE_EXPIRY_SEC: float = 55.0
+DEFAULT_HTTPX_LIMITS = httpx.Limits(
+    max_connections=20,
+    max_keepalive_connections=10,
+    keepalive_expiry=DEFAULT_HTTPX_KEEPALIVE_EXPIRY_SEC,
+)
+_STALE_SOCKET_RETRY_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
+
 
 class HubTransport:
     """Sync httpx transport wrapper with Bearer auth and HubError normalization."""
@@ -24,18 +33,22 @@ class HubTransport:
         token: str,
         timeout: float = 15.0,
         transport: httpx.BaseTransport | None = None,
+        limits: httpx.Limits | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         headers = {
             "Accept": "application/json",
             "Authorization": f"Bearer {token}",
         }
-        self._client = httpx.Client(
-            base_url=self.base_url,
-            headers=headers,
-            timeout=timeout,
-            transport=transport,
-        )
+        client_kwargs: dict[str, Any] = {
+            "base_url": self.base_url,
+            "headers": headers,
+            "timeout": timeout,
+            "transport": transport,
+        }
+        if transport is None:
+            client_kwargs["limits"] = limits or DEFAULT_HTTPX_LIMITS
+        self._client = httpx.Client(**client_kwargs)
 
     def close(self) -> None:
         self._client.close()
@@ -49,16 +62,24 @@ class HubTransport:
         json_body: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
     ) -> httpx.Response:
+        max_attempts = 2 if method.upper() == "GET" else 1
         try:
-            return self._client.request(
-                method,
-                path,
-                params=params,
-                json=json_body,
-                headers=headers,
-            )
+            for attempt in range(max_attempts):
+                try:
+                    return self._client.request(
+                        method,
+                        path,
+                        params=params,
+                        json=json_body,
+                        headers=headers,
+                    )
+                except _STALE_SOCKET_RETRY_ERRORS:
+                    if attempt + 1 < max_attempts:
+                        continue
+                    raise
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise HubError(0, str(exc) or exc.__class__.__name__) from exc
+        raise AssertionError("unreachable")
 
     @staticmethod
     def raise_for_error(resp: httpx.Response) -> None:
