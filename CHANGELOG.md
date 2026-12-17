@@ -7,6 +7,18 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-17
+
+### Changed
+
+- Scope default Desktop Inbox, Sidebar/dock red badge, floating attention counter, notifications, escalations, and Board `Asks me` filter strictly to **Needs Human** (`audience: "human"`) operator-actionable items (`prompt`, `question`, `webhook`, `chain_escalation`, `launch_failure`, operator-targeted Shepherd proposals, beads explicitly labeled `stage:needs-human` or assigned to `human` / `lead_addr === "human"`, and failed messages involving `human`), and move orphaned agent `stage:review` / `stage:failed` beads, agent `stalled_run` / `stalled_agent_queue`, agent-to-agent `failed_message`, and orphaned waiting parents to an opt-in **`Fleet`** filter pill excluded from badges and alerts (`herdr/mods/team/views/helpers/{attention_collect,attention,beads,fleet_indexes}.js`, `views/inbox/{index,attention_queue,attention_evidence,bead_alerts}.js`, `views/overlays/attention_counter.js`).
+- Bump `LEAD-PROTOCOL.md` to Version 2 (`src/herdr_team/protocol/LEAD-PROTOCOL.md`, `src/herdr_team/protocol/__init__.py`) instructing newly started Team Leads to inspect and adopt orphaned `stage:review` and `stage:failed` beads in `TEAM_PROJECT` on onboarding and to reserve `stage:needs-human` / `team ask` for true operator decisions.
+
+### Fixed
+
+- Fix pending Shepherd Copilot `context_rule`, `memory_upkeep`, and `repo_knowledge` proposals being silently hidden whenever their source `bead_id` is closed (such as retro rules generated at bead close) by restricting closed-bead suppression to `triage` proposals only, and stop swallowing operator-targeted `copilot_triage` proposals into Fleet-scoped `stalled_run` cards (`herdr/mods/team/views/helpers/attention_collect.js`).
+- Fix `review_ownership.js` marking a project's `stage:review` / `stage:failed` beads as orphaned when a previous direct Lead terminal exited even though a live replacement Lead is running on the same project (`live_project_lead_handoff`).
+
 ## [0.4.5] - 2026-12-17
 
 ### Fixed

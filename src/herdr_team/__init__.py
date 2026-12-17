@@ -2,6 +2,6 @@
 
 import logging as _logging
 
-__version__ = "0.4.5"
+__version__ = "0.4.6"
 
 _logging.getLogger(__name__).addHandler(_logging.NullHandler())
