@@ -160,7 +160,6 @@ FUNCTION_SIZE_ALLOWLIST: dict[tuple[str, str], int] = {
     ("herdr/mods/team/views/config/endpoints_card.js", "renderEndpointsCard"): 189,
     ("herdr/mods/team/views/inbox/attention_queue.js", "renderFocusModePanes"): 188,
     ("herdr/mods/team/views/helpers/timeline.js", "formatRunEventThreadEntry"): 186,
-    ("herdr/mods/team/views/inbox/prompt_structured.js", "renderStructuredQuestionBox"): 185,
     ("herdr/mods/team/views/agents_studio/agents_tab.js", "renderAgentsSubtab"): 183,
     ("herdr/mods/team/views/helpers/identity.js", "normalizeTerminalAddress"): 182,
     ("herdr/mods/team/views/helpers/omnibar_commands.js", "buildOmnibarSuggestions"): 182,

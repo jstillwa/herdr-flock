@@ -575,4 +575,39 @@ test("83. Inbox Question cards show origin context, Peek/Open Room/Detail/Tail, 
   assert.ok(headerPeek, "live needs_you_bead must expose queue header Peek button");
   headerPeek._handlers.click({}, env.createCx());
   assert.ok(env.runCalls.some((c) => c.cmd === "terminal.peek" && c.args?.terminal === "dev-box/t20"));
+
+  // 6. Option switching updates highlight & stops mouse_down propagation; clicking custom reply stops focus steal
+  const opt0 = findById(qLiveCard, "inbox-q-q-live-opt-0");
+  assert.ok(opt0);
+  const optMdCx = env.createCx();
+  opt0._handlers["mouse_down:left"]?.({}, optMdCx);
+  assert.equal(optMdCx.stopped, true, "option pill must stop mouse_down propagation so queueHandle does not steal focus");
+  opt0._handlers.click({}, env.createCx());
+  assert.deepEqual(Array.from(ibView.inbox.chosenByQid["q-live"] || []), [0]);
+
+  const treeOpt0 = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  const opt0After = findById(treeOpt0, "inbox-q-q-live-opt-0");
+  const opt1After = findById(treeOpt0, "inbox-q-q-live-opt-1");
+  assert.ok((opt0After._calls || []).some(([m, a]) => m === "bg" && a[0] === env.theme.selected));
+  assert.ok((opt1After._calls || []).some(([m, a]) => m === "bg" && a[0] === env.theme.raised));
+  assert.equal((opt0After._calls || []).some(([m]) => m === "hover"), false, "selected option must not be masked by hover");
+
+  opt1After._handlers.click({}, env.createCx());
+  assert.deepEqual(Array.from(ibView.inbox.chosenByQid["q-live"] || []), [1]);
+  const treeOpt1 = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  assert.ok((findById(treeOpt1, "inbox-q-q-live-opt-1")._calls || []).some(([m, a]) => m === "bg" && a[0] === env.theme.selected));
+  assert.ok((findById(treeOpt1, "inbox-q-q-live-opt-1")._calls || []).some(([m, a]) => m === "border_color" && a[0] === env.theme.accent));
+  const opt0UnselectedRec = findById(treeOpt1, "inbox-q-q-live-opt-0");
+  assert.ok((opt0UnselectedRec._calls || []).some(([m, a]) => m === "bg" && a[0] === env.theme.raised));
+  assert.ok(
+    (opt0UnselectedRec._calls || []).some(([m, a]) => m === "border_color" && a[0] === env.theme.border),
+    "unselected recommended option must use neutral border, not accent/done blue outline",
+  );
+  assert.match(collectText(opt0UnselectedRec).join(" "), /Recommended/);
+
+  const replyWrap = findById(treeOpt1, "inbox-q-input-wrap-q-live");
+  assert.ok(replyWrap, "selected question must render custom reply input wrap");
+  const inputMdCx = env.createCx();
+  replyWrap._handlers["mouse_down:left"]?.({}, inputMdCx);
+  assert.equal(inputMdCx.stopped, true, "custom reply input wrap must stop mouse_down propagation so queueHandle does not steal focus");
 });

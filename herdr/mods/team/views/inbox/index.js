@@ -42,6 +42,7 @@ import {
   normalizeTerminalAddress,
 } from "../helpers.js";
 import { resolveFleetIndexes } from "../helpers/fleet_indexes.js";
+import { submitQuestionAnswer } from "./ask_me.js";
 import { renderOutsideWebhooks } from "./outside_webhooks.js";
 import { resolvePromptTerminalKey } from "./prompt_card.js";
 import { getLiveTargets, submitInboxComposer, renderInboxComposer } from "./target_picker.js";
@@ -67,6 +68,13 @@ import {
 export { DEFAULT_QUEUE_LIMIT };
 import { renderEveryoneFeed } from "./everyone_feed.js";
 import { renderLatestDigestCard, triggerShepherdDigest } from "./copilot_cards.js";
+
+function submitSelectedReplyFromInput(view, inbox, evCx) {
+  const qid = inbox.selectedQid;
+  if (!qid) return;
+  const q = (view.client.snapshot().questions || []).find((item) => item?.id === qid);
+  if (q) submitQuestionAnswer(view, evCx, q);
+}
 
 export function initInboxState(view, cx = null) {
   const inbox = {
@@ -191,6 +199,7 @@ export function initInboxState(view, cx = null) {
       }
     },
   });
+  inbox.replyInput.on("submit", (_e, evCx) => submitSelectedReplyFromInput(view, inbox, evCx));
   inbox._replyHydrator = createAsyncHydrator(
     (qid, text) => `${qid}\0${text}`,
     (qid, text) => {
