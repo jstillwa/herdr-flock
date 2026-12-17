@@ -736,6 +736,7 @@ test("78. Markdown rendering (raw HTML off) with expand, project dropdowns from 
         project: "finished-run-proj",
         machine: "core:A-local",
         terminal: "core:A-local/t9",
+        lead_addr: "human",
         status: "completed",
       },
     ],

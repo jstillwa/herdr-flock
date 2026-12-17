@@ -697,16 +697,10 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
     spaceIndex,
     termsByCanonical,
     getLatestHandoffsByBead() {
-      if (!staticIdx._latestHandoffsByBead) {
-        staticIdx._latestHandoffsByBead = indexLatestHandoffsByBead(state?.handoffs);
-      }
-      return staticIdx._latestHandoffsByBead;
+      return (staticIdx._latestHandoffsByBead ??= indexLatestHandoffsByBead(state?.handoffs));
     },
     getLatestMergeQueueByBead() {
-      if (!staticIdx._latestMqByBead) {
-        staticIdx._latestMqByBead = indexLatestMergeQueueByBead(state?.mergeQueue);
-      }
-      return staticIdx._latestMqByBead;
+      return (staticIdx._latestMqByBead ??= indexLatestMergeQueueByBead(state?.mergeQueue));
     },
     getBoardPartition(selectedProject = SENTINELS.FILTER_ALL, showArchived = false) {
       return getOrComputeBoardPartition(staticIdx, state, selectedProject, showArchived);
@@ -723,24 +717,15 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
     },
     _attentionCache: new Map(),
     getBeadsByIdObj() {
-      if (!staticIdx._beadsByIdObj) {
-        staticIdx._beadsByIdObj = Object.fromEntries(staticIdx.beadById);
-      }
-      return staticIdx._beadsByIdObj;
+      return (staticIdx._beadsByIdObj ??= Object.fromEntries(staticIdx.beadById));
     },
     getHandoffInFlightIndex() {
-      if (!staticIdx._handoffInFlightIndex) {
-        staticIdx._handoffInFlightIndex = buildHandoffInFlightIndex(state);
-      }
-      return staticIdx._handoffInFlightIndex;
+      return (staticIdx._handoffInFlightIndex ??= buildHandoffInFlightIndex(state));
     },
     getDepCounts() {
-      if (!staticIdx._depCounts) {
-        staticIdx._depCounts = computeBeadDependentsCountMap(allBeads);
-      }
-      return staticIdx._depCounts;
+      return (staticIdx._depCounts ??= computeBeadDependentsCountMap(allBeads));
     },
-    getAttentionItems(project = SENTINELS.FILTER_ALL) {
+    _getAttentionPartition(project = SENTINELS.FILTER_ALL) {
       const cleanProj = String(project || SENTINELS.FILTER_ALL).trim() || SENTINELS.FILTER_ALL;
       const rawDismissed = shared(SHARED_KEYS.DISMISSED_STALL_RUNS);
       const dismissedSig = Array.isArray(rawDismissed) && rawDismissed.length > 0 ? rawDismissed.map(String).join("\x1f") : "";
@@ -750,22 +735,34 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
       if (this._blockedPromptSig === null) this._blockedPromptSig = computeBlockedPromptSig(allTerms, this.cards);
       const staticKey = `${cacheKey}\0${this._reviewTermSig}\0${this._blockedPromptSig}`;
       if (staticIdx._attentionItemsCache.has(staticKey)) {
-        const cachedItems = staticIdx._attentionItemsCache.get(staticKey);
-        this._attentionCache.set(cacheKey, cachedItems);
-        return cachedItems;
+        const cached = staticIdx._attentionItemsCache.get(staticKey);
+        this._attentionCache.set(cacheKey, cached);
+        return cached;
       }
-      const items = collectAttentionItems(state, allAgents, allTerms, {
+      const all = collectAttentionItems(state, allAgents, allTerms, {
         project: cleanProj,
         focused: focusedInfo,
         cards: this.cards,
         openChildrenByParent: this.openChildrenByParent,
         reviewCtx: this.reviewCtx,
         fleetIndexes: this,
+        includeFleet: true,
       });
+      const partition = {
+        all,
+        human: all.filter((it) => it?.audience !== "fleet"),
+        fleet: all.filter((it) => it?.audience === "fleet"),
+      };
       if (staticIdx._attentionItemsCache.size >= 16) staticIdx._attentionItemsCache.clear();
-      staticIdx._attentionItemsCache.set(staticKey, items);
-      this._attentionCache.set(cacheKey, items);
-      return items;
+      staticIdx._attentionItemsCache.set(staticKey, partition);
+      this._attentionCache.set(cacheKey, partition);
+      return partition;
+    },
+    getAttentionItems(project = SENTINELS.FILTER_ALL) {
+      return this._getAttentionPartition(project).human;
+    },
+    getFleetAttentionItems(project = SENTINELS.FILTER_ALL) {
+      return this._getAttentionPartition(project).fleet;
     },
     getCounts(project = SENTINELS.FILTER_ALL) {
       const attentionItems = this.getAttentionItems(project);

@@ -101,33 +101,51 @@ test("86. Awaiting merge beads waiting on a live agent lead stay on Board and ou
     ],
   });
 
-  // 1. collectAttentionItems & computeCounts include ONLY the 5 human-actionable reviews
+  // 1. Default collectAttentionItems & computeCounts include ONLY explicit human-owned reviews (b-human-lead);
+  //    orphaned non-human agent reviews move to opt-in Fleet, and live-lead reviews stay on Board only.
   const attention = helpersMod.collectAttentionItems(state, env.agents, env.terminals);
   const reviewIds = attention.filter((it) => it.kind === "review_bead").map((it) => it.beadId);
-  assert.deepEqual(reviewIds, ["b-dead-term", "b-gone-term", "b-human-lead", "b-empty-lead", "b-no-run"]);
-  assert.equal(helpersMod.computeCounts(state, env.agents, env.terminals).askMe, 5);
+  assert.deepEqual(reviewIds, ["b-human-lead"]);
+  assert.equal(helpersMod.computeCounts(state, env.agents, env.terminals).askMe, 1);
 
-  // 2. Sidebar Inbox badge shows 5 (consistent with listed items)
+  const allWithFleet = helpersMod.collectAttentionItems(state, env.agents, env.terminals, { includeFleet: true });
+  const fleetReviewIds = allWithFleet
+    .filter((it) => it.audience === "fleet" && it.kind === "review_bead")
+    .map((it) => it.beadId);
+  assert.deepEqual(fleetReviewIds, ["b-dead-term", "b-gone-term", "b-empty-lead", "b-no-run"]);
+
+  // 2. Sidebar Inbox badge shows 1 (strictly Needs Human)
   const sbView = createView("sidebar", {}, state);
   const sbTree = renderWithGuard(env, () => sidebarMod.renderSidebar(sbView, env.createCx(), env.theme, state));
-  assert.ok(collectText(findById(sbTree, "team-nav-inbox")).includes("5"));
-  assert.deepEqual(env.setBadgeCalls, ["5"]);
+  assert.ok(collectText(findById(sbTree, "team-nav-inbox")).includes("1"));
+  assert.deepEqual(env.setBadgeCalls, ["1"]);
 
-  // 3. Inbox & Attention Queue list only the 5 human-actionable reviews
+  // 3. Default Needs Human Inbox lists only b-human-lead; opt-in Fleet shows the 4 orphaned agent reviews
   const ibView = createView("panel", {}, state);
   const ibTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
   const ibText = collectText(ibTree).join("\n");
-  assert.ok(ibText.includes("Ask me: 5"), `expected 'Ask me: 5', got:\n${ibText}`);
-  assert.ok(ibText.includes("5 item(s)"), `expected '5 item(s)', got:\n${ibText}`);
+  assert.ok(ibText.includes("Needs Human: 1"), `expected 'Needs Human: 1', got:\n${ibText}`);
+  assert.ok(ibText.includes("1 item(s)"), `expected '1 item(s)', got:\n${ibText}`);
   assert.equal(findById(ibTree, "inbox-review-b-live-local"), null);
   assert.equal(findById(ibTree, "inbox-review-b-live-remote"), null);
-  assert.ok(findById(ibTree, "inbox-review-b-dead-term"));
-  assert.ok(findById(ibTree, "inbox-review-b-gone-term"));
+  assert.equal(findById(ibTree, "inbox-review-b-dead-term"), null);
+  assert.equal(findById(ibTree, "inbox-review-b-gone-term"), null);
+  assert.equal(findById(ibTree, "inbox-review-b-empty-lead"), null);
+  assert.equal(findById(ibTree, "inbox-review-b-no-run"), null);
   assert.ok(findById(ibTree, "inbox-review-b-human-lead"));
-  assert.ok(findById(ibTree, "inbox-review-b-empty-lead"));
-  assert.ok(findById(ibTree, "inbox-review-b-no-run"));
 
-  // Focus mode Attention Queue matches
+  findById(ibTree, "inbox-queue-filter-fleet")._handlers.click({}, env.createCx());
+  const ibFleetTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  assert.equal(findById(ibFleetTree, "inbox-review-b-live-local"), null);
+  assert.equal(findById(ibFleetTree, "inbox-review-b-live-remote"), null);
+  assert.equal(findById(ibFleetTree, "inbox-review-b-human-lead"), null);
+  assert.ok(findById(ibFleetTree, "inbox-review-b-dead-term"));
+  assert.ok(findById(ibFleetTree, "inbox-review-b-gone-term"));
+  assert.ok(findById(ibFleetTree, "inbox-review-b-empty-lead"));
+  assert.ok(findById(ibFleetTree, "inbox-review-b-no-run"));
+  findById(ibFleetTree, "inbox-queue-filter-all")._handlers.click({}, env.createCx());
+
+  // Focus mode Attention Queue matches Needs Human
   ibView.inbox.focusMode = true;
   const focusTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
   const focusListPane = findById(focusTree, "inbox-focus-list-pane");
@@ -135,17 +153,17 @@ test("86. Awaiting merge beads waiting on a live agent lead stay on Board and ou
   const focusListText = collectText(focusListPane).join("\n");
   assert.ok(!focusListText.includes("b-live-local"));
   assert.ok(!focusListText.includes("b-live-remote"));
-  assert.ok(focusListText.includes("b-dead-term"));
+  assert.ok(!focusListText.includes("b-dead-term"));
   assert.ok(focusListText.includes("b-human-lead"));
-  assert.ok(findById(focusTree, "inbox-focus-row-4"));
-  assert.equal(findById(focusTree, "inbox-focus-row-5"), null);
+  assert.ok(findById(focusTree, "inbox-focus-row-0"));
+  assert.equal(findById(focusTree, "inbox-focus-row-1"), null);
 
-  // 4. Floating attention counter shows 5
+  // 4. Floating attention counter shows 1
   const winView = createView("overlay", env.props, state);
   const winTree = renderWithGuard(env, () => overlayRegistryMod.renderOverlay(winView, env.createCx(), env.theme, state));
-  assert.equal(collectText(findById(winTree, "ov-attention-counter-count")).join(""), "5");
+  assert.equal(collectText(findById(winTree, "ov-attention-counter-count")).join(""), "1");
 
-  // 5. Escalation rules evaluate only against surfaced items (never live-lead reviews)
+  // 5. Escalation rules evaluate only against Needs Human items (never live-lead or fleet reviews)
   const reviewEscCfg = {
     enabled: true,
     quietHours: { enabled: false, start: "22:00", end: "08:00", allowCritical: true },
@@ -169,7 +187,7 @@ test("86. Awaiting merge beads waiting on a live agent lead stay on Board and ou
   });
   assert.deepEqual(
     escRes.alerts.map((a) => a.item.beadId),
-    ["b-dead-term", "b-gone-term", "b-human-lead", "b-empty-lead", "b-no-run"],
+    ["b-human-lead"],
   );
 
   // 6. Board Awaiting merge column is unchanged and still shows ALL 7 beads with waits-on chips
@@ -437,42 +455,42 @@ test("88. herdr-996.12: run-less stage:review child, live-lead review children, 
     assignments: baseAssignments,
   });
 
-  // 1. Direct shared predicate checks
+  // 1. Direct shared predicate checks (b-dead-ctrl hands off to live mdbin project lead t1dg)
   assert.equal(helpersMod.operatorMustActOnReview(bz4_22, state, { terminals: env.terminals }), false);
   assert.equal(helpersMod.operatorMustActOnReview(bz4_26, state, { terminals: env.terminals }), false);
   assert.equal(helpersMod.operatorMustActOnReview(bz4_31, state, { terminals: env.terminals }), false);
   assert.equal(helpersMod.operatorMustActOnReview(bz4_27, state, { terminals: env.terminals }), false);
   assert.equal(helpersMod.operatorMustActOnReview(humanReview, state, { terminals: env.terminals }), true);
-  assert.equal(helpersMod.operatorMustActOnReview(deadLeadReview, state, { terminals: env.terminals }), true);
+  assert.equal(helpersMod.operatorMustActOnReview(deadLeadReview, state, { terminals: env.terminals }), false);
   assert.equal(helpersMod.operatorMustActOnReview(runlessHuman, state, { terminals: env.terminals }), true);
   assert.equal(
     helpersMod.operatorMustActOnWaitingParent(parentEpic, [bz4_22, bz4_26, bz4_27, bz4_31], state, { terminals: env.terminals }),
     false,
   );
 
-  // 2. collectAttentionItems & computeCounts see only the 3 human-actionable reviews
+  // 2. collectAttentionItems & computeCounts see only the 2 explicitly human-owned reviews
   const att = helpersMod.collectAttentionItems(state, env.agents, env.terminals);
-  assert.deepEqual(att.map((it) => it.beadId), ["b-human-ctrl", "b-dead-ctrl", "b-runless-human"]);
-  assert.equal(helpersMod.computeCounts(state, env.agents, env.terminals).askMe, 3);
+  assert.deepEqual(att.map((it) => it.beadId), ["b-human-ctrl", "b-runless-human"]);
+  assert.equal(helpersMod.computeCounts(state, env.agents, env.terminals).askMe, 2);
 
-  // 3. Sidebar Inbox badge shows 3
+  // 3. Sidebar Inbox badge shows 2
   const sbView = createView("sidebar", {}, state);
   const sbTree = renderWithGuard(env, () => sidebarMod.renderSidebar(sbView, env.createCx(), env.theme, state));
-  assert.ok(collectText(findById(sbTree, "team-nav-inbox")).includes("3"));
-  assert.deepEqual(env.setBadgeCalls, ["3"]);
+  assert.ok(collectText(findById(sbTree, "team-nav-inbox")).includes("2"));
+  assert.deepEqual(env.setBadgeCalls, ["2"]);
 
-  // 4. Split Inbox & WAITING ON OPEN CHILDREN exclude all herdr-bz4* beads
+  // 4. Split Inbox & WAITING ON OPEN CHILDREN exclude all herdr-bz4* beads and handed-off b-dead-ctrl
   const ibView = createView("panel", {}, state);
   const ibTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
   const ibText = collectText(ibTree).join("\n");
-  assert.ok(ibText.includes("Ask me: 3"));
+  assert.ok(ibText.includes("Needs Human: 2"));
   assert.equal(findById(ibTree, "inbox-review-herdr-bz4.22"), null);
   assert.equal(findById(ibTree, "inbox-review-herdr-bz4.26"), null);
   assert.equal(findById(ibTree, "inbox-review-herdr-bz4.31"), null);
   assert.equal(findById(ibTree, "inbox-review-herdr-bz4.27"), null);
+  assert.equal(findById(ibTree, "inbox-review-b-dead-ctrl"), null);
   assert.equal(findById(ibTree, "inbox-waiting-parents"), null);
   assert.ok(findById(ibTree, "inbox-review-b-human-ctrl"));
-  assert.ok(findById(ibTree, "inbox-review-b-dead-ctrl"));
   assert.ok(findById(ibTree, "inbox-review-b-runless-human"));
 
   // Also test parent epic with Needs You (stage:needs-human) still owned by live lead
@@ -492,16 +510,16 @@ test("88. herdr-996.12: run-less stage:review child, live-lead review children, 
   const focusTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
   const focusText = collectText(findById(focusTree, "inbox-focus-list-pane")).join("\n");
   assert.ok(!focusText.includes("herdr-bz4"));
+  assert.ok(!focusText.includes("b-dead-ctrl"));
   assert.ok(focusText.includes("b-human-ctrl"));
-  assert.ok(focusText.includes("b-dead-ctrl"));
   assert.ok(focusText.includes("b-runless-human"));
 
-  // 6. Floating attention counter shows 3
+  // 6. Floating attention counter shows 2
   const winView = createView("overlay", env.props, state);
   const winTree = renderWithGuard(env, () => overlayRegistryMod.renderOverlay(winView, env.createCx(), env.theme, state));
-  assert.equal(collectText(findById(winTree, "ov-attention-counter-count")).join(""), "3");
+  assert.equal(collectText(findById(winTree, "ov-attention-counter-count")).join(""), "2");
 
-  // 7. Escalation rules evaluate only against the 3 surfaced beads
+  // 7. Escalation rules evaluate only against the 2 Needs Human beads
   const escRes = helpersMod.runSidebarEscalations(sbView, state, att, env.createCx(), {
     nowMs,
     config: {
@@ -520,7 +538,7 @@ test("88. herdr-996.12: run-less stage:review child, live-lead review children, 
       }],
     },
   });
-  assert.deepEqual(escRes.alerts.map((a) => a.item.beadId), ["b-human-ctrl", "b-dead-ctrl", "b-runless-human"]);
+  assert.deepEqual(escRes.alerts.map((a) => a.item.beadId), ["b-human-ctrl", "b-runless-human"]);
 
   // 8. Overview Needs you filter does not surface Awaiting merge beads
   const ovView = createView("panel", {}, state);
@@ -597,8 +615,10 @@ test("89. herdr-996.12: remote lead liveness works before remote terminals load,
     beads: [parentEpic, childWithRun, childNoRun, humanCtrl],
     runs: sharedRuns.filter((r) => r.id !== "r-lead"),
   });
-  const attDeadRemote = helpersMod.collectAttentionItems(deadRemoteState, [], envLocalSameId.terminals);
-  assert.deepEqual(attDeadRemote.map((i) => i.beadId), ["herdr-bz4.22", "herdr-bz4.27", "b-human"]);
+  const attDeadRemoteHuman = helpersMod.collectAttentionItems(deadRemoteState, [], envLocalSameId.terminals);
+  assert.deepEqual(attDeadRemoteHuman.map((i) => i.beadId), ["b-human"]);
+  const attDeadRemoteAll = helpersMod.collectAttentionItems(deadRemoteState, [], envLocalSameId.terminals, { includeFleet: true });
+  assert.deepEqual(attDeadRemoteAll.map((i) => i.beadId), ["herdr-bz4.22", "herdr-bz4.27", "b-human"]);
   assert.equal(
     helpersMod.operatorMustActOnWaitingParent(parentEpic, [childWithRun, childNoRun], deadRemoteState, { terminals: envLocalSameId.terminals }),
     true,
@@ -608,8 +628,10 @@ test("89. herdr-996.12: remote lead liveness works before remote terminals load,
   const envDeadRemoteTerm = resetHerdrTestEnv({
     terminals: [{ address: "dev-box-01/t1dg", state: "finished", status: "idle", labels: { "team.lead": "1" } }],
   });
-  const attExplicitFinished = helpersMod.collectAttentionItems(unloadedState, [], envDeadRemoteTerm.terminals);
-  assert.deepEqual(attExplicitFinished.map((i) => i.beadId), ["herdr-bz4.22", "herdr-bz4.27", "b-human"]);
+  const attExplicitFinishedHuman = helpersMod.collectAttentionItems(unloadedState, [], envDeadRemoteTerm.terminals);
+  assert.deepEqual(attExplicitFinishedHuman.map((i) => i.beadId), ["b-human"]);
+  const attExplicitFinishedAll = helpersMod.collectAttentionItems(unloadedState, [], envDeadRemoteTerm.terminals, { includeFleet: true });
+  assert.deepEqual(attExplicitFinishedAll.map((i) => i.beadId), ["herdr-bz4.22", "herdr-bz4.27", "b-human"]);
 
   // 5. Bare remote lead_addr ('t1dg' with machine='core:B-remote') resolves to remote core, not local
   const bareRemoteRunState = makeBaseState({
@@ -688,15 +710,20 @@ test("90. Runless unassigned project reviews and lead-owned stage:failed beads s
     assignments,
   });
 
-  // 1. Live project lead suppresses runless unassigned stage:review and lead-owned stage:failed;
-  //    explicit human review, stage:needs-human, and projects with no live lead still surface.
+  // 1. Default Needs Human surfaces ONLY explicit stage:needs-human and human-assigned beads;
+  //    orphaned non-human beads move to opt-in Fleet, and live-project-lead beads stay on Board only.
   const att = helpersMod.collectAttentionItems(state, env.agents, env.terminals);
   assert.deepEqual(
     att.map((it) => it.beadId).sort(),
-    ["b-lead-needs-human", "b-nolead-failed", "b-runless-human-rev", "b-runless-nolead-rev"],
+    ["b-lead-needs-human", "b-runless-human-rev"],
+  );
+  const attWithFleet = helpersMod.collectAttentionItems(state, env.agents, env.terminals, { includeFleet: true });
+  assert.deepEqual(
+    attWithFleet.filter((it) => it.audience === "fleet").map((it) => it.beadId).sort(),
+    ["b-nolead-failed", "b-runless-nolead-rev"],
   );
 
-  // 2. Needs You card renders Open Room (when live), Move to Ready, two-click Close, and Open Detail
+  // 2. Needs Human card renders Open Room (when live), Move to Ready, two-click Close, and Open Detail
   const ibView = createView("panel", {}, state);
   let movedArgs = null;
   let closedArgs = null;
@@ -714,13 +741,14 @@ test("90. Runless unassigned project reviews and lead-owned stage:failed beads s
   let tree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
   assert.equal(findById(tree, "inbox-needs-b-lead-failed"), null);
   assert.equal(findById(tree, "inbox-review-b-runless-proj-rev"), null);
+  assert.equal(findById(tree, "inbox-needs-b-nolead-failed"), null);
+  assert.equal(findById(tree, "inbox-review-b-runless-nolead-rev"), null);
 
   const roomBtn = findById(tree, "inbox-needs-room-b-lead-needs-human");
   const readyBtn = findById(tree, "inbox-needs-ready-b-lead-needs-human");
   const closeBtn = findById(tree, "inbox-needs-close-b-lead-needs-human");
   const openBtn = findById(tree, "inbox-needs-open-b-lead-needs-human");
-  assert.ok(roomBtn && readyBtn && closeBtn && openBtn, "expected all 4 actions on live Needs You card");
-  assert.equal(findById(tree, "inbox-needs-room-b-nolead-failed"), null, "Open Room hidden when no live terminal");
+  assert.ok(roomBtn && readyBtn && closeBtn && openBtn, "expected all 4 actions on live Needs Human card");
 
   // Open Room focuses live worker terminal
   env.runCalls.length = 0;
@@ -732,7 +760,14 @@ test("90. Runless unassigned project reviews and lead-owned stage:failed beads s
   await env.flushSpawns();
   assert.deepEqual(movedArgs, { id: "b-lead-needs-human", col: "Ready" });
 
-  // Two-click Close: first click arms Confirm Close without closing; second click closes
+  // Switch to opt-in Fleet filter to inspect & act on orphaned agent beads
+  findById(tree, "inbox-queue-filter-fleet")._handlers.click({}, env.createCx());
+  tree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  assert.ok(findById(tree, "inbox-needs-b-nolead-failed"));
+  assert.ok(findById(tree, "inbox-review-b-runless-nolead-rev"));
+  assert.equal(findById(tree, "inbox-needs-room-b-nolead-failed"), null, "Open Room hidden when no live terminal");
+
+  // Two-click Close on Fleet bead: first click arms Confirm Close without closing; second click closes
   const closeNoLead = findById(tree, "inbox-needs-close-b-nolead-failed");
   closeNoLead._handlers.click({}, env.createCx());
   assert.equal(closedArgs, null);
@@ -743,4 +778,213 @@ test("90. Runless unassigned project reviews and lead-owned stage:failed beads s
   confirmBtn._handlers.click({}, env.createCx());
   await env.flushSpawns();
   assert.deepEqual(closedArgs, { id: "b-nolead-failed", reason: "Closed from Inbox" });
+});
+
+test("91. Needs Human strictly excludes agent fleet alerts, surfaces closed-bead Shepherd proposals, and hands off restarted project Lead reviews", () => {
+  const nowIso = "2026-12-17T12:00:00Z";
+  const env = resetHerdrTestEnv({
+    terminals: [
+      {
+        address: "dev-box-01/t1sj",
+        state: "finished",
+        status: "idle",
+        labels: { "team.lead": "1", "team.agent": "planner", "team.project": "nx-it-sre" },
+      },
+      {
+        address: "dev-box-01/t1xf",
+        state: "live",
+        status: "idle",
+        labels: { "team.lead": "1", "team.agent": "planner", "team.project": "nx-it-sre" },
+      },
+    ],
+    agents: [{ address: "dev-box-01/t1xf", status: "idle", focused: false }],
+  });
+
+  const state = makeBaseState({
+    hasSynced: true,
+    identityStatus: "ready",
+    identityContext: makeBaseIdentityCtx("dev-box-01"),
+    hubFeatures: ["snapshot", "context_rules", "shepherd_copilot"],
+    beads: [
+      { id: "sre-rev-1", title: "Old lead review", status: "in_progress", labels: ["project:nx-it-sre", "stage:review"], updated_at: nowIso },
+      { id: "orphan-rev", title: "Unowned project review", status: "in_progress", labels: ["project:abandoned", "stage:review"], updated_at: nowIso },
+      { id: "orphan-fail", title: "Unowned failed task", status: "in_progress", labels: ["project:abandoned", "stage:failed"], updated_at: nowIso },
+      { id: "b-closed-retro", title: "Closed retro bead", status: "closed", labels: ["project:docroom"], updated_at: nowIso },
+      { id: "b-closed-triage", title: "Closed triage bead", status: "closed", labels: ["project:docroom"], updated_at: nowIso },
+    ],
+    runs: [
+      {
+        id: "r-sre-rev",
+        bead_id: "sre-rev-1",
+        agent: "devops",
+        project: "nx-it-sre",
+        machine: "core:B-remote",
+        terminal: "core:B-remote/t1v9",
+        lead_addr: "core:B-remote/t1sj",
+        status: "completed",
+        started_at: nowIso,
+      },
+      {
+        id: "r-orphan-stall",
+        bead_id: "orphan-fail",
+        agent: "coder",
+        project: "abandoned",
+        machine: "core:B-remote",
+        terminal: "core:B-remote/t9z",
+        lead_addr: "",
+        status: "exited_unreported",
+        started_at: nowIso,
+      },
+      {
+        id: "r-agent-queue",
+        bead_id: "",
+        agent: "coder",
+        project: "nx-it-sre",
+        machine: "core:B-remote",
+        terminal: "core:B-remote/t8z",
+        lead_addr: "core:B-remote/t1xf",
+        status: "running",
+        stall_reason: "provider_error",
+        stall_detail: "rate limited",
+        started_at: nowIso,
+      },
+    ],
+    messages: [
+      {
+        id: "m-queued-agent",
+        from_addr: "core:B-remote/t1xf",
+        to_addr: "core:B-remote/t8z",
+        project: "abandoned",
+        status: "queued",
+        body: "Continue task",
+        created_at: nowIso,
+      },
+      {
+        id: "m-agent-fail",
+        from_addr: "core:B-remote/t1xf",
+        to_addr: "core:B-remote/t9z",
+        project: "abandoned",
+        kind: "request",
+        status: "failed",
+        last_error: "target terminal exited",
+        body: "Agent to agent",
+        created_at: nowIso,
+      },
+    ],
+    copilotProposals: [
+      {
+        id: "cop-rule-closed",
+        kind: "context_rule",
+        status: "pending",
+        target_audience: "operator",
+        project: "docroom",
+        bead_id: "b-closed-retro",
+        title: "Retro context rule from closed bead",
+        summary: "Always run smoke check.",
+        payload: { name: "Smoke check", body: "Always run smoke check." },
+        created_at: nowIso,
+      },
+      {
+        id: "cop-upkeep-closed",
+        kind: "memory_upkeep",
+        status: "pending",
+        target_audience: "operator",
+        project: "docroom",
+        bead_id: "b-closed-retro",
+        title: "Memory upkeep digest",
+        summary: "Tighten role memory.",
+        payload: { project: "docroom", roles: [], doc_rewrites: [] },
+        created_at: nowIso,
+      },
+      {
+        id: "cop-rk-closed",
+        kind: "repo_knowledge",
+        status: "pending",
+        target_audience: "operator",
+        project: "docroom",
+        bead_id: "b-closed-retro",
+        title: "Repo knowledge update",
+        summary: "Update ref doc.",
+        payload: { path: ".agent/project/REF/REF-Test.md", markdown: "- Keep updated." },
+        created_at: nowIso,
+      },
+      {
+        id: "cop-triage-closed",
+        kind: "triage",
+        status: "pending",
+        target_audience: "operator",
+        project: "docroom",
+        bead_id: "b-closed-triage",
+        title: "Stale triage for closed bead",
+        summary: "Should stay suppressed.",
+        recommended_action: "retry",
+        payload: { bead_id: "b-closed-triage" },
+        created_at: nowIso,
+      },
+      {
+        id: "cop-rule-lead-only",
+        kind: "context_rule",
+        status: "pending",
+        target_audience: "lead",
+        project: "docroom",
+        bead_id: "b-closed-retro",
+        title: "Lead-only rule",
+        summary: "Not for operator.",
+        payload: { name: "Lead rule", body: "Lead only" },
+        created_at: nowIso,
+      },
+    ],
+  });
+
+  // 1. Restarted project Lead (t1sj finished -> t1xf live on nx-it-sre) adopts sre-rev-1 via handoff
+  const ownership = helpersMod.resolveBeadOwnership(state.beads[0], state, { terminals: env.terminals });
+  assert.equal(ownership.liveLead, true);
+  assert.equal(ownership.reason, "live_project_lead_handoff");
+
+  // 2. Default Needs Human & red badge contain ONLY the 3 operator proposals on closed beads
+  //    (closed triage, lead-only rule, and all agent fleet items are excluded)
+  const humanItems = helpersMod.collectAttentionItems(state, env.agents, env.terminals);
+  assert.deepEqual(
+    humanItems.map((it) => it.id).sort(),
+    [
+      "copilot_memory_upkeep:cop-upkeep-closed",
+      "copilot_repo_knowledge:cop-rk-closed",
+      "copilot_rule:cop-rule-closed",
+    ],
+  );
+  assert.equal(helpersMod.computeCounts(state, env.agents, env.terminals).askMe, 3);
+
+  // 3. Opt-in Fleet contains orphaned review, stalled run, stalled queue, and agent-to-agent failed message
+  //    (and NOT sre-rev-1 because live replacement lead t1xf owns nx-it-sre)
+  const allItems = helpersMod.collectAttentionItems(state, env.agents, env.terminals, { includeFleet: true });
+  const fleetIds = allItems.filter((it) => it.audience === "fleet").map((it) => it.id).sort();
+  assert.deepEqual(fleetIds, [
+    "failed_message:m-agent-fail",
+    "review_bead:orphan-rev",
+    "stalled_agent_queue:r-agent-queue",
+    "stalled_run:r-orphan-stall",
+  ]);
+  for (const it of allItems.filter((x) => x.audience === "fleet")) {
+    assert.equal(it.notifiable, false, `fleet item ${it.id} must never be notifiable`);
+  }
+
+  // 4. Inbox renders the 3 proposals in Needs Human and the 4 fleet alerts only when Fleet is clicked
+  const ibView = createView("panel", {}, state);
+  const humanTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  const humanText = collectText(humanTree).join("\n");
+  assert.ok(humanText.includes("Needs Human: 3"));
+  assert.ok(findById(humanTree, "inbox-copilot-rule-cop-rule-closed"));
+  assert.ok(findById(humanTree, "inbox-copilot-memory-upkeep-cop-upkeep-closed"));
+  assert.ok(findById(humanTree, "inbox-copilot-knowledge-cop-rk-closed"));
+  assert.equal(findById(humanTree, "inbox-review-orphan-rev"), null);
+  assert.equal(findById(humanTree, "inbox-run-r-orphan-stall"), null);
+  assert.equal(findById(humanTree, "inbox-failed-msg-m-agent-fail"), null);
+
+  findById(humanTree, "inbox-queue-filter-fleet")._handlers.click({}, env.createCx());
+  const fleetTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  assert.ok(findById(fleetTree, "inbox-review-orphan-rev"));
+  assert.ok(findById(fleetTree, "inbox-run-r-orphan-stall"));
+  assert.ok(findById(fleetTree, "inbox-stalled-queue-r-agent-queue"));
+  assert.ok(findById(fleetTree, "inbox-failed-msg-m-agent-fail"));
+  assert.equal(findById(fleetTree, "inbox-review-sre-rev-1"), null);
 });

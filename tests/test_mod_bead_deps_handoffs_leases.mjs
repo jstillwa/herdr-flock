@@ -253,8 +253,8 @@ test("83. Handoff contract in snapshot, Room Drawer, Task Detail, Inbox, and App
       { id: "bd-h2", title: "Failed verify bead", status: "in_progress", labels: ["stage:review"] },
     ],
     runs: [
-      { id: "r-h1", bead_id: "bd-h1", agent: "coder", machine: "core:local-core-1", status: "completed", outcome: "review", started_at: "2026-12-01T00:00:00Z" },
-      { id: "r-h2", bead_id: "bd-h2", agent: "coder", machine: "core:local-core-1", status: "completed", outcome: "review", started_at: "2026-12-01T00:00:00Z" },
+      { id: "r-h1", bead_id: "bd-h1", agent: "coder", machine: "core:local-core-1", lead_addr: "human", status: "completed", outcome: "review", started_at: "2026-12-01T00:00:00Z" },
+      { id: "r-h2", bead_id: "bd-h2", agent: "coder", machine: "core:local-core-1", lead_addr: "human", status: "completed", outcome: "review", started_at: "2026-12-01T00:00:00Z" },
     ],
     handoffs: client.state.handoffs,
   });

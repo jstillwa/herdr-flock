@@ -393,6 +393,7 @@ test("4. Ranks 8, 23 & 24 (Stalled interrupt/dismiss, failed message retry/dismi
         bead_id: "b-1",
         machine: "core:A-local",
         terminal: "core:A-local/t1",
+        lead_addr: "human",
         status: "running",
         stall_reason: "provider_error",
         stall_detail: "502 Bad Gateway",

@@ -725,24 +725,34 @@ test("90. herdr-rfb: bounced failed messages stay out of operator Inbox failed l
     ],
   });
 
-  // Bounced message is excluded from collectAttentionItems / askMe; unbounced failures remain
-  const items = helpersMod.collectAttentionItems(state, env.agents, env.terminals);
+  // Bounced message is excluded everywhere; default Needs Human keeps human-party failure, Fleet keeps agent-to-agent failure
+  const humanItems = helpersMod.collectAttentionItems(state, env.agents, env.terminals);
   assert.deepEqual(
-    items.map((it) => it.id),
+    humanItems.map((it) => it.id),
+    ["failed_message:m-human-exited"],
+  );
+  const allItems = helpersMod.collectAttentionItems(state, env.agents, env.terminals, { includeFleet: true });
+  assert.deepEqual(
+    allItems.map((it) => it.id),
     ["failed_message:m-human-exited", "failed_message:m-sender-gone"],
   );
-  assert.equal(helpersMod.computeCounts(state, env.agents, env.terminals, items).askMe, 2);
+  assert.equal(helpersMod.computeCounts(state, env.agents, env.terminals, allItems).askMe, 1);
 
-  // Inbox Ask me pane excludes m-bounced and labels unbounced recipient-exited cards clearly
+  // Inbox Needs Human pane excludes m-bounced and agent-to-agent m-sender-gone, showing m-human-exited clearly
   const ibView = createView("panel", {}, state);
   const ibTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
   assert.equal(findById(ibTree, "inbox-failed-msg-m-bounced"), null);
+  assert.equal(findById(ibTree, "inbox-failed-msg-m-sender-gone"), null);
 
   const humanCard = findById(ibTree, "inbox-failed-msg-m-human-exited");
   assert.ok(humanCard);
   assert.ok(collectText(humanCard).join(" ").includes("undeliverable: recipient exited"));
 
-  const goneCard = findById(ibTree, "inbox-failed-msg-m-sender-gone");
+  // Opt-in Fleet filter displays unbounced agent-to-agent failure clearly while still excluding bounced
+  findById(ibTree, "inbox-queue-filter-fleet")._handlers.click({}, env.createCx());
+  const ibFleetTree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  assert.equal(findById(ibFleetTree, "inbox-failed-msg-m-bounced"), null);
+  const goneCard = findById(ibFleetTree, "inbox-failed-msg-m-sender-gone");
   assert.ok(goneCard);
   assert.ok(collectText(goneCard).join(" ").includes("undeliverable: recipient exited"));
 

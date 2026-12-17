@@ -8,6 +8,7 @@ import {
   isLeadAddressLive,
   operatorMustActOnReview,
   operatorMustActOnWaitingParent,
+  resolveBeadOwnership,
 } from "./review_ownership.js";
 import {
   isCanonicalTerminal,
@@ -21,6 +22,7 @@ export {
   isLeadAddressLive,
   operatorMustActOnReview,
   operatorMustActOnWaitingParent,
+  resolveBeadOwnership,
 };
 
 export const BOARD_COLUMNS = [
@@ -318,9 +320,10 @@ export function computeCounts(state, liveAgents, allTerminals, precomputedAttent
   const allBeads = Array.isArray(state?.beads) ? state.beads : [];
   const openBeads = allBeads.filter((b) => b.status !== "closed").length;
   const activeRuns = (state?.runs || []).filter((r) => r.status === "starting" || r.status === "running").length;
-  const attentionItems = Array.isArray(precomputedAttention)
+  const rawAttention = Array.isArray(precomputedAttention)
     ? precomputedAttention
     : collectAttentionItems(state, liveAgents, allTerminals);
+  const attentionItems = rawAttention.filter((item) => item?.audience !== "fleet");
   const heldWebhooks = attentionItems.filter((item) => item.kind === "webhook").length;
   const liveShellCount = (allTerminals || []).filter((term) => isShellTerminal(term)).length;
 

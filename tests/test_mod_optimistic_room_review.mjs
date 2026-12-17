@@ -251,8 +251,8 @@ test("3. Rank 11+12+18 (Inbox Review Card & Review Cockpit): optimistic request 
       { id: "b-rev-2", title: "Review Two", status: "in_progress", priority: 2, labels: ["stage:review"], comments: [] },
     ],
     runs: [
-      { id: "r-1", bead_id: "b-rev-1", agent: "coder", machine: "core:A-local", terminal: "core:A-local/t-coder", repo: "/tmp/r", branch: "feat/1", worktree: "/tmp/wt1", status: "completed" },
-      { id: "r-2", bead_id: "b-rev-2", agent: "coder", machine: "core:A-local", terminal: "core:A-local/t-coder", repo: "/tmp/r", branch: "feat/2", worktree: "/tmp/wt2", status: "completed" },
+      { id: "r-1", bead_id: "b-rev-1", agent: "coder", machine: "core:A-local", terminal: "core:A-local/t-coder", lead_addr: "human", repo: "/tmp/r", branch: "feat/1", worktree: "/tmp/wt1", status: "completed" },
+      { id: "r-2", bead_id: "b-rev-2", agent: "coder", machine: "core:A-local", terminal: "core:A-local/t-coder", lead_addr: "human", repo: "/tmp/r", branch: "feat/2", worktree: "/tmp/wt2", status: "completed" },
     ],
     assignments: [
       { bead_id: "b-rev-1", column: "Awaiting merge", owner: "coder", state: "review" },
@@ -648,7 +648,7 @@ test("6. Rank 12+13+18+19: Bead Detail Approve/Merge bg-detach + spinners, Drawe
     identityContext: makeBaseIdentityCtx("box"),
     beads: [{ id: "b-det-2", title: "Detail Spinner Test", status: "in_progress", labels: ["stage:review"] }],
     runs: [
-      { id: "r-det-2", bead_id: "b-det-2", agent: "coder", machine: "core:A-local", terminal: "core:A-local/t1", repo: "/tmp/repo", branch: "feat/det2", worktree: "/tmp/wt2", worktree_kept: true, status: "launch_stalled" },
+      { id: "r-det-2", bead_id: "b-det-2", agent: "coder", machine: "core:A-local", terminal: "core:A-local/t1", lead_addr: "human", repo: "/tmp/repo", branch: "feat/det2", worktree: "/tmp/wt2", worktree_kept: true, status: "launch_stalled" },
     ],
   });
 

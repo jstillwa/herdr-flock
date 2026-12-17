@@ -282,7 +282,7 @@ export function kindBadgeMeta(t, item) {
   if (item.kind === "copilot_memory_upkeep") return { label: "MEMORY UPKEEP", color: t.accent };
   if (item.kind === "copilot_repo_knowledge") return { label: "KNOWLEDGE", color: t.accent };
   if (item.kind === "failed_message") return { label: "FAILED MSG", color: t.blocked };
-  if (item.kind === "needs_you_bead") return { label: item.isFailed ? "BROKEN" : "NEEDS YOU", color: t.blocked };
+  if (item.kind === "needs_you_bead") return { label: item.isFailed ? "BROKEN" : "NEEDS HUMAN", color: t.blocked };
   if (item.kind === "review_bead") return { label: "REVIEW", color: t.done };
   return { label: "ITEM", color: t.muted };
 }

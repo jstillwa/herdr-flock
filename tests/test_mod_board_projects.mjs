@@ -426,7 +426,7 @@ test("17. renderBeadMenuOverlay applies optimistic updates immediately and close
 
 test("29. Parent beads with open children are excluded from askMe badge, rendered in Inbox Waiting on open children, and show clickable children + disabled Move to Done in Task Detail", async () => {
   // 29a. findOpenChildren matches both parent_id and dotted <parent>.<n> IDs, ignores closed & unrelated prefixes, sorts by id
-  const parentBead = { id: "herdr-7z4", title: "Epic parent", status: "in_progress", labels: ["review"] };
+  const parentBead = { id: "herdr-7z4", title: "Epic parent", status: "in_progress", assignee: "human", labels: ["review"] };
   const sampleBeads = [
     parentBead,
     { id: "herdr-7z4.10", title: "Open dotted child", status: "in_progress", labels: [] },
@@ -483,9 +483,9 @@ test("29. Parent beads with open children are excluded from askMe badge, rendere
   assert.equal(findById(inboxTree, "inbox-run-run-parent-stalled"), null);
 
   const inboxText = collectText(inboxTree).join("\n");
-  assert.ok(inboxText.includes("Ask me: 0"), `expected 'Ask me: 0' in Inbox header, got:\n${inboxText}`);
+  assert.ok(inboxText.includes("Needs Human: 0"), `expected 'Needs Human: 0' in Inbox header, got:\n${inboxText}`);
   assert.ok(
-    inboxText.includes("Nothing requires operator attention right now."),
+    inboxText.includes("Nothing needs human attention right now."),
     "expected empty actionable message when askTotal === 0 even with waitingParentBeads",
   );
 
@@ -507,10 +507,10 @@ test("29. Parent beads with open children are excluded from askMe badge, rendere
   assert.equal(env.openOverlayCalls[0].props.overlayKind, "bead-detail");
   assert.equal(env.openOverlayCalls[0].props.beadId, "herdr-7z4.10");
 
-  // 29d. Closing herdr-7z4.10 makes herdr-7z4 actionable again (askMe === 1, rendered in Ask me)
+  // 29d. Closing herdr-7z4.10 makes herdr-7z4 actionable again (askMe === 1, rendered in Needs Human)
   const closedState = makeBaseState({
     beads: [
-      { id: "herdr-7z4", title: "Epic parent", status: "in_progress", labels: ["review"] },
+      { id: "herdr-7z4", title: "Epic parent", status: "in_progress", assignee: "human", labels: ["review"] },
       { id: "herdr-7z4.10", title: "Implement Step 43B UI", status: "closed", labels: [] },
       closedChildBead,
     ],

@@ -262,7 +262,8 @@ test("6. computeCounts excludes closed beads and deleted-bead cleaned runs from 
   const state = makeBaseState({
     beads: [
       { id: "b-closed", status: "closed", labels: ["needs-human", "review"] },
-      { id: "b-open-review", status: "open", labels: ["review"] },
+      { id: "b-open-review", status: "open", assignee: "human", labels: ["review"] },
+      { id: "b-agent-review", status: "open", labels: ["stage:review"] },
     ],
     questions: [
       { id: "q-closed", status: "open", bead_id: "b-closed" },
@@ -272,6 +273,7 @@ test("6. computeCounts excludes closed beads and deleted-bead cleaned runs from 
       {
         id: "r-closed",
         bead_id: "b-closed",
+        lead_addr: "human",
         status: "launch_stalled",
         worktree_kept: true,
         started_at: "2026-04-01T01:00:00Z",
@@ -279,6 +281,7 @@ test("6. computeCounts excludes closed beads and deleted-bead cleaned runs from 
       {
         id: "r-deleted-cleaned",
         bead_id: "b-deleted",
+        lead_addr: "human",
         status: "exited_unreported",
         worktree_kept: false,
         started_at: "2026-04-01T02:00:00Z",
@@ -286,9 +289,17 @@ test("6. computeCounts excludes closed beads and deleted-bead cleaned runs from 
       {
         id: "r-deleted-kept",
         bead_id: "b-kept",
+        lead_addr: "human",
         status: "exited_unreported",
         worktree_kept: true,
         started_at: "2026-04-01T03:00:00Z",
+      },
+      {
+        id: "r-agent-kept",
+        bead_id: "b-agent-kept",
+        status: "exited_unreported",
+        worktree_kept: true,
+        started_at: "2026-04-01T04:00:00Z",
       },
     ],
   });
@@ -301,7 +312,8 @@ test("6. computeCounts excludes closed beads and deleted-bead cleaned runs from 
 
   const counts = helpersMod.computeCounts(state, liveAgents, allTerms);
   // Expected askMe: q-open (1) + b-open-review (1) + r-deleted-kept (1) = 3
-  assert.equal(counts.openBeads, 1);
+  // Agent-owned b-agent-review and r-agent-kept are excluded from askMe (Fleet only).
+  assert.equal(counts.openBeads, 2);
   assert.equal(counts.askMe, 3);
 });
 

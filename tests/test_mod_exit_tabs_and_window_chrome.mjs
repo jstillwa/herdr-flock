@@ -528,9 +528,18 @@ test("Deliverable 1B: collectAttentionItems filters failed /exit notes and exite
     ],
   });
 
-  const items = helpersMod.collectAttentionItems(state, env.agents, env.terminals);
+  const humanItems = helpersMod.collectAttentionItems(state, env.agents, env.terminals);
   assert.deepEqual(
-    items.map((it) => it.id),
+    humanItems.map((it) => it.id),
+    [
+      "failed_message:m-human-request",
+      "failed_message:m-prose-note",
+      "failed_message:m-exit-busy",
+    ],
+  );
+  const allItems = helpersMod.collectAttentionItems(state, env.agents, env.terminals, { includeFleet: true });
+  assert.deepEqual(
+    allItems.map((it) => it.id),
     [
       "failed_message:m-human-request",
       "failed_message:m-worker-report",
@@ -540,7 +549,7 @@ test("Deliverable 1B: collectAttentionItems filters failed /exit notes and exite
       "failed_message:m-exit-busy",
     ],
   );
-  assert.equal(helpersMod.computeCounts(state, env.agents, env.terminals, items).askMe, 6);
+  assert.equal(helpersMod.computeCounts(state, env.agents, env.terminals, allItems).askMe, 3);
 
   const ibView = createView("panel", {}, state);
   const ibTree = renderWithGuard(env, () =>
@@ -551,12 +560,24 @@ test("Deliverable 1B: collectAttentionItems filters failed /exit notes and exite
   assert.equal(findById(ibTree, "inbox-failed-msg-m-watchdog-sender"), null);
   assert.equal(findById(ibTree, "inbox-failed-msg-m-watchdog-alerts-body"), null);
   assert.equal(findById(ibTree, "inbox-failed-msg-m-watchdog-colon-body"), null);
+  // Default Needs Human shows only human-party failed messages
   assert.ok(findById(ibTree, "inbox-failed-msg-m-human-request"));
-  assert.ok(findById(ibTree, "inbox-failed-msg-m-worker-report"));
-  assert.ok(findById(ibTree, "inbox-failed-msg-m-watchdog-timeout"));
   assert.ok(findById(ibTree, "inbox-failed-msg-m-prose-note"));
-  assert.ok(findById(ibTree, "inbox-failed-msg-m-watchdog-bounce"));
   assert.ok(findById(ibTree, "inbox-failed-msg-m-exit-busy"));
+  assert.equal(findById(ibTree, "inbox-failed-msg-m-worker-report"), null);
+  assert.equal(findById(ibTree, "inbox-failed-msg-m-watchdog-timeout"), null);
+  assert.equal(findById(ibTree, "inbox-failed-msg-m-watchdog-bounce"), null);
+
+  // Opt-in Fleet view shows agent-to-agent failed messages while still dropping ignorable /exit & Watchdog noise
+  findById(ibTree, "inbox-queue-filter-fleet")._handlers.click({}, env.createCx());
+  const ibFleetTree = renderWithGuard(env, () =>
+    inboxMod.renderInbox(ibView, env.createCx(), env.theme, state),
+  );
+  assert.equal(findById(ibFleetTree, "inbox-failed-msg-m-exit-raw"), null);
+  assert.equal(findById(ibFleetTree, "inbox-failed-msg-m-watchdog-sender"), null);
+  assert.ok(findById(ibFleetTree, "inbox-failed-msg-m-worker-report"));
+  assert.ok(findById(ibFleetTree, "inbox-failed-msg-m-watchdog-timeout"));
+  assert.ok(findById(ibFleetTree, "inbox-failed-msg-m-watchdog-bounce"));
 });
 
 test("Deliverable 2A: SHARED_KEYS.ROOM_ACTIVE_TERMINAL and renderRoomHeader agent + companion shell tabs (parent, Herdr pane->tab->space, space fallback, and folder matching)", () => {

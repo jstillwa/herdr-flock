@@ -27,7 +27,9 @@ import {
 import { createDropdownSearchState } from "../dropdown.js";
 import {
   classifyBead,
+  hasNeedsHumanLabel,
   operatorMustActOnWaitingParent,
+  resolveBeadOwnership,
 } from "../helpers/beads.js";
 import {
   openBeadDetail,
@@ -286,15 +288,24 @@ function computeInboxData(view, cx, state, liveAgents, allTerms, opts = {}) {
   const beadsById = fleetIndexes.getBeadsByIdObj();
   const allBeads = state.beads || [];
   const attentionItems = fleetIndexes.getAttentionItems(selectedProject);
-  const rankedAll = rankAttentionItems(attentionItems, state, {
-    depCounts: fleetIndexes.getDepCounts(),
-  });
-  const { active: activeRanked, snoozed: snoozedItems } = filterSnoozedAttentionItems(
-    rankedAll,
-    getSnoozedAttentionMap(view.inbox),
+  const fleetAttentionItems = typeof fleetIndexes.getFleetAttentionItems === "function"
+    ? fleetIndexes.getFleetAttentionItems(selectedProject)
+    : [];
+  const depCounts = fleetIndexes.getDepCounts();
+  const rankedHuman = rankAttentionItems(attentionItems, state, { depCounts });
+  const rankedFleetAll = rankAttentionItems(fleetAttentionItems, state, { depCounts });
+  const snoozedMap = getSnoozedAttentionMap(view.inbox);
+  const { active: activeRanked, snoozed: snoozedHuman } = filterSnoozedAttentionItems(
+    rankedHuman,
+    snoozedMap,
   );
+  const { active: activeFleet, snoozed: snoozedFleet } = filterSnoozedAttentionItems(
+    rankedFleetAll,
+    snoozedMap,
+  );
+  const snoozedItems = [...snoozedHuman, ...snoozedFleet];
   const openQuestions = [];
-  for (const item of rankedAll) {
+  for (const item of rankedHuman) {
     if (item.kind === "question") openQuestions.push(item.question);
   }
   if (openQuestions.length > 0 && !openQuestions.some((q) => q.id === view.inbox.selectedQid)) {
@@ -320,6 +331,7 @@ function computeInboxData(view, cx, state, liveAgents, allTerms, opts = {}) {
   }
 
   const waitingParentBeads = [];
+  const fleetWaitingParentBeads = [];
   for (const b of allBeads) {
     if (!b || b.status === "closed") continue;
     if (!beadMatchesProject(b, selectedProject)) continue;
@@ -330,11 +342,17 @@ function computeInboxData(view, cx, state, liveAgents, allTerms, opts = {}) {
       (col === "Needs You" || col === "Awaiting merge") &&
       operatorMustActOnWaitingParent(b, openKids, state, reviewCtx)
     ) {
-      waitingParentBeads.push({ bead: b, col, openChildren: openKids });
+      const entry = { bead: b, col, openChildren: openKids };
+      if (hasNeedsHumanLabel(b.labels) || resolveBeadOwnership(b, state, reviewCtx).explicitHuman) {
+        waitingParentBeads.push(entry);
+      } else {
+        fleetWaitingParentBeads.push(entry);
+      }
     }
   }
 
   const askCount = activeRanked.length;
+  const fleetCount = activeFleet.length;
 
   const projectMessages = (state.messages || []).filter((m) => {
     if (!isProjectFiltered) return true;
@@ -369,8 +387,9 @@ function computeInboxData(view, cx, state, liveAgents, allTerms, opts = {}) {
     selectedProject, isProjectFiltered, beadsById, latestRunsByBead, runsByTerminal,
     assignmentsByBead, profilesBySlug, allTerms, termsLookup, termsByCanonical,
     latestHandoffsByBead, latestMqByBead,
-    rankedAll: activeRanked, snoozedItems, openQuestions, waitingParentBeads,
-    askCount, projectMessages, resolvePartyName,
+    rankedAll: activeRanked, rankedFleet: activeFleet, snoozedItems, openQuestions,
+    waitingParentBeads, fleetWaitingParentBeads,
+    askCount, fleetCount, projectMessages, resolvePartyName,
   };
 }
 
@@ -425,6 +444,17 @@ function buildSplitQueueChildren(view, cx, t, state, connectedMachines, {
   return { children, scrollIndexByKey };
 }
 
+function inboxEmptyStateMessage({ showSnoozed, isFleetView, askCount, fleetCount }) {
+  if (showSnoozed) return "No snoozed items.";
+  if (isFleetView) return "No fleet or agent alerts right now.";
+  if (askCount === 0) {
+    return fleetCount > 0
+      ? `Nothing needs human attention right now. (${fleetCount} agent alert(s) in Fleet)`
+      : "Nothing needs human attention right now.";
+  }
+  return "No Needs Human items match this filter.";
+}
+
 export function renderInbox(view, cx, t, rawState) {
   const state = projectOptimisticState(view?.client, rawState);
   const ib = view.inbox;
@@ -441,9 +471,10 @@ export function renderInbox(view, cx, t, rawState) {
   const showSnoozed = Boolean(ib.showSnoozed) && data.snoozedItems.length > 0;
   if (ib.showSnoozed && data.snoozedItems.length === 0) ib.showSnoozed = false;
   const activeFilter = ib.queueFilter || "all";
+  const isFleetView = !showSnoozed && activeFilter === "fleet";
   const visibleItems = showSnoozed
     ? data.snoozedItems
-    : filterAttentionByCategory(data.rankedAll, activeFilter);
+    : (isFleetView ? data.rankedFleet : filterAttentionByCategory(data.rankedAll, activeFilter));
   const { item: selectedItem, index: selectedIdx } = resolveSelectedAttentionItem(
     visibleItems,
     ib.selectedAttentionKey,
@@ -495,7 +526,7 @@ export function renderInbox(view, cx, t, rawState) {
         .child(
           div().px(7).py(2).rounded(6).bg(data.askCount > 0 ? t.blocked + "22" : t.surface)
             .text_size(11).font_semibold().text_color(data.askCount > 0 ? t.blocked : t.muted)
-            .child(`Ask me: ${data.askCount}`),
+            .child(`Needs Human: ${data.askCount}`),
         )
         .child(div().px(7).py(2).rounded(6).bg(t.surface).text_size(11).text_color(t.muted).child(`Everyone: ${data.projectMessages.length}`))
         .when(data.isProjectFiltered, (el) =>
@@ -566,6 +597,7 @@ export function renderInbox(view, cx, t, rawState) {
       el.child(
         renderFocusModePanes(view, cx, t, state, connectedMachines, {
           rankedAll: data.rankedAll,
+          rankedFleet: data.rankedFleet,
           visibleItems,
           snoozedItems: data.snoozedItems,
           selectedItem,
@@ -586,12 +618,13 @@ export function renderInbox(view, cx, t, rawState) {
               .flex_1().min_w(0).h_full().min_h(0).rounded(9).border_1().border_color(t.border).bg(t.chrome)
               .child(
                 h_flex().flex_none().px(12).py(9).justify_between().items_center().border_b(1).border_color(t.border)
-                  .child(div().text_size(12.5).font_semibold().child("Ask me"))
-                  .child(div().text_size(11).text_color(t.dim).child(`${data.askCount} item(s)`)),
+                  .child(div().text_size(12.5).font_semibold().child(isFleetView ? "Fleet alerts" : "Needs Human"))
+                  .child(div().text_size(11).text_color(t.dim).child(isFleetView ? `${data.fleetCount} alert(s)` : `${data.askCount} item(s)`)),
               )
               .child(
                 renderQueueFilterBar(view, t, {
                   rankedAll: data.rankedAll,
+                  rankedFleet: data.rankedFleet,
                   visibleItems,
                   snoozedItems: data.snoozedItems,
                   activeFilter,
@@ -611,18 +644,15 @@ export function renderInbox(view, cx, t, rawState) {
                   .when(visibleItems.length === 0, (inner) =>
                     inner.child(
                       div().p(14).rounded(8).bg(t.surface).border_1().border_color(t.border).text_size(12).text_color(t.dim)
-                        .child(
-                          showSnoozed
-                            ? "No snoozed items."
-                            : (data.askCount === 0
-                              ? "Nothing requires operator attention right now."
-                              : "No attention items match this filter."),
-                        ),
+                        .child(inboxEmptyStateMessage({ showSnoozed, isFleetView, askCount: data.askCount, fleetCount: data.fleetCount })),
                     ),
                   )
                   .children(splitQueue.children)
                   .when(!showSnoozed && activeFilter === "all" && data.waitingParentBeads.length > 0, (inner) =>
                     inner.child(renderWaitingParentsSection(t, data.waitingParentBeads, openBeadDetail, view)),
+                  )
+                  .when(isFleetView && data.fleetWaitingParentBeads.length > 0, (inner) =>
+                    inner.child(renderWaitingParentsSection(t, data.fleetWaitingParentBeads, openBeadDetail, view)),
                   ),
               ),
           )

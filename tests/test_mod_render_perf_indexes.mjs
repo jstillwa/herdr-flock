@@ -1098,7 +1098,7 @@ test("16. FFI call-count & GPUI node-budget gate across all 12 views at live fle
     const labels = [`project:proj-${i % 4}`];
     if (i < 16) { status = "open"; col = "Awaiting merge"; labels.push("stage:review"); }
     else if (i < 19) { status = "in_progress"; col = "In Progress"; }
-    else if (i < 22) { status = "open"; col = "Needs You"; labels.push("stage:needs-human"); }
+    else if (i < 35) { status = "open"; col = "Needs You"; labels.push("stage:needs-human"); }
     beads.push({ id: bid, title: `Bead ${i}`, status, priority: i % 4, labels, updated_at: nowIso });
     assignments.push({ bead_id: bid, owner: "coder", column: col, terminal: `core:core-remote/t${i % 98}`, terminal_live: i >= 16 && i < 19, run_id: `run-${i % 180}` });
   }
@@ -1243,7 +1243,7 @@ test("16. FFI call-count & GPUI node-budget gate across all 12 views at live fle
   const expandedTree = inboxMod.renderInbox(panelView, cx, env.theme, state);
   assert.ok(countQueueItems(expandedTree) > inboxMod.DEFAULT_QUEUE_LIMIT, "Show more should expand visible Ask Me items");
   assert.ok(findById(expandedTree, "inbox-queue-reset-limit"), "expected Top 15 reset button after expanding");
-  findById(expandedTree, "inbox-queue-filter-review")._handlers.click({}, cx);
+  findById(expandedTree, "inbox-queue-filter-fleet")._handlers.click({}, cx);
   assert.equal(panelView.inbox.queueLimit, inboxMod.DEFAULT_QUEUE_LIMIT);
 });
 
