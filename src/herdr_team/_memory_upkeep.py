@@ -18,7 +18,7 @@ from herdr_team._memory_upkeep_apply import (
 )
 from herdr_team.agents import ROLE_MEMORY_CHAR_LIMIT
 from herdr_team.config import SummaryConfig, TeamConfig, load_config
-from herdr_team.protocol import load_worker_protocol
+from herdr_team.protocol import load_lead_protocol, load_worker_protocol
 
 _QUOTED_SEGMENT_RE = re.compile(r"""(['"`])(?:(?=(\\?))\2.)*?\1""")
 _HISTORICAL_PHRASE_RE = re.compile(
@@ -545,7 +545,7 @@ def run_memory_upkeep_pass(
     clean_proj = (project or "").strip()
     repo_dirs = _discover_repos(store, repo=repo, project=clean_proj, cfg=cfg)
     repo_contexts = _gather_repo_contexts(repo_dirs)
-    protocol_text = load_worker_protocol()
+    protocol_text = f"{load_worker_protocol()}\n\n{load_lead_protocol()}"
     org_text = _gather_org_rules_text(org_rules_text)
 
     role_states = store.list_agent_state(project="global", limit=500)

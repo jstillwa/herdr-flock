@@ -1,4 +1,4 @@
-"""Tests for versioned WORKER-PROTOCOL.md, repo PROC-Bead-Workflow.md injection, and wheel packaging."""
+"""Tests for versioned WORKER-PROTOCOL.md, LEAD-PROTOCOL.md, repo PROC injection, and wheel packaging."""
 
 from __future__ import annotations
 
@@ -14,7 +14,11 @@ import pytest
 
 from herdr_team import cli
 from herdr_team.protocol import (
+    LEAD_PROTOCOL_VERSION,
     WORKER_PROTOCOL_VERSION,
+    lead_protocol_path,
+    load_lead_protocol,
+    load_protocol,
     load_worker_protocol,
     worker_protocol_path,
 )
@@ -28,14 +32,21 @@ def test_worker_protocol_doc_is_versioned_generic_and_current_truth() -> None:
     assert proto_path.is_file()
     proto = load_worker_protocol()
     assert proto == proto_path.read_text(encoding="utf-8").strip()
+    assert load_protocol(is_lead=False) == proto
     assert f"Version: {WORKER_PROTOCOL_VERSION}" in proto
 
     for required in (
+        '<protocol role="worker">',
+        "<role>",
+        "<workflow>",
+        "<git_and_worktrees>",
+        "<board_and_messaging>",
+        "<handoff_and_memory>",
+        "<constraints>",
         "team beads show",
         "team beads comment",
-        "One bead = one branch",
         "<type>(<area>): <summary>",
-        "Never merge, push, rebase onto `main`",
+        "Unless explicitly instructed by the Lead or human operator",
         "team clean",
         "stage:*",
         "team ask",
@@ -49,9 +60,48 @@ def test_worker_protocol_doc_is_versioned_generic_and_current_truth() -> None:
     ):
         assert required in proto, f"WORKER-PROTOCOL.md missing expected guidance: {required}"
 
+    assert "Never merge, push, rebase onto `main`" not in proto
+
     lower = proto.lower()
     for forbidden in ("herdr-app", "pytest", "test_mod_", "ruff", "herdr-app check", ".project/reports"):
         assert forbidden not in lower, f"WORKER-PROTOCOL.md must stay generic (found {forbidden!r})"
+
+    assert _HISTORY_WORDS_RE.search(proto) is None
+
+
+def test_lead_protocol_doc_is_versioned_generic_and_owns_integration() -> None:
+    proto_path = lead_protocol_path()
+    assert proto_path.is_file()
+    proto = load_lead_protocol()
+    assert proto == proto_path.read_text(encoding="utf-8").strip()
+    assert load_protocol(is_lead=True) == proto
+    assert f"Version: {LEAD_PROTOCOL_VERSION}" in proto
+
+    for required in (
+        '<protocol role="lead">',
+        "<role>",
+        "<workflow>",
+        "<git_and_integration>",
+        "<board_and_messaging>",
+        "<constraints>",
+        "team beads create",
+        "team assign",
+        "team spawn",
+        "team merge",
+        "--queue",
+        "team beads close",
+        "team clean",
+        "team stop",
+        "force-push",
+    ):
+        assert required in proto, f"LEAD-PROTOCOL.md missing expected guidance: {required}"
+
+    assert proto.index("team assign") < proto.index("team spawn")
+    assert "MUST NOT merge into `main`" not in proto
+
+    lower = proto.lower()
+    for forbidden in ("herdr-app", "pytest", "test_mod_", "ruff", "herdr-app check", ".project/reports"):
+        assert forbidden not in lower, f"LEAD-PROTOCOL.md must stay generic (found {forbidden!r})"
 
     assert _HISTORY_WORDS_RE.search(proto) is None
 
@@ -119,6 +169,7 @@ def test_spawn_prompt_injects_worker_protocol_once_without_old_duplicated_bullet
 
     proto = load_worker_protocol()
     assert sys_prompt.count(proto) == 1
+    assert load_lead_protocol() not in sys_prompt
     assert "TEAM_PROJECT=sample-proj" in sys_prompt
     assert "--project sample-proj" in sys_prompt
 
@@ -131,6 +182,49 @@ def test_spawn_prompt_injects_worker_protocol_once_without_old_duplicated_bullet
         "Inspect or comment on beads with `team beads show <bead_id>`",
     ):
         assert old_bullet not in sys_prompt, f"Old duplicated bullet still present: {old_bullet!r}"
+
+
+def test_lead_spawn_injects_lead_protocol_without_worker_git_ban(
+    env_setup: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = env_setup["cfg"]
+    hub = env_setup["hub"]
+    bd = env_setup["bd"]
+    hc = env_setup["hc"]
+    repo_dir = env_setup["repo_dir"]
+
+    rc = cli.main(
+        [
+            "spawn",
+            "orchestrator",
+            "--as-lead",
+            "--on",
+            "local",
+            "--repo",
+            str(repo_dir),
+            "--project",
+            "sample-proj",
+            "--json",
+        ],
+        cfg=cfg,
+        hub_client=hub,
+        bd_client=bd,
+        hc_runner=hc,
+        agent_dirs=[AGENTS_DIR],
+    )
+    assert rc == 0
+    capsys.readouterr()
+    call = [c for c in hc.calls if len(c) > 1 and c[1] == "run"][-1]
+    sys_prompt = call[call.index("--append-system-prompt") + 1]
+
+    lead_proto = load_lead_protocol()
+    assert sys_prompt.count(lead_proto) == 1
+    assert load_worker_protocol() not in sys_prompt
+    assert "TEAM_IS_LEAD=1" in sys_prompt
+    assert "MUST NOT merge into `main`" not in sys_prompt
+    assert "team merge" in sys_prompt
+    assert "team clean" in sys_prompt
 
 
 def test_spawn_prompt_injects_repo_proc_only_when_present_local_and_remote(
@@ -331,6 +425,9 @@ def test_worker_protocol_ships_in_wheel(tmp_path: Path) -> None:
     assert len(wheels) == 1
     with zipfile.ZipFile(wheels[0]) as zf:
         names = set(zf.namelist())
-        target = "herdr_team/protocol/WORKER-PROTOCOL.md"
-        assert target in names, f"{target} missing from wheel"
-        assert zf.read(target) == worker_protocol_path().read_bytes()
+        for target, src_path in (
+            ("herdr_team/protocol/WORKER-PROTOCOL.md", worker_protocol_path()),
+            ("herdr_team/protocol/LEAD-PROTOCOL.md", lead_protocol_path()),
+        ):
+            assert target in names, f"{target} missing from wheel"
+            assert zf.read(target) == src_path.read_bytes()

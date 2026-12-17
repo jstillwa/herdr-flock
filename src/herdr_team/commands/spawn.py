@@ -442,7 +442,7 @@ def _build_spawn_launch_argv(
     )
     system_prompt = build_system_prompt(
         ctx.profile,
-        env_header=f"{env_header}\n\n{_format_herdr_runtime_override()}",
+        env_header=f"{env_header}\n\n{_format_herdr_runtime_override(is_lead=ctx.is_lead)}",
         extra_sections=final_extra_sections,
     )
     return build_harness_argv(
