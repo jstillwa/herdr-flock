@@ -16,7 +16,7 @@ from herdr_team.handoffs import format_bead_current_state
 from herdr_team.herdr import HcRunner, HerdrError, hc_exec, hc_get
 from herdr_team.hub_client import HubClient
 from herdr_team.identity import IdentityContext, discover_identity_context
-from herdr_team.protocol import load_worker_protocol
+from herdr_team.protocol import load_protocol
 
 
 def _check_not_recursive_temp(
@@ -99,19 +99,19 @@ def _format_env_header(
 def _format_lead_instructions(*, machine: str, repo_path: str, project: str = "") -> str:
     proj_flag = f" --project {project}" if project else ""
     return (
-        "Lead Delegation Instructions:\n"
-        "- You are running as a Team Lead (team.lead=1) and may create beads and delegate work.\n"
-        f'- Create and track work items on the Board via `team beads create "<title>"{proj_flag}`.\n'
-        f"- FIRST reuse live persistent teammates via `team assign <agent> <bead_id>{proj_flag}` "
-        "(check live floor with `hc ls --all --json`). If that teammate is busy, `team assign` "
-        "automatically queues the bead FIFO to their existing terminal -- do NOT spawn duplicate "
-        "terminals for an already-open specialist.\n"
-        f"- Use `team spawn <agent> <bead_id> --on {machine} --repo {repo_path}{proj_flag}` ONLY "
-        "when no persistent terminal for that agent is open (or pass `--spawn-if-missing` to "
-        "`team assign`), or when you explicitly need parallel isolated git worktrees.\n"
-        "- Monitor worker runs, resolve or escalate blockers, and verify results before closing beads.\n"
-        '- Stop finished or unneeded child runs deliberately with `team stop <run|terminal> --reason "..."` '
-        "so they are not flagged for retry."
+        "Lead Runtime Context:\n"
+        f"- Target machine: `{machine}`; repository: `{repo_path}`{f'; project: `{project}`' if project else ''}.\n"
+        f'- Create and track work items via `team beads create "<title>"{proj_flag}`.\n'
+        f"- Reuse live persistent teammates first via `team assign <agent> <bead_id>{proj_flag}` "
+        "(inspect active terminals with `hc ls --all --json`). When a teammate is busy, `team assign` "
+        "queues the bead FIFO to their existing terminal so specialist terminals stay consolidated.\n"
+        f"- Call `team spawn <agent> <bead_id> --on {machine} --repo {repo_path}{proj_flag}` when no "
+        "persistent terminal for that specialist is open (or pass `--spawn-if-missing` to `team assign`), "
+        "or when you need parallel isolated git worktrees.\n"
+        "- Review completed worktrees, integrate verified branches via `team merge <bead_id>` / "
+        "`team merge <bead_id> --queue` (or direct git integration when resolving conflicts or cutting releases), "
+        "close verified beads with `team beads close`, clean up retired worktrees with `team clean`, and stop "
+        'finished child runs deliberately with `team stop <run|terminal> --reason "..."`.'
     )
 
 
@@ -119,8 +119,8 @@ def _format_project_beads_protocol(project: str) -> str:
     return f"Project Scope:\n- TEAM_PROJECT={project}\n- Project flag: `--project {project}`"
 
 
-def _format_herdr_runtime_override() -> str:
-    return load_worker_protocol()
+def _format_herdr_runtime_override(*, is_lead: bool = False) -> str:
+    return load_protocol(is_lead=is_lead)
 
 
 _REPO_PROC_REL_PATH = (".agent", "project", "PROC-Bead-Workflow.md")

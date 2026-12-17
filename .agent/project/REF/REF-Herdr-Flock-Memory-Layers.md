@@ -12,7 +12,7 @@ All memory and context is current operating knowledge. Every line must be accura
 | --- | --- | --- | --- |
 | Org | Optional org baseline repo (`$HERDR_ORG_BASELINE_DIR`) | Organization-wide standards, processes, how-tos | Harness loads `AGENTS.md`/`BASELINE.md` when configured |
 | Repo | `<repo>/.agent/project/{REF,PROC,STD}` + `PROJECT_AGENTS.md` | Repo-specific invariants, commands, gates, paths | `agent-ctx` search; matching sections injected |
-| Flock protocol | herdr-flock (doc shipped with the extension) | How flock agents work: beads, `team complete`, one bead per branch, stage labels, never merge or push | Every herdr-flock spawn |
+| Flock protocol | herdr-flock (docs shipped with the extension) | Role-scoped operating protocols (`WORKER-PROTOCOL.md` for workers, `LEAD-PROTOCOL.md` for Team Leads): beads, `team complete`, worktree boundaries, integration ownership, and stage labels | Every herdr-flock spawn (selected by `is_lead`) |
 | Role | Hub DB, global scope per role (`team state memory`) | Knowledge a role applies on any project (for example "designer: check contrast in both themes") | Every spawn of that role |
 | Bead | The bead itself: comments plus its structured handoff (`team complete`) | Work state: progress, decisions, what is next, verification | The agent assigned to that bead receives its latest handoff and recent comments |
 

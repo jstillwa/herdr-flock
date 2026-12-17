@@ -477,11 +477,12 @@ def test_spawn_worker_places_herdr_runtime_override_after_memory_and_handoff(
     sys_prompt = call[call.index("--append-system-prompt") + 1]
 
     idx_mem = sys_prompt.index("Global role memory note: check build scripts carefully.")
-    idx_override = sys_prompt.index("# Herdr Flock Worker Protocol")
+    idx_override = sys_prompt.index("# Herdr Flock Lead Protocol")
     assert idx_mem < idx_override
+    assert "# Herdr Flock Worker Protocol" not in sys_prompt
     assert "=== ROLLING AGENT HANDOFF ===" not in sys_prompt
     assert "=== GLOBAL HANDOFF ===" not in sys_prompt
-    assert "You are running inside Herdr Team Manager." in sys_prompt
+    assert "running inside Herdr Team Manager." in sys_prompt
     assert "ALWAYS use `team beads` for the Board" not in sys_prompt
     assert "`team beads create`" in sys_prompt
     assert "`team beads list" in sys_prompt

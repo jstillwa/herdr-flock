@@ -49,7 +49,7 @@ At launch, `team spawn` injects the agent's full global role memory (`=== ROLE M
 
 Each spawned worker receives three prompt layers.
 
-- **Worker Protocol**: Built-in guide in `herdr-team` (`src/herdr_team/protocol/WORKER-PROTOCOL.md`).
+- **Role Protocol**: Built-in role-scoped guide in `herdr-team` (`src/herdr_team/protocol/LEAD-PROTOCOL.md` for Team Leads spawned with `--as-lead`, or `src/herdr_team/protocol/WORKER-PROTOCOL.md` for execution workers).
 - **Repository Bead Workflow**: `.agent/project/PROC-Bead-Workflow.md` read from the target worktree or repository when present.
 - **Dynamic Project Scope and Standing Context Rules**: `TEAM_PROJECT` when set, matching enabled rules from `team-hub` (`=== STANDING CONTEXT RULES ===`), and stored agent memory and handoff state.
 
@@ -446,7 +446,7 @@ Inspect, save, convert, sync, and delete agent profiles (`agents/<slug>.md`).
 
 ### `team rules`
 
-Manage standing context rules stored on `team-hub`. At spawn time, `team spawn` injects matching rules (`=== STANDING CONTEXT RULES ===`) alongside `WORKER-PROTOCOL.md` and `.agent/project/PROC-Bead-Workflow.md`.
+Manage standing context rules stored on `team-hub`. At spawn time, `team spawn` injects matching rules (`=== STANDING CONTEXT RULES ===`) alongside the role protocol (`LEAD-PROTOCOL.md` or `WORKER-PROTOCOL.md`) and `.agent/project/PROC-Bead-Workflow.md`.
 
 | Subcommand | Signature and Options |
 | --- | --- |

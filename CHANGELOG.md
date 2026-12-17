@@ -7,6 +7,12 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-17
+
+### Changed
+
+- Split shipped runtime spawn protocol by role into `LEAD-PROTOCOL.md` (v1, injected for `--as-lead` Team Leads with explicit git integration, `team merge`, pushing/PR, `team beads close`, and `team clean` ownership) and `WORKER-PROTOCOL.md` (v2, injected for non-lead workers with positive, structured XML prompt framing, explicit rationale, and Lead/operator override support for rebasing/pushing/branch ops) (`src/herdr_team/protocol/`, `commands/spawn.py`, `commands/_spawn_prompt.py`, `_memory_upkeep.py`).
+
 ## [0.4.2] - 2026-12-16
 
 ### Added
