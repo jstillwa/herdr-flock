@@ -106,13 +106,14 @@ export function clearAllSnoozedAttention(view, evCx) {
 
 export function renderQueueFilterBar(view, t, {
   rankedAll,
+  rankedFleet = [],
   visibleItems,
   snoozedItems,
   activeFilter,
   showSnoozed,
 }) {
   const ib = view.inbox;
-  const countsByCat = { all: rankedAll.length, decide: 0, review: 0, broken: 0 };
+  const countsByCat = { all: rankedAll.length, decide: 0, review: 0, broken: 0, fleet: rankedFleet.length };
   for (const it of rankedAll) {
     if (it.category && countsByCat[it.category] !== undefined) {
       countsByCat[it.category] += 1;
@@ -132,7 +133,12 @@ export function renderQueueFilterBar(view, t, {
     .children(
       ATTENTION_FILTERS.map((f) => {
         const cnt = countsByCat[f.id] || 0;
-        const label = cnt > 0 && f.id !== "all" ? `${f.label} (${cnt})` : f.label;
+        const label = cnt > 0 ? `${f.label} (${cnt})` : f.label;
+        const tooltip = f.id === "fleet"
+          ? "Inspect agent-owned reviews, failures, and stalled runs (excluded from Needs Human badge)"
+          : (f.id === "all"
+            ? "Show all items that require human operator attention"
+            : `Filter Needs Human queue: ${f.label}`);
         return pill(
           t,
           `inbox-queue-filter-${f.id}`,
@@ -149,7 +155,7 @@ export function renderQueueFilterBar(view, t, {
             px: 7,
             py: 3,
             textSize: 10.5,
-            tooltip: `Filter attention queue: ${f.label}`,
+            tooltip,
           },
         );
       }),
@@ -536,8 +542,15 @@ export function renderFocusQueueRow(view, t, state, item, idx, { selected, assig
     );
 }
 
+function focusEmptyStateMessage(isSnoozed, activeFilter) {
+  if (isSnoozed) return "No snoozed items.";
+  if (activeFilter === "fleet") return "No fleet or agent alerts right now.";
+  return "All clear - nothing needs human attention in this filter.";
+}
+
 export function renderFocusModePanes(view, cx, t, state, connectedMachines, {
   rankedAll,
+  rankedFleet = [],
   visibleItems,
   snoozedItems,
   selectedItem,
@@ -547,6 +560,7 @@ export function renderFocusModePanes(view, cx, t, state, connectedMachines, {
 }) {
   const ib = view.inbox;
   const isSnoozed = Boolean(ib.showSnoozed);
+  const activeFilter = ib.queueFilter || "all";
   let detailBody = null;
   if (selectedItem) {
     if (selectedItem.kind === "webhook") {
@@ -583,9 +597,10 @@ export function renderFocusModePanes(view, cx, t, state, connectedMachines, {
         .child(
           renderQueueFilterBar(view, t, {
             rankedAll,
+            rankedFleet,
             visibleItems,
             snoozedItems,
-            activeFilter: ib.queueFilter || "all",
+            activeFilter,
             showSnoozed: isSnoozed,
           }),
         )
@@ -609,11 +624,7 @@ export function renderFocusModePanes(view, cx, t, state, connectedMachines, {
                   .border_color(t.border)
                   .text_size(12)
                   .text_color(t.dim)
-                  .child(
-                    isSnoozed
-                      ? "No snoozed items."
-                      : "All clear - nothing requires operator attention in this filter.",
-                  ),
+                  .child(focusEmptyStateMessage(isSnoozed, activeFilter)),
               ),
             )
             .children(

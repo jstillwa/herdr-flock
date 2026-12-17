@@ -36,7 +36,7 @@ export function renderAttentionCounterOverlay(view, _cx, t, state, _ov) {
 
   const statusText = snoozeRem
     ? `Paused ${snoozeRem}`
-    : (inQuiet ? "Quiet hours" : (count > 0 ? "Needs you" : "All clear"));
+    : (inQuiet ? "Quiet hours" : (count > 0 ? "Needs Human" : "All clear"));
 
   return v_flex()
     .id("ov-attention-counter-root")

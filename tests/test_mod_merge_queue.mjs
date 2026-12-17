@@ -86,6 +86,7 @@ test("2. Review cockpit and Inbox review card render merge queue badge and Queue
         agent: "coder",
         machine: "core:A-local",
         terminal: "core:A-local/t1",
+        lead_addr: "human",
         status: "completed",
         repo: "/tmp/repo",
         worktree: "/tmp/wt-10",

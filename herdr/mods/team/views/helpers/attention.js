@@ -14,10 +14,11 @@ export {
 } from "./attention_collect.js";
 
 export const ATTENTION_FILTERS = Object.freeze([
-  Object.freeze({ id: "all", label: "All" }),
+  Object.freeze({ id: "all", label: "Needs Human" }),
   Object.freeze({ id: "decide", label: "Decide" }),
   Object.freeze({ id: "review", label: "Review" }),
   Object.freeze({ id: "broken", label: "Broken" }),
+  Object.freeze({ id: "fleet", label: "Fleet" }),
 ]);
 
 export function computeBeadDependentsCountMap(allBeads) {
@@ -253,8 +254,12 @@ export function filterSnoozedAttentionItems(items, snoozedMap, nowMs = Date.now(
 
 export function filterAttentionByCategory(items, category = "all") {
   const list = Array.isArray(items) ? items : [];
-  if (!category || category === "all") return list;
-  return list.filter((item) => (item.category || attentionCategory(item)) === category);
+  if (category === "fleet") {
+    return list.filter((item) => item?.audience === "fleet");
+  }
+  const humanOnly = list.filter((item) => item?.audience !== "fleet");
+  if (!category || category === "all") return humanOnly;
+  return humanOnly.filter((item) => (item.category || attentionCategory(item)) === category);
 }
 
 export function parseDiffStatCounts(diff) {
@@ -307,9 +312,16 @@ function normalizeMatchTerminal(rawAddr, machineHint, idCtx) {
   return clean;
 }
 
+function defaultStalledRunIsHuman(run, bead) {
+  if (String(run?.lead_addr || "").trim().toLowerCase() === "human") return true;
+  if (String(bead?.assignee || "").trim().toLowerCase() === "human") return true;
+  const labels = Array.isArray(bead?.labels) ? bead.labels : [];
+  return labels.includes("stage:needs-human") || labels.includes("needs-human");
+}
+
 export function collectStalledQueueAttentionItems(
   state,
-  { beadById, closedBeadIds, skippedParentBeadIds, matchesProject, idCtx },
+  { beadById, closedBeadIds, skippedParentBeadIds, matchesProject, idCtx, isRunExplicitlyHuman = null },
 ) {
   const rawDismissed = shared(SHARED_KEYS.DISMISSED_STALL_RUNS);
   const dismissedSet = new Set(Array.isArray(rawDismissed) ? rawDismissed.map(String) : []);
@@ -352,13 +364,18 @@ export function collectStalledQueueAttentionItems(
 
     seenRunIds.add(rid);
     const word = count === 1 ? "message" : "messages";
+    const bead = r.bead_id ? (beadById.get(r.bead_id) || null) : null;
+    const isHuman = typeof isRunExplicitlyHuman === "function"
+      ? Boolean(isRunExplicitlyHuman(r, bead))
+      : defaultStalledRunIsHuman(r, bead);
     out.push({
       id: `stalled_agent_queue:${rid}`,
       key: `stalled_agent_queue:${rid}`,
       kind: "stalled_agent_queue",
-      notifiable: true,
+      audience: isHuman ? "human" : "fleet",
+      notifiable: isHuman,
       beadId: r.bead_id || "",
-      bead: r.bead_id ? (beadById.get(r.bead_id) || null) : null,
+      bead,
       project: r.project || "",
       run: r,
       queuedCount: count,
@@ -388,13 +405,18 @@ export function collectStalledQueueAttentionItems(
     if (!matchesProject(si.bead_id || "", si.project || "", si.terminal || "")) continue;
     const count = Math.max(1, Number(si.queued_count || 0));
     const word = count === 1 ? "message" : "messages";
+    const bead = si.bead_id ? (beadById.get(si.bead_id) || null) : null;
+    const isHuman = typeof isRunExplicitlyHuman === "function"
+      ? Boolean(isRunExplicitlyHuman(linkedRun, bead))
+      : defaultStalledRunIsHuman(linkedRun, bead);
     out.push({
       id: `stalled_agent_queue:${rid}`,
       key: `stalled_agent_queue:${rid}`,
       kind: "stalled_agent_queue",
-      notifiable: true,
+      audience: isHuman ? "human" : "fleet",
+      notifiable: isHuman,
       beadId: si.bead_id || "",
-      bead: si.bead_id ? (beadById.get(si.bead_id) || null) : null,
+      bead,
       project: si.project || "",
       run: linkedRun,
       queuedCount: count,

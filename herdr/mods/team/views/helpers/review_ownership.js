@@ -464,12 +464,16 @@ function resolveBeadLeadState(bead, ctx, visited = new Set()) {
   if (directLead === HUMAN_SENTINEL) {
     return { mustHumanAct: true, liveLead: false, explicitHuman: true, reason: "explicit_human_lead" };
   }
-  if (!directLead && (assignment?.owner === HUMAN_SENTINEL || bead.assignee === HUMAN_SENTINEL)) {
+  if (assignment?.owner === HUMAN_SENTINEL || bead.assignee === HUMAN_SENTINEL) {
     return { mustHumanAct: true, liveLead: false, explicitHuman: true, reason: "explicit_human_owner" };
   }
   if (directLead) {
     if (isLeadAddressLive(directLead, ctx, { unresolved: directUnresolved, machine: directMachine })) {
       return { mustHumanAct: false, liveLead: true, explicitHuman: false, reason: "live_direct_lead" };
+    }
+    const directProj = beadProjectSlugLocal(bead) || String(latestRun?.project || assignment?.project || "").trim();
+    if (directProj && ctx.liveLeadsByProject.get(directProj)?.size > 0) {
+      return { mustHumanAct: false, liveLead: true, explicitHuman: false, reason: "live_project_lead_handoff" };
     }
     return { mustHumanAct: true, liveLead: false, explicitHuman: false, reason: "dead_direct_lead" };
   }
@@ -550,13 +554,17 @@ function resolveBeadLeadState(bead, ctx, visited = new Set()) {
   return { mustHumanAct: true, liveLead: false, explicitHuman: false, reason: "no_live_lead" };
 }
 
-export function operatorMustActOnReview(bead, state, opts = {}) {
+export function resolveBeadOwnership(bead, state, opts = {}) {
   const ctx = buildReviewOwnershipContext(
     state,
     opts?.terminals ?? state?.terminals,
     opts,
   );
-  return resolveBeadLeadState(bead, ctx, new Set()).mustHumanAct;
+  return resolveBeadLeadState(bead, ctx, new Set());
+}
+
+export function operatorMustActOnReview(bead, state, opts = {}) {
+  return resolveBeadOwnership(bead, state, opts).mustHumanAct;
 }
 
 export function operatorMustActOnWaitingParent(bead, openChildren, state, opts = {}) {

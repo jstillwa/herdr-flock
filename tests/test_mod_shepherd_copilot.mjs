@@ -80,6 +80,8 @@ test("2. Inbox renders Shepherd Digest Markdown card, triage Retry/Reassign/Spli
     hubFeatures: ["snapshot", "context_rules", "shepherd_copilot"],
     beads: [
       { id: "bd-10", title: "Stalled task", status: "in_progress", labels: ["project:alpha"], priority: 1 },
+      { id: "bd-9", title: "Closed retro task", status: "closed", labels: ["project:alpha"], priority: 2 },
+      { id: "bd-11", title: "Closed knowledge task", status: "closed", labels: ["project:alpha"], priority: 2 },
     ],
     runs: [
       {
@@ -166,9 +168,13 @@ test("2. Inbox renders Shepherd Digest Markdown card, triage Retry/Reassign/Spli
   view.client.hubToken = "tok";
 
   const items = helpersMod.collectAttentionItems(view.client.state, [], []);
-  assert.ok(items.some((it) => it.kind === "stalled_run" && it.triageProposal?.id === "cop-triage-1"));
+  assert.ok(items.some((it) => it.kind === "copilot_triage" && it.proposal?.id === "cop-triage-1"));
   assert.ok(items.some((it) => it.kind === "copilot_rule" && it.proposal?.id === "cop-rule-1"));
   assert.ok(items.some((it) => it.kind === "copilot_repo_knowledge" && it.proposal?.id === "cop-rk-1"));
+  assert.ok(!items.some((it) => it.kind === "stalled_run"), "agent stalled_run belongs in Fleet, not default Needs Human");
+
+  const itemsWithFleet = helpersMod.collectAttentionItems(view.client.state, [], [], { includeFleet: true });
+  assert.ok(itemsWithFleet.some((it) => it.kind === "stalled_run" && it.audience === "fleet" && it.triageProposal?.id === "cop-triage-1"));
 
   const tree = renderWithGuard(env, () => inboxMod.renderInbox(view, env.createCx(), env.theme, view.client.state));
   assertVisitedTooltips(tree, "inbox-copilot");

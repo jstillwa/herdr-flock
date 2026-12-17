@@ -112,6 +112,7 @@ test("81. Attention Queue ranks prompts > blocking questions > questions > webho
       { id: "b-crash", title: "Broken worker", status: "in_progress", priority: 2, labels: ["stage:failed", "project:alpha"] },
       { id: "b-rev-old", title: "Older review", status: "in_progress", priority: 2, labels: ["stage:review", "project:alpha"], updated_at: "2026-12-01T11:30:00Z" },
       { id: "b-rev-new", title: "Newer review", status: "in_progress", priority: 0, labels: ["stage:review", "project:alpha"], updated_at: "2026-12-01T11:55:00Z" },
+      { id: "b-fleet-rev", title: "Agent fleet review", status: "in_progress", priority: 1, labels: ["stage:review", "project:alpha"], updated_at: "2026-12-01T11:56:00Z" },
     ],
     questions: [
       { id: "q-leaf", bead_id: "b-q-leaf", agent: "coder", question: "Color?", options: ["Blue", "Red"], status: "open", created_at: "2026-12-01T11:00:00Z" },
@@ -123,6 +124,7 @@ test("81. Attention Queue ranks prompts > blocking questions > questions > webho
         bead_id: "b-crash",
         agent: "reviewer",
         machine: "core:A-local",
+        lead_addr: "human",
         project: "alpha",
         status: "exited_unreported",
         started_at: "2026-12-01T11:40:00Z",
@@ -132,6 +134,7 @@ test("81. Attention Queue ranks prompts > blocking questions > questions > webho
         bead_id: "b-rev-old",
         agent: "coder",
         machine: "core:A-local",
+        lead_addr: "human",
         project: "alpha",
         status: "completed",
         worktree: "/tmp/wt-old",
@@ -146,6 +149,7 @@ test("81. Attention Queue ranks prompts > blocking questions > questions > webho
         bead_id: "b-rev-new",
         agent: "coder",
         machine: "core:A-local",
+        lead_addr: "human",
         project: "alpha",
         status: "completed",
         started_at: "2026-12-01T11:50:00Z",
@@ -216,14 +220,23 @@ test("81. Attention Queue ranks prompts > blocking questions > questions > webho
   assert.ok(findById(treeAll, "inbox-queue-filter-decide"));
   assert.ok(findById(treeAll, "inbox-queue-filter-review"));
   assert.ok(findById(treeAll, "inbox-queue-filter-broken"));
+  assert.ok(findById(treeAll, "inbox-queue-filter-fleet"));
   assert.ok(findById(treeAll, "inbox-focus-mode-toggle"));
+  assert.equal(findById(treeAll, "inbox-review-b-fleet-rev"), null, "agent fleet review stays out of default Needs Human");
 
-  // Category filter: Review shows only reviews
-  findById(treeAll, "inbox-queue-filter-review")._handlers.click({}, env.createCx());
+  // Opt-in Fleet filter displays agent fleet review without inflating Needs Human count
+  findById(treeAll, "inbox-queue-filter-fleet")._handlers.click({}, env.createCx());
+  const treeFleet = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
+  assert.ok(findById(treeFleet, "inbox-review-b-fleet-rev"));
+  assert.equal(findById(treeFleet, "inbox-q-q-block"), null);
+
+  // Category filter: Review shows only Needs Human reviews
+  findById(treeFleet, "inbox-queue-filter-review")._handlers.click({}, env.createCx());
   const treeRev = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
   assert.ok(findById(treeRev, "inbox-review-b-rev-old"));
   assert.equal(collectText(findById(treeRev, "inbox-review-owner-b-rev-old")).join(""), "owner: coder-assigned");
   assert.ok(findById(treeRev, "inbox-review-b-rev-new"));
+  assert.equal(findById(treeRev, "inbox-review-b-fleet-rev"), null);
   assert.equal(findById(treeRev, "inbox-agent-blocked-local/t1"), null);
   assert.equal(findById(treeRev, "inbox-q-q-block"), null);
 

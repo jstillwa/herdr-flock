@@ -99,6 +99,7 @@ test("72. collectAttentionItems unifies sidebar badge, Inbox, Board asks_me, fai
         bead_id: "b-stall",
         agent: "coder",
         machine: "local",
+        lead_addr: "human",
         project: "alpha",
         status: "exited_unreported",
         worktree_kept: true,
@@ -175,13 +176,13 @@ test("72. collectAttentionItems unifies sidebar badge, Inbox, Board asks_me, fai
   const ibView = createView("panel", {}, unifiedState);
   const ibUnfiltered = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, unifiedState));
   const ibUnfText = collectText(ibUnfiltered).join("\n");
-  assert.ok(ibUnfText.includes("Ask me: 7"), `expected 'Ask me: 7', got:\n${ibUnfText}`);
+  assert.ok(ibUnfText.includes("Needs Human: 7"), `expected 'Needs Human: 7', got:\n${ibUnfText}`);
   assert.ok(ibUnfText.includes("7 item(s)"), `expected '7 item(s)', got:\n${ibUnfText}`);
 
   env.sharedMap.set("team.project", "alpha");
   const ibAlpha = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, unifiedState));
   const ibAlphaText = collectText(ibAlpha).join("\n");
-  assert.ok(ibAlphaText.includes("Ask me: 6"), `expected 'Ask me: 6', got:\n${ibAlphaText}`);
+  assert.ok(ibAlphaText.includes("Needs Human: 6"), `expected 'Needs Human: 6', got:\n${ibAlphaText}`);
   assert.ok(ibAlphaText.includes("6 item(s)"), `expected '6 item(s)', got:\n${ibAlphaText}`);
   // Dedupe: question renders without duplicate needs-you bead; prompt renders without duplicate needs-you bead; stalled run renders without duplicate needs-you bead
   assert.ok(findById(ibAlpha, "inbox-q-q-ask"));
@@ -254,13 +255,13 @@ test("72. collectAttentionItems unifies sidebar badge, Inbox, Board asks_me, fai
   notifEnv.agents[0].status = "blocked";
   const wave1 = makeBaseState({
     beads: [
-      { id: "b-new-crash", title: "Crashed job", status: "in_progress", labels: ["stage:failed"] },
-      { id: "b-new-rev", title: "Ready review", status: "in_progress", labels: ["stage:review"] },
+      { id: "b-new-crash", title: "Crashed job", status: "in_progress", assignee: "human", labels: ["stage:failed"] },
+      { id: "b-new-rev", title: "Ready review", status: "in_progress", assignee: "human", labels: ["stage:review"] },
     ],
     questions: [{ id: "q-new", agent: "coder", question: "Continue deploy?", status: "open" }],
     webhookEvents: [{ id: "whe-new", webhook_name: "GitHub", status: "held", rendered_prompt: "Deploy prod" }],
-    messages: [{ id: "m-new-fail", to_addr: "local/t9", to_agent: "coder", status: "failed", last_error: "exited", body: "Ping" }],
-    runs: [{ id: "r-new-crash", bead_id: "b-new-crash", agent: "coder", machine: "local", status: "exited_unreported", worktree_kept: true }],
+    messages: [{ id: "m-new-fail", from_addr: "human", to_addr: "local/t9", to_agent: "coder", status: "failed", last_error: "exited", body: "Ping" }],
+    runs: [{ id: "r-new-crash", bead_id: "b-new-crash", agent: "coder", machine: "local", lead_addr: "human", status: "exited_unreported", worktree_kept: true }],
   });
   renderWithGuard(notifEnv, () => sidebarMod.renderSidebar(notifSb, notifEnv.createCx(), notifEnv.theme, wave1));
   assert.equal(notifEnv.setBadgeCalls[notifEnv.setBadgeCalls.length - 1], "6");
@@ -299,7 +300,7 @@ test("72. collectAttentionItems unifies sidebar badge, Inbox, Board asks_me, fai
     ...wave2CleanedRun,
     messages: [
       ...wave2CleanedRun.messages,
-      { id: "m-new-fail-2", to_addr: "local/t8", to_agent: "reviewer", status: "failed", last_error: "timeout", body: "Check PR" },
+      { id: "m-new-fail-2", from_addr: "human", to_addr: "local/t8", to_agent: "reviewer", status: "failed", last_error: "timeout", body: "Check PR" },
     ],
   });
   renderWithGuard(notifEnv, () => sidebarMod.renderSidebar(notifSb, notifEnv.createCx(), notifEnv.theme, wave3));

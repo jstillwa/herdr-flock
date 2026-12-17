@@ -9,7 +9,7 @@ import {
   normalizeTerminalAddress,
 } from "./queue.js";
 import { collectBlockedPrompts } from "./status.js";
-import { buildReviewOwnershipContext, operatorMustActOnReview } from "./review_ownership.js";
+import { buildReviewOwnershipContext, resolveBeadOwnership } from "./review_ownership.js";
 import {
   BOARD_COLUMNS,
   beadMatchesProject,
@@ -183,6 +183,7 @@ function collectHeldWebhookItems(ctx, items) {
       id: `webhook:${ev.id}`,
       key: `webhook:${ev.id}`,
       kind: "webhook",
+      audience: "human",
       notifiable: true,
       beadId: ev.bead_id || "",
       bead: ev.bead_id ? (ctx.beadById.get(ev.bead_id) || null) : null,
@@ -204,6 +205,7 @@ function collectChainEscalationItems(ctx, items) {
       id: `chain_escalation:${cr.id}`,
       key: `chain_escalation:${cr.id}`,
       kind: "chain_escalation",
+      audience: "human",
       notifiable: true,
       beadId: cr.bead_id || "",
       bead: cr.bead_id ? (ctx.beadById.get(cr.bead_id) || null) : null,
@@ -226,6 +228,7 @@ function collectOpenQuestionItems(ctx, items) {
       id: `question:${q.id}`,
       key: `question:${q.id}`,
       kind: "question",
+      audience: "human",
       notifiable: true,
       beadId: q.bead_id || "",
       bead: qBead,
@@ -248,6 +251,7 @@ function collectBlockedPromptItems(ctx, items) {
       id: `prompt:${bp.canonicalAddress || bp.address}`,
       key: `prompt:${bp.canonicalAddress || bp.address}`,
       kind: "prompt",
+      audience: "human",
       notifiable: false,
       beadId: bp.beadId || "",
       bead: bp.bead || (bp.beadId ? (ctx.beadById.get(bp.beadId) || null) : null),
@@ -289,6 +293,21 @@ function isIgnorableFailedMessage(m) {
   return false;
 }
 
+function isHumanPartyMessage(m) {
+  const fromAddr = String(m?.from_addr || "").trim().toLowerCase();
+  const fromAgent = String(m?.from_agent || "").trim().toLowerCase();
+  const toAddr = String(m?.to_addr || "").trim().toLowerCase();
+  const toAgent = String(m?.to_agent || "").trim().toLowerCase();
+  return fromAddr === "human" || fromAgent === "human" || toAddr === "human" || toAgent === "human";
+}
+
+function isRunExplicitlyHuman(run, bead, ctx) {
+  if (String(run?.lead_addr || "").trim().toLowerCase() === "human") return true;
+  if (bead && hasNeedsHumanLabel(bead.labels)) return true;
+  if (bead && resolveBeadOwnership(bead, ctx.state, ctx.reviewCtx).explicitHuman) return true;
+  return false;
+}
+
 function collectFailedMessageItems(ctx, items) {
   for (const m of ctx.state?.messages || []) {
     if (!m || m.status !== "failed") continue;
@@ -296,11 +315,13 @@ function collectFailedMessageItems(ctx, items) {
     if (isIgnorableFailedMessage(m)) continue;
     if (!ctx.matchesProject(m.bead_id || "", m.project || "", m.to_addr || m.from_addr || "")) continue;
     const mBead = m.bead_id ? (ctx.beadById.get(m.bead_id) || null) : null;
+    const isHuman = isHumanPartyMessage(m);
     items.push({
       id: `failed_message:${m.id}`,
       key: `failed_message:${m.id}`,
       kind: "failed_message",
-      notifiable: true,
+      audience: isHuman ? "human" : "fleet",
+      notifiable: isHuman,
       beadId: m.bead_id || "",
       bead: mBead,
       project: m.project || beadProjectSlug(mBead) || "",
@@ -319,6 +340,7 @@ function collectLaunchFailureItems(ctx, items) {
       id: `launch_failure:${f.id}`,
       key: f.beadId ? `crash:${f.beadId}` : `launch_failure:${f.id}`,
       kind: "launch_failure",
+      audience: "human",
       notifiable: true,
       beadId: f.beadId || "",
       bead: f.beadId ? (ctx.beadById.get(f.beadId) || null) : null,
@@ -348,10 +370,10 @@ function indexPendingCopilotProposals(ctx) {
   }
   for (const p of ctx.state?.copilotProposals || []) {
     if (!p || p.status !== "pending") continue;
-    if (p.bead_id && ctx.closedBeadIds.has(p.bead_id)) continue;
+    if (p.target_audience === "lead") continue;
+    if (p.kind === "triage" && p.bead_id && ctx.closedBeadIds.has(p.bead_id)) continue;
     if (!ctx.matchesProject(p.bead_id || "", p.project || "")) continue;
     if (p.kind === "triage") {
-      if (p.target_audience === "lead") continue;
       if (p.recommended_action === "info" && !p.bead_id) continue;
       if (p.run_id && !triageByRunId.has(p.run_id)) triageByRunId.set(p.run_id, p);
       if (p.bead_id && !triageByBeadId.has(p.bead_id)) triageByBeadId.set(p.bead_id, p);
@@ -386,15 +408,18 @@ function collectStalledRunItems(ctx, items, { launchFailedRunIds, triageByRunId,
     if (r.status === "exited_unreported" && assigned?.terminal_live && assigned?.column !== "Needs You") continue;
     if (!ctx.matchesProject(r.bead_id || "", r.project || "", r.terminal || "")) continue;
     if (r.bead_id) stalledBeadIds.add(r.bead_id);
+    const bead = r.bead_id ? (ctx.beadById.get(r.bead_id) || null) : null;
+    const isHuman = isRunExplicitlyHuman(r, bead, ctx);
     const matchedTriage = (r.id && triageByRunId.get(r.id)) || (r.bead_id && triageByBeadId.get(r.bead_id)) || null;
-    if (matchedTriage?.id) attachedTriageIds.add(matchedTriage.id);
+    if (matchedTriage?.id && isHuman) attachedTriageIds.add(matchedTriage.id);
     items.push({
       id: `stalled_run:${r.id}`,
       key: r.bead_id ? `crash:${r.bead_id}` : `stalled_run:${r.id}`,
       kind: "stalled_run",
-      notifiable: true,
+      audience: isHuman ? "human" : "fleet",
+      notifiable: isHuman,
       beadId: r.bead_id || "",
-      bead: r.bead_id ? (ctx.beadById.get(r.bead_id) || null) : null,
+      bead,
       project: r.project || "",
       run: r,
       triageProposal: matchedTriage,
@@ -423,14 +448,17 @@ function collectNeedsYouAndReviewBeadItems(
       if (stalledBeadIds.has(b.id) || chainEscalatedBeadIds.has(b.id)) continue;
       if (!isFailed && questionBeadIds.has(b.id) && (needsHuman || b.status === "blocked")) continue;
       if (!isFailed && blockedPromptBeadIds.has(b.id) && (b.status === "blocked" || needsHuman)) continue;
-      if (!needsHuman && !operatorMustActOnReview(b, ctx.state, ctx.reviewCtx)) continue;
+      const ownership = resolveBeadOwnership(b, ctx.state, ctx.reviewCtx);
+      if (!needsHuman && !ownership.mustHumanAct) continue;
+      const isHuman = needsHuman || Boolean(ownership.explicitHuman);
       const matchedTriage = isFailed ? (triageByBeadId.get(b.id) || null) : null;
-      if (matchedTriage?.id) attachedTriageIds.add(matchedTriage.id);
+      if (matchedTriage?.id && isHuman) attachedTriageIds.add(matchedTriage.id);
       items.push({
         id: `needs_you_bead:${b.id}`,
         key: isFailed ? `crash:${b.id}` : `needs_you_bead:${b.id}`,
         kind: "needs_you_bead",
-        notifiable: isFailed,
+        audience: isHuman ? "human" : "fleet",
+        notifiable: isHuman && isFailed,
         isFailed,
         beadId: b.id,
         bead: b,
@@ -438,11 +466,15 @@ function collectNeedsYouAndReviewBeadItems(
         run: activeRun,
         triageProposal: matchedTriage,
       });
-    } else if (col === "Awaiting merge" && operatorMustActOnReview(b, ctx.state, ctx.reviewCtx)) {
+    } else if (col === "Awaiting merge") {
+      const ownership = resolveBeadOwnership(b, ctx.state, ctx.reviewCtx);
+      if (!ownership.mustHumanAct) continue;
+      const isHuman = Boolean(ownership.explicitHuman);
       items.push({
         id: `review_bead:${b.id}`,
         key: `review_bead:${b.id}`,
         kind: "review_bead",
+        audience: isHuman ? "human" : "fleet",
         notifiable: false,
         beadId: b.id,
         bead: b,
@@ -467,6 +499,7 @@ function collectCopilotProposalItems(ctx, items, copilotIndex, attachedTriageIds
         id: `${kind}:${p.id}`,
         key: `${kind}:${p.id}`,
         kind,
+        audience: "human",
         notifiable: true,
         beadId: p.bead_id || "",
         bead: p.bead_id ? (ctx.beadById.get(p.bead_id) || null) : null,
@@ -514,7 +547,9 @@ export function collectAttentionItems(state, liveAgents, allTerminals, opts = {}
       skippedParentBeadIds: ctx.skippedParentBeadIds,
       matchesProject: ctx.matchesProject,
       idCtx: ctx.idCtx,
+      isRunExplicitlyHuman: (run, bead) => isRunExplicitlyHuman(run, bead, ctx),
     }),
   );
-  return items;
+  if (opts?.includeFleet) return items;
+  return items.filter((it) => it?.audience !== "fleet");
 }

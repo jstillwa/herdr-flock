@@ -277,9 +277,10 @@ test("61. renderBoard shows filtered Done counts, excludes closed from Asks me, 
       { id: "b-closed-q", title: "Closed with question", status: "closed", labels: ["needs-human", "review"], assignee: "alice" },
       { id: "b-prompt", title: "Blocked at terminal prompt", status: "blocked", labels: [] },
       { id: "b-question", title: "Needs human answer", status: "in_progress", labels: ["stage:needs-human"] },
-      { id: "b-failed", title: "Crashed worker", status: "in_progress", labels: ["stage:failed"] },
+      { id: "b-failed", title: "Crashed worker", status: "in_progress", assignee: "human", labels: ["stage:failed"] },
       { id: "b-stalled", title: "Launch stalled worker", status: "open", labels: [] },
-      { id: "b-review", title: "Ready for review", status: "in_progress", labels: ["stage:review"] },
+      { id: "b-review", title: "Ready for review", status: "in_progress", assignee: "human", labels: ["stage:review"] },
+      { id: "b-agent-review", title: "Agent review", status: "in_progress", labels: ["stage:review"] },
       { id: "b-running-review", title: "Re-running after review", status: "in_progress", labels: ["stage:review"] },
       { id: "b-ready", title: "Ready task", status: "open", labels: [] },
       { id: "b-backlog", title: "Blocked by deps", status: "open", labels: [] },
@@ -289,8 +290,8 @@ test("61. renderBoard shows filtered Done counts, excludes closed from Asks me, 
       { id: "q-open", bead_id: "b-prompt", status: "open" },
     ],
     runs: [
-      { id: "r-stall", bead_id: "b-stalled", agent: "coder", status: "launch_stalled", started_at: "2026-04-03T00:00:00Z" },
-      { id: "r-fail", bead_id: "b-failed", agent: "coder", status: "exited_unreported", started_at: "2026-04-03T00:01:00Z" },
+      { id: "r-stall", bead_id: "b-stalled", agent: "coder", lead_addr: "human", status: "launch_stalled", started_at: "2026-04-03T00:00:00Z" },
+      { id: "r-fail", bead_id: "b-failed", agent: "coder", lead_addr: "human", status: "exited_unreported", started_at: "2026-04-03T00:01:00Z" },
       { id: "r-run", bead_id: "b-running-review", agent: "coder", status: "running", started_at: "2026-04-03T00:02:00Z" },
     ],
   });
@@ -367,6 +368,7 @@ test("61. renderBoard shows filtered Done counts, excludes closed from Asks me, 
   assert.equal(findById(treeAsks, "board-card-b-closed-q"), null);
   assert.equal(findById(treeAsks, "board-card-b-done-00"), null);
   assert.equal(findById(treeAsks, "board-card-b-running-review"), null);
+  assert.equal(findById(treeAsks, "board-card-b-agent-review"), null);
   assert.ok(findById(treeAsks, "board-card-b-question"));
   assert.ok(findById(treeAsks, "board-card-b-failed"));
   assert.ok(findById(treeAsks, "board-card-b-stalled"));

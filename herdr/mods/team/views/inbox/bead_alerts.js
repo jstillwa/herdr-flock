@@ -31,7 +31,9 @@ import {
   formatShortTime,
   formatUnmergedCleanMessage,
   getIdentityContext,
+  hasFailedLabel,
   hasHubFeature,
+  hasNeedsHumanLabel,
   isCanonicalMachine,
   isCanonicalTerminal,
   machineDisplayLabel,
@@ -424,7 +426,17 @@ export function renderNeedsYouBeadCards(t, needsYouBeads, openBeadDetail, assign
               .child(formatPriority(b.priority)),
           )
           .child(div().text_size(11.5).font_semibold().text_color(t.accent).child(b.id))
-          .child(div().px(5).py(1).rounded(4).bg(t.blocked + "20").text_size(10).font_semibold().text_color(t.blocked).child("NEEDS YOU"))
+          .child(
+            div()
+              .px(5)
+              .py(1)
+              .rounded(4)
+              .bg(t.blocked + "20")
+              .text_size(10)
+              .font_semibold()
+              .text_color(t.blocked)
+              .child(hasFailedLabel(b.labels) && !hasNeedsHumanLabel(b.labels) ? "FAILED" : "NEEDS HUMAN"),
+          )
           .when(Boolean(ownerLabel), (el) =>
             el.child(
               div()

@@ -189,6 +189,7 @@ test("3. Review & Merge cockpit opens from Inbox/Detail/Drawer/Temps, shows file
         agent: "coder",
         machine: "core:A-local",
         terminal: "core:A-local/t-coder",
+        lead_addr: "human",
         repo: "/tmp/repo",
         worktree: "/tmp/wt-12",
         branch: "feat/herdr-12",
