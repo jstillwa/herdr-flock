@@ -7,6 +7,16 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Add `--space [MACHINE/]SPACE_ID` to `team spawn` and `team teams launch` to attach a Lead or standalone agent to one open Herdr Space. The CLI verifies the Space live through `hc ls` and `hc get` before any mutation, exits with code `2` on invalid, unknown, missing, mismatched, or subordinate targets, and reports `space_attachment_verified` (with `space_warning` when Herdr does not confirm placement) after launch.
+- Add the Sidebar **Spaces** quick-launcher (`#team-btn-spaces-launcher`, `team.spaces-launcher`) to resume any open Herdr Space or start an unmanaged shell or last used agent tab in it through `tab.new`.
+- Add the `space-menu` popup (right-click a **By space** header) with **Resume active tab**, **Quick tab (unmanaged)** shell and `knownAgents` launches, and **Managed Flock** Spawn Agent, Load Team, and Create Temp actions prefilled for the Space.
+- Add a collapsed, 15-row paged **Other open spaces (N)** footer in **By space** mode for open Spaces without live agents.
+- Add an Open Spaces (**Spaces**) dropdown to Spawn Agent, Load Team Preset, and Create Temp Agent that fills machine and repo, binds the launch with `--space`, and shows a visible notice whenever the binding drops.
+- Add the Omnibar `tab [shell|HARNESS] [SPACE]` verb and lower-ranked fuzzy `SPACE` rows that resume a Space's active tab.
+- Add a **`+ Agent`** button to the Shells header that opens the shell's Space actions or a prefilled Spawn Agent dialog.
+
 ## [0.4.6] - 2026-12-17
 
 ### Changed

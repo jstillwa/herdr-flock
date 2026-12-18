@@ -42,7 +42,7 @@ The nav bar is a compact icon rail with count badges and hover tooltips. It hold
 
 | Command | Action |
 | --- | --- |
-| `team.omnibar` | Open **Team Omnibar** with target matching (`send`, `steer`, `open`, `stop`, `spawn`, `filter`, `view`, `save view`, `snooze`, `wake`) |
+| `team.omnibar` | Open **Team Omnibar** with target matching (`send`, `steer`, `open`, `stop`, `spawn`, `tab`, `filter`, `view`, `save view`, `snooze`, `wake`) |
 | `team.next-attention` | Focus the next live blocked or error agent in Room, or open **Inbox** when **Needs Human** items wait |
 | `team.focus` | Open **Inbox** directly in **Focus mode** (ranked Attention Queue) |
 | `team.focus-lead` | Focus the active worker's Lead in Room, or cycle through live Lead agents |
@@ -61,6 +61,7 @@ The nav bar is a compact icon rail with count badges and hover tooltips. It hold
 | `team.escalation-rules` | Open **Escalation Rules & Quiet Hours** |
 | `team.attention-window` | Open the floating keep-on-screen **Attention Counter** window |
 | `team.group-by-space` | Toggle **By space** grouping for Sidebar agents and teams |
+| `team.spaces-launcher` | Open the Sidebar **Spaces** quick-launcher, or **Team Omnibar** prefilled with `tab` when the Sidebar is not available |
 | `team.sort-spaces-az` / `team.sort-spaces-activity` | Reorder Herdr Spaces per ready machine alphabetically (`A-Z`) or by live activity/urgency |
 | `team.toggle-collapse-teams` | Collapse or expand all nested Lead/worker teams in the Sidebar |
 | `team.upgrade` | Open the **Upgrade** dialog to inspect release notes and upgrade This Desktop or Hub Server |
@@ -88,21 +89,48 @@ Installing the mod never edits `~/.config/herdr-app/keys.json`. To add shortcuts
 ### Launch Buttons, Filters, Path Pickers, and Tooltips
 
 - **+ Add agent**: Opens **Spawn Agent Worker**. Start a worker on a bead worktree or in standby mode. The button locks when `team-hub` or the chosen machine is offline.
+- **Spaces**: The icon button beside **+ Add agent** (`#team-btn-spaces-launcher`) opens the **Spaces** quick-launcher. Resume or start a tab in any open Herdr Space. See **Herdr Space Quick-Launch** below.
 - **Load team**: Opens **Load Team Preset**. Start a saved team in `Team`, `Lead`, or `Fanout` mode. Click **Manage Teams in Studio** to create or edit presets.
 - **Search Input**: Filters sidebar agents by name, slug, address, status, role, harness, model, project, bead, or machine. Click the inline `x` button to clear an active query.
 - **Status and Scope Filter Pills**: Filter sidebar cards by status (`All`, `Attention N`, `Working N`, `Idle N`) or scope (`All`, `Managed`, `Leads`, `Unmanaged`). Click **Clear filters** in the `AGENTS` header or empty state to reset all sidebar filters.
 - **Machine Filter**: Appears when two or more machines exist or a machine filter is active. It lists `All`, `local`, `<remote-host>`, and connected `hc` machines. Offline machines show `<name> (off)`.
 - **Project Dropdown**: Appears when two or more projects exist or a project filter is active. Open this `Popup` menu to filter Sidebar, Overview, Board, Inbox, and Memory to one project or `All`. It reads projects from beads, runs, teams, and live terminals.
-- **Team Omnibar**: Click the search icon in the Sidebar header or run `team.omnibar` to open **Team Omnibar**. It matches targets live for `send <agent> <msg>`, `steer <agent> <msg>`, `open <bead|agent>`, `stop <agent>`, and `spawn <profile> [on <bead>]`. It also supports `filter project:<slug>`, `view <name>`, `save view <name>`, `snooze [minutes]`, and `wake`.
+- **Team Omnibar**: Click the search icon in the Sidebar header or run `team.omnibar` to open **Team Omnibar**. It matches targets live for `send <agent> <msg>`, `steer <agent> <msg>`, `open <bead|agent>`, `stop <agent>`, and `spawn <profile> [on <bead>]`. It also supports `tab [shell|HARNESS] [SPACE]`, `filter project:<slug>`, `view <name>`, `save view <name>`, `snooze [minutes]`, and `wake`. Plain queries also list matching open Herdr Spaces (`SPACE` rows) below other matches.
 - **Saved Views (`Views:` Dropdown)**: Open **`Views:`** in the Sidebar filter bar, or run `team.saved-views` or `team.saved-view-1..3`. The menu shows the active or edited view badge. Click **+ Save current view...** to save the current view and filters, or click **Update "<name>"** to overwrite it. You can also reset filters in one click or open **Manage views...**.
 - **Agent Order and Attention First Toggle**: By default, Sidebar agents, Room `agent.next` / `agent.prev`, and Fleet Overview follow Herdr's `(space, tab, pane)` layout order. Pinned terminals sit first. Remote terminals outside the local layout sort by machine, space and tab order, and name. Click **Attention first** in the `AGENTS` header or Overview bar. It sorts cards by urgency and recent work. Urgency order runs from `Needs you` to `Working`, `Subagents`, `Waiting`, `Done`, and `Idle`.
-- **Group by Space, Space Sorting, and Collapse Teams**: Click **By space** next to **Attention first** (or run `team.group-by-space`) to group Sidebar agent and team cards under collapsible Herdr Space headers. Each Team (Lead and nested workers) stays together under its Lead's Space, and headless terminals group under **No space**. Newly spawned Team Leads and standalone single agents automatically adopt into a matching repo Space on the target machine (or create a fresh Space), while subordinate team workers remain headless under their Lead. Space headers show live agent counts, remote host pills, and urgency badges when collapsed. Use the **A-Z** and **Activity** controls in the By-space header (or `team.sort-spaces-az` / `team.sort-spaces-activity`) to reorder Herdr Spaces per ready machine, and click **Collapse teams** / **Expand teams** (`team.toggle-collapse-teams`) to fold all nested workers in one click. Saved Views preserve the **By space** toggle.
+- **Group by Space, Space Sorting, and Collapse Teams**: Click **By space** next to **Attention first** (or run `team.group-by-space`) to group Sidebar agent and team cards under collapsible Herdr Space headers. Each Team (Lead and nested workers) stays together under its Lead's Space, and headless terminals group under **No space**. Newly spawned Team Leads and standalone single agents automatically adopt into a matching repo Space on the target machine (or create a fresh Space), while subordinate team workers remain headless under their Lead. Space headers show live agent counts, remote host pills, and urgency badges when collapsed. Use the **A-Z** and **Activity** controls in the By-space header (or `team.sort-spaces-az` / `team.sort-spaces-activity`) to reorder Herdr Spaces per ready machine, and click **Collapse teams** / **Expand teams** (`team.toggle-collapse-teams`) to fold all nested workers in one click. Saved Views preserve the **By space** toggle. Right-click a Space header to open its space actions menu, and expand **Other open spaces (N)** to reach Spaces without live agents (see **Herdr Space Quick-Launch** below).
 - **Browse Path Pickers**: Every repo, worktree root, key file, and roster path input has a **Browse** button. On `local`, **Browse** opens the native OS folder or file picker. On remote `hc` machines, **Browse** opens a remote POSIX folder popup with `~`, `..`, and folder drill-down.
 - **Type-to-Filter Long Pick Lists**: Any pick list with more than 8 items opens with a focused search box at the top. Short lists with 8 or fewer items omit the search box.
   - This covers agents, folders, remote paths, machines, projects, assignees, saved views, team presets, target beads, and models.
   - Type to filter by label or group without matching case. Folder headings stay visible, and empty searches show `No matches`.
   - Press `Enter` to pick the first match, or press `Esc` to clear the filter or close an empty menu.
 - **Hover Tooltips**: Every button and control across views, drawers, menus, and popups shows a short help tooltip.
+
+### Herdr Space Quick-Launch
+
+Flock reaches every open Herdr Space from the Sidebar, the Omnibar, the Shells header, and the launch dialogs. A **Quick tab (unmanaged)** is a native Herdr tab. It does not need `team-hub` and gets no bead, run, or worktree. A **Managed Flock** launch opens a `team` dialog that `team-hub` tracks.
+
+- **Spaces Quick-Launcher (`#team-btn-spaces-launcher`)**: Click the Spaces icon beside **+ Add agent**, or run `team.spaces-launcher`. A searchable popup lists every open Herdr Space with a status dot, name, remote host pill, tab count, and folder. It shows up to 20 rows. Type to filter the rest by name, folder, branch, or machine.
+  - Click a row to resume the Space's active tab. Flock focuses the live terminal in **Room** (agents) or **Shells** (shells) and never starts a process.
+  - Click **+ [HARNESS]** to start the machine's last used agent harness in a new tab. The button appears after your first agent quick tab on that machine.
+  - Click **+ Shell** to open a shell tab in the Space folder.
+  - Click **...** to open the space actions menu.
+  - Launch buttons lock with a tooltip when the Space's machine is offline or still loading.
+- **Space Actions Menu (`space-menu`)**: Right-click a Space header in **By space** mode, click **...** in the quick-launcher, or right-click (or click **+** on) an **Other open spaces** row. The menu shows the Space name, host, and folder, then three sections:
+  - **Resume active tab**: Focuses the live terminal of the active tab. It locks when the active tab has no live terminal.
+  - **Quick tab (unmanaged)**: **Open shell here** plus up to 6 installed agents that Herdr reports for that machine (`knownAgents`). The last used agent sits first with `(last used)`.
+  - **Managed Flock**: **Spawn Flock agent...**, **Load team here...**, and **Create temp agent...** open their dialogs with the Space's machine, folder, and inferred project filled in, bound to that Space. These rows lock when `team-hub` is offline or the machine is not ready.
+- **Quick Tab Launch and Focus**: Flock checks the Space and its machine again on click, then runs `tab.new` in that Space with `focus: false`. It never falls back to `space.new`. Flock then watches for the new terminal (about 2s on `local`, 4s on remote machines) and focuses it in **Room** or **Shells**. Focus stays put when you navigated away, typed in the composer, more than one new terminal appeared, or the launch timed out. A toast reports each of these outcomes. A toast also warns when active Sidebar filters hide the new agent. Flock ignores repeated clicks of the same action until the first launch settles.
+- **Other Open Spaces (`By space` mode)**: A collapsed **Other open spaces (N)** footer sits below the Space groups. `N` counts open Spaces with no live agent card across the whole fleet, ignoring Sidebar status, scope, and project filters. The machine filter still applies. Click the footer to expand it. Rows appear in pages of 15 with **Prev** and **Next**. A Sidebar search shows matching rows without expanding the footer. Each row shows the Space name, tab count, and a status border that turns red when the machine is offline and amber while it loads. Click a row to resume its active tab.
+- **Open Spaces Dropdown in Launch Dialogs**: **Spawn Agent**, **Load Team Preset**, and **Create Temp Agent** show a **Spaces** dropdown beside the repo path. It lists **THIS MACHINE** (active Space first) and **OTHER MACHINES**, with offline or loading Spaces disabled. Pick a Space to fill the repo and machine and bind the launch to that Space. The launch then passes `--space [MACHINE]/[SPACE_ID]` to the `team` CLI (see `docs/CLI-REFERENCE.md`). A Space without its own folder fills the repo from its active terminal's `cwd` (`cwd fallback; folder only`) and never binds.
+- **Space Binding Notices**: When the binding cannot apply, an amber notice under the repo path states why and the launch runs without `--space`:
+  - `Space binding dropped: repo changed` or `Space binding dropped: machine changed to [MACHINE]` after you edit those fields.
+  - `Subordinate agent stays headless (space binding not applied)` for workers under a Lead, including every **Create Temp Agent** launch from a Lead card.
+  - `Space binding dropped: this launch has no Lead to place` or `Space binding dropped: Lead launches on [MACHINE]` for team launches.
+  - `Space binding dropped: unsupported space id` for Space IDs outside the `--space` format.
+  - `Checking team CLI for --space support...` while Flock probes `team spawn --help`, and `Upgrade team CLI for exact --space placement` when the installed CLI lacks the flag.
+- **Omnibar `tab` Verb**: Type `tab [shell|HARNESS] [SPACE]` in **Team Omnibar** to list up to 8 `TAB` rows for matching Spaces. `tab` alone or `tab shell [SPACE]` opens a shell tab. `tab [HARNESS] [SPACE]` starts an installed agent whose key or name matches `HARNESS`. Any other first word counts as part of the Space query. Rows for offline Spaces or missing agents show the reason and do not launch.
+- **Omnibar Space Resume**: Plain queries also list up to 5 `SPACE` rows below agent, bead, and command matches. Pick a `SPACE` row to resume that Space's active tab. Resume rows never start a process.
 
 ### Cross-Harness 6-State Agent Card Status
 
@@ -225,6 +253,7 @@ Click **Shells** (the `>_` icon beside **Room** in the sidebar), or run **Team: 
   - **Offline Shells**: Unreachable remote shells stay visible in the list. Their terminal pane shows an offline banner with a two-click **Stop shell** action instead of a blank screen.
 - **Shell Header and Collapsible Links/Output Strip**:
   - Shows the shell's status, label, host machine, shell program, address, and `cwd`. On online remote shells, click `cwd` to open **Remote Files** directly.
+  - Click **`+ Agent`** to start work beside the selected shell. When the shell sits in an open Herdr Space, it opens that Space's actions menu (**Quick tab (unmanaged)** or **Managed Flock**). Otherwise it opens **Spawn Agent** with the shell's machine and `cwd` filled in.
   - Click **Links** to toggle the bottom **Links / Output** strip. It reads output with `hc read` and turns `:line[:column]`, `#L`, `file://`, and `cwd`-relative paths into links. Click **Peek** for `terminal.peek`, click **List** to collapse or expand the rail, or click **Stop** twice (`Confirm stop?`) to close a shell.
 
 ## 2b. Fleet Overview

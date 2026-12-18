@@ -106,6 +106,9 @@ Engineering invariants, platform constraints, and design rules for the Herdr Flo
 | GPUI buttons, pills, inputs, banners, async hydration | `herdr/mods/team/views/ui.js` | One primitive library across all views and overlays |
 | Anchored dropdowns | `herdr/mods/team/views/dropdown.js` | Single `Popup`-based dropdown component (`renderDropdown`, `renderProjectDropdown`) |
 | Cross-view `shared()` keys and sentinels | `herdr/mods/team/constants.js` | Typed key registry instead of raw string literals |
+| Per-frame Herdr Space entries and native Space quick-launch | `herdr/mods/team/views/helpers/space_index.js`, `herdr/mods/team/views/helpers/place_launch.js` | `space_index.js` is a pure acyclic leaf (`buildSpaceEntryIndex`, machine-scoped `resolveSpaceEntry`) shared by the Spaces launcher, `space-menu`, `Other open spaces`, and launch-dialog pickers. `place_launch.js` owns the per-machine `knownAgents` cache, `tab.new` launches (never `space.new`) with single-flight post-launch polling, `resumeSpace`, Managed Flock prefill, and the `team spawn --help` `--space` probe |
+| Space actions popup | `herdr/mods/team/views/overlays/space_menu.js` | Single fixed-height `space-menu` pointer popup (`openSpaceMenu`) for space headers, the Spaces launcher, `Other open spaces` rows, and the Shells `+ Agent` button |
+| Launch-dialog Open Spaces picker and `--space` binding | `herdr/mods/team/views/space_picker.js` | Single owner of the `boundSpace` -> `--space` decision (`evaluateSpaceBinding`, `spaceBindingArgs`) and visible drop-reason notices for Spawn Agent, Load Team, and Create Temp; binds only explicit Space folders, never cwd fallbacks |
 
 ---
 

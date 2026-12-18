@@ -41,6 +41,7 @@ team spawn <agent> [bead_id] [options]
 | `--keep-worktree {on_dirty,always}` | Profile or `on_dirty` | Worktree retention policy override. Defaults to profile setting, or `on_dirty` with `--harness` |
 | `--max-hops <n>` | `20` | Peer-to-peer request hop cap for inline `--harness` launches |
 | `--system-prompt <text>` | `""` | Prompt body for inline `--harness` launches |
+| `--space [MACHINE/]SPACE_ID` | None | Attach a Lead or standalone agent as a new tab in an open Herdr Space. See **Herdr Space Placement (`--space`)** |
 | `--json` | `false` | Print JSON output |
 
 Before creating worktrees or claiming a bead, `team spawn` checks `pi` models against the target host catalog. If a model matches two or more providers, `team spawn` fails fast with `ambiguous_model` and lists `provider/model` IDs.
@@ -52,6 +53,25 @@ Each spawned worker receives three prompt layers.
 - **Role Protocol**: Built-in role-scoped guide in `herdr-team` (`src/herdr_team/protocol/LEAD-PROTOCOL.md` v2 for Team Leads spawned with `--as-lead`, covering git integration, orphaned `stage:review`/`stage:failed` adoption on startup, and reserving `stage:needs-human`/`team ask` for operator decisions; or `src/herdr_team/protocol/WORKER-PROTOCOL.md` v2 for execution workers).
 - **Repository Bead Workflow**: `.agent/project/PROC-Bead-Workflow.md` read from the target worktree or repository when present.
 - **Dynamic Project Scope and Standing Context Rules**: `TEAM_PROJECT` when set, matching enabled rules from `team-hub` (`=== STANDING CONTEXT RULES ===`), and stored agent memory and handoff state.
+
+#### Herdr Space Placement (`--space`)
+
+Without `--space`, a new Lead or standalone agent adopts a matching repo Space on the target machine or opens a fresh Space. Pass `--space [MACHINE/]SPACE_ID` to place the agent in one exact open Herdr Space instead. `team teams launch --space` uses the same rules.
+
+- **Format**: `SPACE_ID` uses 1-64 letters, digits, `_`, or `-`. The optional `MACHINE` prefix (1-128 chars of letters, digits, `.`, `_`, `:`, or `-`) accepts `local`, a paired `hc` alias, or a canonical `core:[ID]`. The prefix must name the launch machine (`--on`).
+- **Live verification before mutation**: Before `team spawn` creates a worktree, claims a bead, or runs `hc run`, it confirms that the Space has a live terminal on the launch machine. It queries `hc ls --label herdr.space=[SPACE_ID] --json` first. Then it checks the inline `space` field of each live `hc ls` terminal on that machine and probes terminals without one through `hc get`.
+- **Leads and standalone agents only**: Subordinate workers stay headless under their Lead. `team spawn` rejects `--space` when the agent has a parent and is not a Lead. Inside a Herdr terminal, the default `--lead` is `$HC_TERMINAL_ID`, so pass `--as-lead` or `--lead human` to place a standalone agent.
+- **Post-launch attachment check**: After launch, `team spawn` runs `hc get` on the new terminal. Herdr's live `space` field wins over the echoed `herdr.space` label. JSON output adds `space` and `space_attachment_verified`. When Herdr does not confirm the attachment, the terminal keeps running and the output adds `space_warning`.
+
+| Error | Exit Code | Cause |
+| --- | --- | --- |
+| `invalid_space_id` | `2` | Malformed `SPACE_ID` or `MACHINE` prefix |
+| `unknown_space_machine` | `2` | `MACHINE` prefix or launch machine does not resolve to a known machine |
+| `space_machine_mismatch` | `2` | `MACHINE` prefix names a machine other than the launch machine |
+| `space_not_found` | `2` | No live terminal sits in that Space on the launch machine |
+| `space_not_supported_for_subordinate` | `2` | `team spawn` target is a subordinate worker, not a Lead or standalone agent |
+| `space_requires_lead` | `2` | `team teams launch` mode spawns no Lead (for example `fanout` on a bead) |
+| `space_verification_failed` | `1` | `hc ls` or `hc get` failed while checking the Space |
 
 ### `team assign`
 
@@ -395,13 +415,14 @@ Manage and launch saved team presets (`teams/<slug>.yaml`).
 | `teams list` | `team teams list [--json]` |
 | `teams show` | `team teams show <slug> [--json]` |
 | `teams save` | `team teams save <slug> --name NAME --members SPEC [--mode {team,lead,fanout}] [--lead SLUG] [--description DESC] [--when-to-use TEXT] [--project SLUG] [--repo PATH] [--machine M] [--dir DIR] [--local-only] [--json]` |
-| `teams launch` | `team teams launch <slug> [bead_id] [--on M] [--repo PATH] [--project SLUG] [--mode {team,lead,fanout}] [--task TEXT] [--title TITLE] [--no-worktree] [--bypass-permissions] [--member-overrides-json JSON] [--batch-id ID] [--no-resume] [--json]` |
+| `teams launch` | `team teams launch <slug> [bead_id] [--on M] [--repo PATH] [--project SLUG] [--mode {team,lead,fanout}] [--task TEXT] [--title TITLE] [--no-worktree] [--bypass-permissions] [--member-overrides-json JSON] [--batch-id ID] [--no-resume] [--space [MACHINE/]SPACE_ID] [--json]` |
 | `teams sync` | `team teams sync [--json]` (mirrors `team-hub` presets into local `teams_dir`) |
 | `teams delete` | `team teams delete <slug> [--json]` (deletes preset from `team-hub` and local `teams_dir`) |
 
 - **Saving Presets**: `teams save` pushes the preset to `team-hub` and writes the local YAML file by default. Pass `--local-only` to skip `team-hub`. For `--members`, pass comma-separated `agent[:role[:count[:auto]]]` values, such as `planner:Lead:1:auto,coder:Implementer:1`.
 - **Titles and Overrides**: Pass `--title` or `--name` (1-60 ASCII chars) to `teams launch` to set `team.title` on the Lead. The sidebar card and Room then show the team name while members keep their own titles. Pass `--member-overrides-json JSON` to change agent launch fields (`harness`, `model`, `thinking`, `bypass_permissions`, `machine`, `role`, `prompt`) for one launch. Saved `agents/*.md` and `teams/*.yaml` files stay unchanged.
 - **Reuse and Resume**: In `team` mode, the launcher reuses live floor agents only when `harness`, `model`, `thinking`, and `bypass_permissions` match. It reports gaps in `mismatches`. Partial launches save each member's run and child-bead IDs in `team-hub` so retries resume on their own. Pass `--batch-id ID` to target one batch, or pass `--no-resume` to start fresh.
+- **Space Placement**: Pass `--space [MACHINE/]SPACE_ID` to attach the newly spawned Lead to an open Herdr Space. The launcher resolves the Lead's machine the same way for `team`, `lead`, and `fanout` modes, honoring a per-Lead `machine` override, and verifies the Space there before any mutation. Only the first spawned Lead receives the Space; members stay headless. A mode that spawns no Lead fails with `space_requires_lead` (exit code `2`). When `team` mode reuses a live Lead, that Lead keeps its current Space and the output adds `space_warning`. Errors and checks match `team spawn` (see **Herdr Space Placement (`--space`)**).
 
 ### `team runbooks`
 
