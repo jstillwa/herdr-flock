@@ -1,8 +1,8 @@
 // Role initializers, command routing, and async refresh/reconcile/drawer coordinators.
 
 import { InputState } from "gpui-base";
-import { checking, shared, setShared, run, openOverlay, terminals, agents, focused, notify } from "herdr";
-import { SHARED_KEYS, SENTINELS } from "./constants.js";
+import { checking, shared, setShared, terminals, agents, focused } from "herdr";
+import { SHARED_KEYS } from "./constants.js";
 import { bindField, getBusySet, runBusyKey, runOptimistic } from "./views/ui.js";
 import {
   applyOptimisticBeadColumn,
@@ -16,26 +16,7 @@ import { createDropdownSearchState } from "./views/dropdown.js";
 import { withTimeout, makeSleepFn } from "./client_transport.js";
 import {
   focusAgentInRoom,
-  openRoomView,
-  openShellsView,
-  summonShepherd,
-  collectAgentCards,
-  sortAgentCards,
-  buildLeadLookup,
-  findParentLeadCard,
-  collectProjects,
-  cardMatchesProject,
-  resolveFocusedContext,
-  collectBlockedPrompts,
-  computeCounts,
-  getSavedViews,
-  applySavedView,
   saveQuickSavedView,
-  getSelectedAgentsSet,
-  getCollapsedLeadsSet,
-  setCollapsedLeads,
-  isCardSelected,
-  buildTargetFromCard,
   createWindowLabelSyncState,
   maybeSyncWindowLabels as syncWindowLabelsPass,
 } from "./views/helpers.js";
@@ -43,6 +24,7 @@ import { getIdentityContext, resolveUiTerminalAddress } from "./views/helpers/qu
 import { isTerminalLive, matchesLocalNormalizedAddr } from "./views/helpers/terminal_kind.js";
 import { resolveFleetIndexes } from "./views/helpers/fleet_indexes.js";
 import { maybeAutoReconcileLocal, maybeDrainLocalQueue, maybeProbeRecentLaunches, scheduleInspectPrompt } from "./lifecycle_queue.js";
+import { handleSidebarCommand } from "./lifecycle_commands.js";
 import { initBoardState } from "./views/board/index.js";
 import { initOverviewState } from "./views/overview/index.js";
 import { maybeAutoRefreshOverview } from "./views/overview/state.js";
@@ -54,10 +36,9 @@ import { initAgentEditorState } from "./views/agent_editor.js";
 import { initStudioState } from "./views/agents_studio/index.js";
 import { initConfigState } from "./views/config/index.js";
 import { initTimelineState } from "./views/timeline/index.js";
-import { UPGRADE_OVERLAY_SPEC, openUpgradeOverlay } from "./views/helpers/updates.js";
-import { sortHerdrSpaces } from "./views/sidebar/space_groups.js";
+import { initSpacesLauncherState } from "./views/sidebar/spaces_launcher.js";
 
-export { makeSleepFn, maybeAutoReconcileLocal, maybeDrainLocalQueue, maybeProbeRecentLaunches, scheduleInspectPrompt };
+export { handleSidebarCommand, makeSleepFn, maybeAutoReconcileLocal, maybeDrainLocalQueue, maybeProbeRecentLaunches, scheduleInspectPrompt };
 
 export function initSidebarState(view) {
   view.agentSearchText = String(shared(SHARED_KEYS.SIDEBAR_SEARCH) || "");
@@ -100,6 +81,7 @@ export function initSidebarState(view) {
   view.sidebarProjectSearch = createDropdownSearchState({ placeholder: "Search projects..." });
   view.sidebarMachineSearch = createDropdownSearchState({ placeholder: "Search machines..." });
   view.sidebarSavedViewsSearch = createDropdownSearchState({ placeholder: "Search saved views..." });
+  initSpacesLauncherState(view);
 }
 
 export function initComposerState(view) {
@@ -181,248 +163,6 @@ export function initPanelState(view, cx = null) {
   initStudioState(view);
   initAutomationsState(view);
   initConfigState(view);
-}
-
-const VIEW_COMMANDS = new Set([
-  "overview",
-  "board",
-  "inbox",
-  "automations",
-  "memory",
-  "agents",
-  "temps",
-  "timeline",
-  "config",
-]);
-
-const SIDEBAR_AGENT_COMMANDS = {
-  agents: "form",
-  "agents-raw": "raw",
-  "agents-memory": "memory",
-};
-
-const OVERLAY_COMMAND_SPECS = {
-  "new-task": { width: 540, height: 490 },
-  omnibar: { width: 640, height: 480 },
-  "saved-views": { width: 560, height: 480 },
-  "escalation-rules": { width: 620, height: 620 },
-  upgrade: UPGRADE_OVERLAY_SPEC,
-};
-
-function handleSidebarBatchSteerCommand(view) {
-  const state = view?.client?.snapshot ? view.client.snapshot() : {};
-  const selectedSet = getSelectedAgentsSet();
-  const cards = collectAgentCards(state, agents() || [], terminals() || [], focused());
-  const targets = cards
-    .filter((c) => isCardSelected(selectedSet, c))
-    .map(buildTargetFromCard)
-    .filter(Boolean);
-  if (targets.length === 0) {
-    notify({
-      level: "info",
-      title: "Batch Steer",
-      body: "Ctrl/Cmd-click or Shift-click agent cards in Sidebar or Overview first.",
-    });
-    return;
-  }
-  openOverlay({
-    mod: "team",
-    kind: "dialog",
-    width: 620,
-    height: 580,
-    props: { role: "overlay", overlayKind: "batch-steer", targets },
-  });
-}
-
-function handleSidebarFocusLeadCommand(view, cx) {
-  const state = view?.client?.snapshot ? view.client.snapshot() : {};
-  const liveAgents = agents() || [];
-  const allTerms = terminals() || [];
-  const focusedInfo = focused();
-  const idCtx = getIdentityContext(state);
-  const allCards = collectAgentCards(state, liveAgents, allTerms, focusedInfo);
-  const leadCards = sortAgentCards({}, allCards.filter((c) => c.isLead));
-  if (leadCards.length === 0) {
-    notify({ level: "info", title: "Focus Lead", body: "No live Lead agent found" });
-    return;
-  }
-  const activeView = shared(SHARED_KEYS.VIEW) || "room";
-  const focusedCtx = resolveFocusedContext(state, liveAgents, allTerms, focusedInfo, shared(SHARED_KEYS.SELECTED_TERMINAL));
-  const { leadsByAddr, leadsByCanonical, leadsByProject } = buildLeadLookup(allCards);
-
-  let targetLead = null;
-  if (focusedCtx && !focusedCtx.isLead) {
-    targetLead = findParentLeadCard(focusedCtx, leadsByAddr, leadsByProject, leadsByCanonical);
-  }
-  if (!targetLead) {
-    const selectedProject = shared(SHARED_KEYS.PROJECT) || SENTINELS.FILTER_ALL;
-    const activeProjects = collectProjects(state, allTerms);
-    const effectiveProject = selectedProject !== SENTINELS.FILTER_ALL && activeProjects.includes(selectedProject)
-      ? selectedProject
-      : SENTINELS.FILTER_ALL;
-    const projectLeads = effectiveProject !== SENTINELS.FILTER_ALL
-      ? leadCards.filter((c) => cardMatchesProject(c, effectiveProject))
-      : leadCards;
-    const pool = projectLeads.length > 0 ? projectLeads : leadCards;
-    const focusedIdx = activeView === "room" && focusedCtx?.isLead
-      ? pool.findIndex((c) =>
-          (c.canonicalAddress && focusedCtx.canonicalAddress && c.canonicalAddress === focusedCtx.canonicalAddress) ||
-          c.address === focusedCtx.address,
-        )
-      : -1;
-    targetLead = focusedIdx >= 0 ? pool[(focusedIdx + 1) % pool.length] : pool[0];
-  }
-  focusAgentInRoom(targetLead.canonicalAddress || targetLead.address, cx, { identityContext: idCtx, terminals: allTerms });
-}
-
-function handleSidebarNextAttentionCommand(view, cx) {
-  const state = view?.client?.snapshot ? view.client.snapshot() : {};
-  const liveAgents = agents() || [];
-  const allTerms = terminals() || [];
-  const focusedInfo = focused();
-  const idCtx = getIdentityContext(state);
-  const activeProjects = collectProjects(state, allTerms);
-  const selectedProject = shared(SHARED_KEYS.PROJECT) || SENTINELS.FILTER_ALL;
-  const effectiveProject = selectedProject !== SENTINELS.FILTER_ALL && activeProjects.includes(selectedProject)
-    ? selectedProject
-    : SENTINELS.FILTER_ALL;
-  const blockedCards = sortAgentCards({}, collectBlockedPrompts(state, liveAgents, allTerms, focusedInfo))
-    .filter((c) => effectiveProject === SENTINELS.FILTER_ALL || cardMatchesProject(c, effectiveProject));
-  const counts = computeCounts(state, liveAgents, allTerms);
-  const hasInboxOnlyItems = (counts.askMe || 0) > blockedCards.length;
-
-  if (blockedCards.length > 0) {
-    const activeView = shared(SHARED_KEYS.VIEW) || "room";
-    const focusedCtx = resolveFocusedContext(state, liveAgents, allTerms, focusedInfo, shared(SHARED_KEYS.SELECTED_TERMINAL));
-    const focusedIdx = activeView === "room" && focusedCtx
-      ? blockedCards.findIndex((c) =>
-          (c.canonicalAddress && focusedCtx.canonicalAddress && c.canonicalAddress === focusedCtx.canonicalAddress) ||
-          c.address === focusedCtx.address,
-        )
-      : -1;
-    if (focusedIdx >= 0 && blockedCards.length === 1 && hasInboxOnlyItems) {
-      setShared(SHARED_KEYS.VIEW, "inbox");
-      run("layout.select", { stack: "team-stage", child: "panel-stage" });
-      return;
-    }
-    const nextCard = focusedIdx >= 0 ? blockedCards[(focusedIdx + 1) % blockedCards.length] : blockedCards[0];
-    focusAgentInRoom(nextCard.canonicalAddress || nextCard.address, cx, { identityContext: idCtx, terminals: allTerms });
-    return;
-  }
-  if ((counts.askMe || 0) > 0) {
-    setShared(SHARED_KEYS.VIEW, "inbox");
-    run("layout.select", { stack: "team-stage", child: "panel-stage" });
-    return;
-  }
-  notify({ level: "info", title: "Attention", body: "No agents or Inbox items need your attention" });
-}
-
-export function handleSidebarCommand(cmd, view = null, cx = null) {
-  if (checking()) return;
-  if (cmd in SIDEBAR_AGENT_COMMANDS) {
-    setShared(SHARED_KEYS.VIEW, "agents");
-    setShared(SHARED_KEYS.STUDIO_TAB, "agents");
-    setShared(SHARED_KEYS.AGENT_EDITOR_MODE, SIDEBAR_AGENT_COMMANDS[cmd]);
-    run("layout.select", { stack: "team-stage", child: "panel-stage" });
-    return;
-  }
-  if (cmd === "agents-teams") {
-    setShared(SHARED_KEYS.VIEW, "agents");
-    setShared(SHARED_KEYS.STUDIO_TAB, "teams");
-    run("layout.select", { stack: "team-stage", child: "panel-stage" });
-    return;
-  }
-  if (cmd === "room") {
-    openRoomView(cx, { view });
-    return;
-  }
-  if (cmd === "shells" || cmd === "drawer-shell") {
-    openShellsView(cx, { view });
-    return;
-  }
-  if (cmd === "drawer-agent" || cmd === "drawer-bead") {
-    setShared(SHARED_KEYS.DRAWER_TAB, cmd === "drawer-agent" ? "agent" : "bead");
-    openRoomView(cx, { view });
-    run("layout.show", { id: "room-drawer" });
-    return;
-  }
-  if (cmd === "focus") {
-    setShared(SHARED_KEYS.VIEW, "inbox");
-    setShared(SHARED_KEYS.FOCUS_MODE, true);
-    run("layout.select", { stack: "team-stage", child: "panel-stage" });
-    return;
-  }
-  if (VIEW_COMMANDS.has(cmd)) {
-    setShared(SHARED_KEYS.VIEW, cmd);
-    run("layout.select", { stack: "team-stage", child: "panel-stage" });
-    return;
-  }
-  if (cmd === "spawn" || cmd === "load-team" || cmd === "runbook") {
-    const machineFilter = shared(SHARED_KEYS.MACHINE_FILTER) || SENTINELS.FILTER_ALL;
-    const projectFilter = shared(SHARED_KEYS.PROJECT) || SENTINELS.FILTER_ALL;
-    const machine = machineFilter !== SENTINELS.FILTER_ALL ? machineFilter : undefined;
-    const meta = cmd === "spawn"
-      ? { width: 580, height: 740, overlayKind: "spawn-agent", extra: {} }
-      : (cmd === "load-team"
-        ? { width: 660, height: 740, overlayKind: "load-team", extra: {} }
-        : { width: 720, height: 760, overlayKind: "runbook-launch", extra: { project: projectFilter !== SENTINELS.FILTER_ALL ? projectFilter : undefined } });
-    openOverlay({ mod: "team", kind: "dialog", width: meta.width, height: meta.height, props: { role: "overlay", overlayKind: meta.overlayKind, machine, ...meta.extra } });
-    return;
-  }
-  if (cmd === "upgrade" || cmd === "team.upgrade") {
-    openUpgradeOverlay();
-    return;
-  }
-  const normOvCmd = cmd === "save-view" ? "saved-views" : cmd;
-  const simpleOv = OVERLAY_COMMAND_SPECS[normOvCmd];
-  if (simpleOv) {
-    openOverlay({ mod: "team", kind: "dialog", width: simpleOv.width, height: simpleOv.height, props: { role: "overlay", overlayKind: normOvCmd } });
-    return;
-  }
-  if (cmd === "saved-view-1" || cmd === "saved-view-2" || cmd === "saved-view-3") {
-    const slotIdx = Number(cmd.slice(-1)) - 1;
-    const saved = getSavedViews()[slotIdx] || null;
-    if (!saved) {
-      notify({ level: "info", title: `Saved View #${slotIdx + 1}`, body: `No saved view in slot #${slotIdx + 1}. Use Team: Saved Views to save one.` });
-      return;
-    }
-    applySavedView(saved, view, cx);
-    return;
-  }
-  if (cmd === "batch-steer") return handleSidebarBatchSteerCommand(view);
-  if (cmd === "attention-window") {
-    openOverlay({ mod: "team", kind: "window", key: "team-attention-pill", keep: true, width: 260, height: 88, props: { role: "overlay", overlayKind: "attention-counter" } });
-    return;
-  }
-  if (cmd === "shepherd") return summonShepherd(view, cx);
-  if (cmd === "focus-lead") return handleSidebarFocusLeadCommand(view, cx);
-  if (cmd === "next-attention") return handleSidebarNextAttentionCommand(view, cx);
-  if (cmd === "group-by-space" || cmd === "team.group-by-space") {
-    setShared(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE, !Boolean(shared(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE)));
-    cx?.notify?.();
-    return;
-  }
-  if (cmd === "sort-spaces-az" || cmd === "team.sort-spaces-az") {
-    sortHerdrSpaces("name", { cx });
-    return;
-  }
-  if (cmd === "sort-spaces-activity" || cmd === "team.sort-spaces-activity") {
-    const state = view?.client?.snapshot ? view.client.snapshot() : {};
-    const cards = resolveFleetIndexes(view, state, agents() || [], terminals() || [], focused()).cards;
-    sortHerdrSpaces("activity", { cx, cards });
-    return;
-  }
-  if (cmd === "toggle-collapse-teams" || cmd === "team.toggle-collapse-teams") {
-    const state = view?.client?.snapshot ? view.client.snapshot() : {};
-    const cards = resolveFleetIndexes(view, state, agents() || [], terminals() || [], focused()).cards;
-    const rows = buildAgentTree(cards, { skipRollup: true });
-    const leadAddrs = rows.filter((r) => r.depth === 0 && r.childCount > 0 && r.card?.address).map((r) => r.card.address);
-    const collapsed = getCollapsedLeadsSet();
-    const allCollapsed = leadAddrs.length > 0 && leadAddrs.every((addr) => collapsed.has(addr));
-    setCollapsedLeads(allCollapsed ? [] : leadAddrs);
-    cx?.notify?.();
-    return;
-  }
 }
 
 export function ensureEventStream(view, cx, opts = {}) {

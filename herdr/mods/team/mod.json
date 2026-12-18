@@ -215,6 +215,12 @@
       "words": "group space sidebar spaces organize"
     },
     {
+      "title": "Team: Spaces Quick-Launcher",
+      "command": "team.spaces-launcher",
+      "group": "Team",
+      "words": "spaces launcher quick tab shell agent resume open space herdr"
+    },
+    {
       "title": "Team: Sort Herdr Spaces (A-Z)",
       "command": "team.sort-spaces-az",
       "group": "Team",

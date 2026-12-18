@@ -280,8 +280,46 @@ export function renderSidebarNav(view, t, state, {
     .children(items);
 }
 
-export function renderSidebarActions(t, { machineFilter, canSpawnFromSidebar, spawnDisabledReason }) {
+// Add agent and the Spaces launcher trigger form one split button: the 28px trigger is joined to
+// Add agent's right edge so it stays usable (team-hub offline) while Add agent is disabled.
+function renderAddAgentButton(t, { machineProp, canSpawnFromSidebar, spawnDisabledReason, split }) {
+  return h_flex()
+    .id("team-btn-add-agent")
+    .flex_1()
+    .h(26)
+    .px(split ? 6 : 8)
+    .gap(split ? 4 : 5)
+    .items_center()
+    .justify_center()
+    .when(!split, (el) => el.rounded(7))
+    .bg(canSpawnFromSidebar ? t.solid : t.raised)
+    .text_color(canSpawnFromSidebar ? t.solid_foreground : t.dim)
+    .text_size(11.5)
+    .font_medium()
+    .when(!canSpawnFromSidebar, (el) => el.opacity(0.45).tooltip(spawnDisabledReason))
+    .when(canSpawnFromSidebar, (el) =>
+      el
+        .tooltip("Open Spawn Agent dialog to launch a new agent worker")
+        .cursor_pointer()
+        .hover((s) => s.opacity(0.9))
+        .on_click(() =>
+          openOverlay({
+            mod: "team",
+            kind: "dialog",
+            width: 580,
+            height: 740,
+            props: { role: "overlay", overlayKind: "spawn-agent", machine: machineProp },
+          }),
+        ),
+    )
+    .child(svg(iconPath("plus")).size(12).flex_none().text_color(canSpawnFromSidebar ? t.solid_foreground : t.dim))
+    .child("Add agent");
+}
+
+export function renderSidebarActions(t, { machineFilter, canSpawnFromSidebar, spawnDisabledReason, spacesLauncherEl = null }) {
   const machineProp = machineFilter !== SENTINELS.FILTER_ALL ? machineFilter : undefined;
+  const split = Boolean(spacesLauncherEl);
+  const addAgentBtn = renderAddAgentButton(t, { machineProp, canSpawnFromSidebar, spawnDisabledReason, split });
   return h_flex()
     .id("team-sidebar-actions")
     .flex_none()
@@ -289,37 +327,18 @@ export function renderSidebarActions(t, { machineFilter, canSpawnFromSidebar, sp
     .py(6)
     .gap(6)
     .child(
-      h_flex()
-        .id("team-btn-add-agent")
-        .flex_1()
-        .h(26)
-        .px(8)
-        .gap(5)
-        .items_center()
-        .justify_center()
-        .rounded(7)
-        .bg(canSpawnFromSidebar ? t.solid : t.raised)
-        .text_color(canSpawnFromSidebar ? t.solid_foreground : t.dim)
-        .text_size(11.5)
-        .font_medium()
-        .when(!canSpawnFromSidebar, (el) => el.opacity(0.45).tooltip(spawnDisabledReason))
-        .when(canSpawnFromSidebar, (el) =>
-          el
-            .tooltip("Open Spawn Agent dialog to launch a new agent worker")
-            .cursor_pointer()
-            .hover((s) => s.opacity(0.9))
-            .on_click(() =>
-              openOverlay({
-                mod: "team",
-                kind: "dialog",
-                width: 580,
-                height: 740,
-                props: { role: "overlay", overlayKind: "spawn-agent", machine: machineProp },
-              }),
-            ),
-        )
-        .child(svg(iconPath("plus")).size(12).flex_none().text_color(canSpawnFromSidebar ? t.solid_foreground : t.dim))
-        .child("Add agent"),
+      split
+        ? h_flex()
+            .id("team-add-agent-split")
+            .flex_1()
+            .h(26)
+            .gap(0)
+            .items_center()
+            .rounded(7)
+            .overflow_hidden()
+            .child(addAgentBtn)
+            .child(spacesLauncherEl)
+        : addAgentBtn,
     )
     .child(
       h_flex()

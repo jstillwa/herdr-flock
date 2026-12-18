@@ -1,8 +1,9 @@
-import { run, shared, setShared, openOverlay, checking, machines, terminals, focused } from "herdr";
+import { run, shared, setShared, openOverlay, checking, machines, spaces, terminals, focused } from "herdr";
 import { SHARED_KEYS } from "../../constants.js";
 import { buildTerminalCard, collectAgentCards, indexBy } from "./cards.js";
 import { isMachineOffline } from "./preflight.js";
 import { isRoomShellFocusAddr, isTerminalLive, matchesLocalNormalizedAddr } from "./terminal_kind.js";
+import { machineKey, resolveSpaceReadiness } from "./space_index.js";
 import { formatRepairReasons, getIdentityContext, isCanonicalMachine, isCanonicalTerminal, normalizeTerminalAddress, resolveUiTerminalAddress, routeForCanonicalMachine } from "./queue.js";
 
 let focusDispatchSeq = 0;
@@ -22,10 +23,18 @@ function dispatchTerminalSlotFocus(targetAddr, expectedView, selectedKey, cx = n
   }
 }
 
+// Operator navigation counter: launch polls skip auto-focus once it moves (never bumped in render).
+export function bumpNavSeq() {
+  const next = (Number(shared(SHARED_KEYS.NAV_SEQ)) || 0) + 1;
+  setShared(SHARED_KEYS.NAV_SEQ, next);
+  return next;
+}
+
 export function focusAgentInRoom(address, cx = null, opts = {}) {
   const allTerms = opts?.terminals !== undefined ? (opts.terminals || []) : (terminals() || []);
   const targetAddr = resolveUiTerminalAddress(address, opts?.identityContext || null, allTerms);
   if (!targetAddr) return;
+  bumpNavSeq();
   const prevView = shared(SHARED_KEYS.VIEW);
   if (shared(SHARED_KEYS.ROOM_ACTIVE_TERMINAL)) {
     setShared(SHARED_KEYS.ROOM_ACTIVE_TERMINAL, "");
@@ -423,6 +432,7 @@ export function focusShellInRoom(shellOrAddr, cx = null, opts = {}) {
     : String(shellOrAddr || "").trim();
   if (!rawDisplay) return;
 
+  bumpNavSeq();
   const prevView = shared(SHARED_KEYS.VIEW);
   setShared(SHARED_KEYS.SHELL_CONFIRM_KILL, "");
   setShared(SHARED_KEYS.SELECTED_SHELL, rawDisplay);
@@ -461,6 +471,7 @@ export function focusRoomShellTab(shellOrAddr, cx = null, opts = {}) {
     : rawDisplay;
   const targetAddr = resolveUiTerminalAddress(rawTarget, idCtx, allTerms);
   if (!targetAddr) return;
+  bumpNavSeq();
 
   const explicitOwner = String(opts?.ownerAddress || "").trim();
   let ownerAddr = explicitOwner ? resolveUiTerminalAddress(explicitOwner, idCtx, allTerms) : "";
@@ -561,12 +572,44 @@ export function restoreRoomTerminalFocus(cx = null, opts = {}) {
   dispatchTerminalSlotFocus(agentAddr, "room", SHARED_KEYS.SELECTED_TERMINAL, cx, { prevView });
 }
 
+// Explicit Herdr Space binding only (herdrTarget or herdr.space label), never folder-inferred
+// spaceKey. A machine-qualified space id must name the agent's own machine (else null).
+function resolveExplicitShellSpace(ctx, target) {
+  const raw = String(ctx?.herdrTarget?.spaceId || ctx?.labels?.["herdr.space"] || "").trim();
+  if (!raw) return null;
+  const targetMachine = target.isLocal || !target.machine ? "local" : machineKey(target.machine);
+  const slash = raw.indexOf("/");
+  if (slash > 0) {
+    if (machineKey(raw.slice(0, slash)) !== targetMachine) return null;
+    return { spaceId: targetMachine === "local" ? raw.slice(slash + 1) : raw, machine: targetMachine };
+  }
+  if (targetMachine === "local") return { spaceId: raw, machine: "local" };
+  return { spaceId: `${targetMachine}/${raw}`, machine: targetMachine };
+}
+
+function openAgentShellInSpace(target, space, connectedMachines) {
+  const refuse = (reason) => ({ ...target, ok: false, spaceId: space.spaceId, reason });
+  const readiness = resolveSpaceReadiness(connectedMachines, space.machine);
+  if (!readiness.ready) return refuse(readiness.reason || "Space machine layout is not ready");
+  if (!(spaces() || []).some((sp) => String(sp?.id) === space.spaceId)) {
+    return refuse("The agent's Herdr Space is no longer open");
+  }
+  const args = { space: space.spaceId, ...(target.folder ? { folder: target.folder } : {}), focus: false };
+  try {
+    run("tab.new", args);
+  } catch {
+    return refuse("Could not open a tab in the agent's Herdr Space (this Herdr version may not support tab.new)");
+  }
+  return { ...target, spaceId: space.spaceId, cmd: "tab.new", args };
+}
+
 export function openAgentShell(ctx, state, opts = {}) {
   if (checking()) return { ok: false, reason: "checking" };
   const connectedMachines = opts?.machines ?? machines();
   const target = resolveAgentShellTarget(ctx, state, connectedMachines);
+  const hasExplicitSpace = Boolean(ctx?.herdrTarget?.spaceId || ctx?.labels?.["herdr.space"]);
   if (!target.ok) {
-    if (!opts?.fallbackToLocal) return target;
+    if (!opts?.fallbackToLocal || hasExplicitSpace) return target;
     const args = { machine: "", focus: false };
     run("space.new", args);
     return {
@@ -582,6 +625,8 @@ export function openAgentShell(ctx, state, opts = {}) {
       args,
     };
   }
+  const explicitSpace = resolveExplicitShellSpace(ctx, target);
+  if (explicitSpace) return openAgentShellInSpace(target, explicitSpace, connectedMachines);
   const args = target.isLocal
     ? { machine: "", folder: target.folder, focus: false }
     : { machine: target.machine, folder: target.folder, focus: false };

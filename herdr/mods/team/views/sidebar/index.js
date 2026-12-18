@@ -11,12 +11,7 @@ import {
   shared,
   setShared,
   setAgentOrder,
-  setBadge,
-  notify,
   openOverlay,
-  playSound,
-  settings,
-  checking,
   window,
 } from "herdr";
 import { SHARED_KEYS, SENTINELS } from "../../constants.js";
@@ -40,13 +35,9 @@ import {
   collectChildrenByLeadAddr,
   collectMachines,
   isMachineOffline,
-  truncateText,
-  getEscalationConfig,
-  isGloballySnoozed,
-  isWithinQuietHours,
-  runSidebarEscalations,
 } from "../helpers.js";
 import { resolveFleetIndexes } from "../helpers/fleet_indexes.js";
+import { buildSpaceEntryIndex } from "../helpers/space_index.js";
 import {
   DEFAULT_SIDEBAR_LIMIT,
   renderCollapseTeamsButton,
@@ -70,149 +61,18 @@ import {
   getCollapsedSpacesSet,
   groupSidebarRowsBySpace,
   isGroupBySpaceEnabled,
+  renderOtherOpenSpacesSection,
   renderSortSpacesButton,
   renderSpaceGroupHeader,
 } from "./space_groups.js";
+import { renderSpacesLauncher } from "./spaces_launcher.js";
+import { buildAttentionNotification, syncSidebarAttention } from "./attention_sync.js";
 
 export { DEFAULT_SIDEBAR_LIMIT };
 
+export { buildAttentionNotification, syncSidebarAttention };
+
 export { projectFilteredTree };
-
-function resolveAttentionTargetName(m, state) {
-  const slug = String(m?.to_agent || "").trim();
-  if (slug) {
-    const prof = (state?.agentProfiles || []).find((p) => p?.slug === slug);
-    return prof?.display_name || slug;
-  }
-  return String(m?.to_addr || "").trim();
-}
-
-export function buildAttentionNotification(item, state) {
-  if (!item || !item.notifiable) return null;
-  const action = { name: "team.inbox" };
-  if (item.kind === "question") {
-    const q = item.question || {};
-    return {
-      title: q.agent ? `New question from ${q.agent}` : "New question",
-      body: truncateText(q.question || q.id || "Operator answer needed", 120),
-      level: "warning",
-      action,
-    };
-  }
-  if (item.kind === "webhook") {
-    const ev = item.event || {};
-    const name = ev.webhook_name || ev.webhook_slug || "Webhook";
-    return {
-      title: `Held webhook: ${name}`,
-      body: truncateText(ev.rendered_prompt || ev.event_type || ev.payload_preview || ev.id || "Approval required", 120),
-      level: "warning",
-      action,
-    };
-  }
-  if (item.kind === "failed_message") {
-    const m = item.message || {};
-    const toLabel = resolveAttentionTargetName(m, state);
-    const err = String(m.last_error || "").trim();
-    const errLabel = (
-      err === "target terminal exited" ||
-      err === "undeliverable: recipient exited" ||
-      /\b(?:not_found|not found|no terminal|exited|finished)\b/i.test(err)
-    )
-      ? "undeliverable: recipient exited"
-      : (err || m.body || m.id || "Message delivery failed");
-    return {
-      title: toLabel ? `Failed delivery to ${toLabel}` : "Failed delivery",
-      body: truncateText(errLabel, 120),
-      level: "error",
-      action,
-    };
-  }
-  if (item.kind === "launch_failure") {
-    const f = item.launchFailure || {};
-    const targetLabel = [f.agent, f.team].filter(Boolean).join(" / ") || f.terminal || "Agent";
-    const lastLine = Array.isArray(f.lastLines) && f.lastLines.length > 0
-      ? f.lastLines[f.lastLines.length - 1]
-      : (f.summary || "Launch failed");
-    return {
-      title: `Launch failed: ${targetLabel}`,
-      body: truncateText(lastLine, 120),
-      level: "error",
-      action,
-    };
-  }
-  if (item.kind === "stalled_run") {
-    const r = item.run || {};
-    const titlePrefix = r.status === "launch_stalled" ? "Worker launch stalled" : "Worker crashed";
-    return {
-      title: r.agent ? `${titlePrefix}: ${r.agent}` : titlePrefix,
-      body: truncateText(
-        [r.bead_id || "", item.bead?.title || "", r.status || ""].filter(Boolean).join(" - "),
-        120,
-      ),
-      level: "error",
-      action,
-    };
-  }
-  if (item.kind === "needs_you_bead" && item.isFailed) {
-    const b = item.bead || {};
-    return {
-      title: `Task failed: ${b.id || item.beadId}`,
-      body: truncateText(b.title || b.id || "Task marked failed", 120),
-      level: "error",
-      action,
-    };
-  }
-  return null;
-}
-
-export function syncSidebarAttention(view, state, attentionItems, cx = null, opts = {}) {
-  if (checking() || !view || view.role !== "sidebar") return;
-  const items = Array.isArray(attentionItems) ? attentionItems : [];
-  const nextBadge = items.length > 0 ? String(items.length) : null;
-  if (view.lastBadgeText !== nextBadge) {
-    view.lastBadgeText = nextBadge;
-    setBadge(nextBadge);
-  }
-  if (!state?.hasSynced) return;
-
-  const notifiable = items.filter((it) => it && it.notifiable);
-  const currentKeys = new Set(notifiable.map((it) => it.key));
-  if (!(view.seenAttentionKeys instanceof Set)) {
-    view.seenAttentionKeys = currentKeys;
-    return;
-  }
-
-  runSidebarEscalations(view, state, items, cx, opts);
-
-  const newItems = notifiable.filter((it) => !view.seenAttentionKeys.has(it.key));
-  view.seenAttentionKeys = currentKeys;
-  if (newItems.length === 0) return;
-
-  const escCfg = getEscalationConfig();
-  const globallySnoozed = isGloballySnoozed();
-  const inQuietHours = escCfg.enabled && isWithinQuietHours(escCfg.quietHours);
-  if (globallySnoozed || inQuietHours) {
-    return;
-  }
-
-  const maxIndividual = newItems.length > 3 ? 2 : newItems.length;
-  for (let i = 0; i < maxIndividual; i += 1) {
-    const payload = buildAttentionNotification(newItems[i], state);
-    if (payload) notify(payload);
-  }
-  if (newItems.length > 3) {
-    const extra = newItems.length - 2;
-    notify({
-      title: `${extra} more attention items`,
-      body: "Open Inbox to review all pending items.",
-      level: "warning",
-      action: { name: "team.inbox" },
-    });
-  }
-  if (settings()?.sounds?.enabled !== false) {
-    playSound("blocked");
-  }
-}
 
 function renderSelectedAgentsChips(view, t, selectedCards) {
   return [
@@ -383,6 +243,9 @@ function renderSidebarAgentList(view, t, state, {
   spaceGroups,
   collapsedSpaces,
   multiMachine,
+  spaceEntryIndex,
+  machineFilter,
+  query,
 }) {
   const cardCtx = {
     collapsedLeads,
@@ -401,16 +264,21 @@ function renderSidebarAgentList(view, t, state, {
   let totalCardRows = 0;
   let renderedCardRows = 0;
   if (groupBySpace && Array.isArray(spaceGroups) && spaceGroups.length > 0) {
+    const headerOpts = (collapsed, group) => ({
+      collapsed,
+      multiMachine,
+      spaceEntry: spaceEntryIndex?.byId?.get(group.key) || null,
+    });
     for (const group of spaceGroups) {
       const isCollapsed = collapsedSpaces instanceof Set && collapsedSpaces.has(group.key);
       if (isCollapsed) {
-        listChildren.push(renderSpaceGroupHeader(t, group, { collapsed: true, multiMachine }));
+        listChildren.push(renderSpaceGroupHeader(t, group, headerOpts(true, group)));
         continue;
       }
       const groupLen = group.rows.length;
       totalCardRows += groupLen;
       if (renderedCardRows >= currentLimit && !group.hasFocused) continue;
-      listChildren.push(renderSpaceGroupHeader(t, group, { collapsed: false, multiMachine }));
+      listChildren.push(renderSpaceGroupHeader(t, group, headerOpts(false, group)));
       for (const row of group.rows) {
         if (renderedCardRows < currentLimit || row.card?.focused) {
           listChildren.push(renderAgentCard(t, row, cardCtx));
@@ -431,6 +299,9 @@ function renderSidebarAgentList(view, t, state, {
   const hiddenCardRows = Math.max(0, totalCardRows - renderedCardRows);
   if (hiddenCardRows > 0 || (totalCardRows > DEFAULT_SIDEBAR_LIMIT && currentLimit > DEFAULT_SIDEBAR_LIMIT)) {
     listChildren.push(renderSidebarPager(view, t, renderedCardRows, totalCardRows, hiddenCardRows, currentLimit));
+  }
+  if (groupBySpace && spaceEntryIndex) {
+    listChildren.push(...renderOtherOpenSpacesSection(view, t, { spaceEntryIndex, machineFilter, query, multiMachine, state }));
   }
 
   return v_flex()
@@ -479,7 +350,7 @@ function renderSidebarAgentList(view, t, state, {
     .children(listChildren);
 }
 
-function resolveSidebarSpaceGrouping(visibleRows, machineOptions, { attentionFirst, t, spacesList = null }) {
+function resolveSidebarSpaceGrouping(visibleRows, machineOptions, { attentionFirst, t, spacesList = null, spaceEntryIndex = null }) {
   const groupBySpace = isGroupBySpaceEnabled();
   if (!groupBySpace) {
     return {
@@ -492,7 +363,7 @@ function resolveSidebarSpaceGrouping(visibleRows, machineOptions, { attentionFir
   }
   const collapsedSpaces = getCollapsedSpacesSet();
   const effSpaces = Array.isArray(spacesList) ? spacesList : ((typeof spaces === "function" ? spaces() : []) || []);
-  const spaceGroups = groupSidebarRowsBySpace(visibleRows, effSpaces, { attentionFirst, t });
+  const spaceGroups = groupSidebarRowsBySpace(visibleRows, effSpaces, { attentionFirst, t, spaceEntryIndex });
   const distinctMachines = new Set(machineOptions || []);
   for (const g of spaceGroups) {
     if (g.machine) distinctMachines.add(g.machine);
@@ -593,10 +464,20 @@ function prepareSidebarModel(view, cx, t, state) {
   const visibleRows = treeRows.filter(
     (row) => !(row.depth === 1 && row.parentAddress && collapsedLeads.has(row.parentAddress)),
   );
+  const spaceEntryIndex = isGroupBySpaceEnabled() || view.spacesLauncherOpen
+    ? buildSpaceEntryIndex({
+      spacesList: fleetIndexes.spacesList,
+      allTerminals,
+      panesList: fleetIndexes.panesList,
+      connectedMachines,
+      cards: allCards,
+    })
+    : null;
   const spaceGrouping = resolveSidebarSpaceGrouping(visibleRows, machineOptions, {
     attentionFirst,
     t,
     spacesList: fleetIndexes.spacesList,
+    spaceEntryIndex,
   });
   const visibleCards = spaceGrouping.orderedVisibleRows.map((r) => r.card);
   const orphanOnlyRows = treeRows.filter((r) => r.card?.isOrphanedLead && r.childCount === 0).length;
@@ -623,6 +504,8 @@ function prepareSidebarModel(view, cx, t, state) {
   return {
     activeView,
     machineFilter,
+    query,
+    spaceEntryIndex,
     statusFilter,
     scopeFilter,
     attentionFirst,
@@ -711,6 +594,7 @@ export function renderSidebar(view, cx, t, state) {
         machineFilter: m.machineFilter,
         canSpawnFromSidebar: m.canSpawnFromSidebar,
         spawnDisabledReason: m.spawnDisabledReason,
+        spacesLauncherEl: renderSpacesLauncher(view, t, { spaceEntryIndex: m.spaceEntryIndex, machineFilter: m.machineFilter }),
       }),
     )
     .child(
@@ -754,6 +638,9 @@ export function renderSidebar(view, cx, t, state) {
         spaceGroups: m.spaceGroups,
         collapsedSpaces: m.collapsedSpaces,
         multiMachine: m.multiMachine,
+        spaceEntryIndex: m.spaceEntryIndex,
+        machineFilter: m.machineFilter,
+        query: m.query,
       }),
     );
 }
