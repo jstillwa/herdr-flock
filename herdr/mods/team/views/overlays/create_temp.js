@@ -7,6 +7,13 @@ import { SHARED_KEYS, SENTINELS } from "../../constants.js";
 import { btn, pill, bindField, fieldLabel, inputBox, setField } from "../ui.js";
 import { createDropdownSearchState } from "../dropdown.js";
 import { createPathBrowseState, renderPathInput } from "../path_picker.js";
+import {
+  applySpaceSelection,
+  buildSpacePickerProps,
+  evaluateOverlaySpaceBinding,
+  initSpaceBindingState,
+  spaceBindingArgs,
+} from "../space_picker.js";
 import { ensureHarnessModelsLoaded } from "../model_picker.js";
 import {
   initAgentEditorState,
@@ -54,7 +61,7 @@ function deriveTempSlug(ed) {
   return trimmed || "temp-worker";
 }
 
-export function initCreateTempOverlayState(p, _cx, view) {
+export function initCreateTempOverlayState(p, cx, view) {
   const defaultMachine = p.machine || view?.client?.config?.default_machine || "local";
   const defaultRepo = p.repo ?? resolveDefaultRepoForMachine({ config: view?.client?.config }, defaultMachine);
   const ov = {
@@ -80,6 +87,7 @@ export function initCreateTempOverlayState(p, _cx, view) {
     busy: false,
     error: "",
   };
+  initSpaceBindingState(ov, p, view, cx);
   ov.machineSearch = createDropdownSearchState({ placeholder: "Search machines..." });
   ov.beadSearch = createDropdownSearchState({ placeholder: "Search beads..." });
   ov.repoInput = bindRepoInput(ov, ov.repo);
@@ -118,6 +126,25 @@ export function initCreateTempOverlayState(p, _cx, view) {
   return ov;
 }
 
+// Machine switches (picker or Spaces dropdown) also refresh the agent editor's model catalog.
+function applyTempMachine(view, ov, state, m, evCx, { syncRepo = true } = {}) {
+  ov.machine = m;
+  ov.machineDirty = true;
+  if (ov.agentEd) {
+    ov.agentEd.defaultMachine = m;
+    ensureHarnessModelsLoaded(view, ov.agentEd.modelPicker, evCx, ov.agentEd.harness, m);
+  }
+  if (syncRepo && !ov.repoDirty) {
+    const nextRepo = resolveDefaultRepoForMachine(state, m);
+    if (nextRepo) scheduleOverlayRepoSync(ov, evCx, nextRepo);
+  }
+  evCx?.notify?.();
+}
+
+function evaluateTempSpaceBinding(view, ov, selectedMachine, leadAddr) {
+  return evaluateOverlaySpaceBinding(view, ov, selectedMachine, { leadAddr });
+}
+
 function renderLaunchCard(view, ov, t, state, {
   machineChoices,
   selectedMachine,
@@ -125,6 +152,7 @@ function renderLaunchCard(view, ov, t, state, {
   selectedBead,
   selectedBeadObj,
   projectBeads,
+  spacePicker,
 }) {
   return v_flex()
     .id("ov-create-temp-launch-card")
@@ -147,19 +175,7 @@ function renderLaunchCard(view, ov, t, state, {
             machineChoices,
             selectedMachine,
             connectedMachines,
-            (m, evCx) => {
-              ov.machine = m;
-              ov.machineDirty = true;
-              if (ov.agentEd) {
-                ov.agentEd.defaultMachine = m;
-                ensureHarnessModelsLoaded(view, ov.agentEd.modelPicker, evCx, ov.agentEd.harness, m);
-              }
-              if (!ov.repoDirty) {
-                const nextRepo = resolveDefaultRepoForMachine(state, m);
-                if (nextRepo) scheduleOverlayRepoSync(ov, evCx, nextRepo);
-              }
-              evCx.notify();
-            },
+            (m, evCx) => applyTempMachine(view, ov, state, m, evCx),
             {
               px: 8,
               py: 4,
@@ -194,6 +210,7 @@ function renderLaunchCard(view, ov, t, state, {
               ov.repoDirty = true;
               ov.repoProbeKey = "";
             },
+            spacePicker,
           }),
         ),
     )
@@ -453,6 +470,9 @@ function submitCreateTemp(view, evCx, ov, ed, opts) {
       }
       const repo = String(ov.repo || "").trim();
       const task = String(ov.task || "").trim();
+      const spaceArgs = spaceBindingArgs(evaluateTempSpaceBinding(view, ov, selectedMachine, leadAddr));
+      // A space-bound standalone temp pins `--lead human` so an ambient $HC_TERMINAL_ID never makes it a subordinate.
+      const standaloneSpaceArgs = spaceArgs.length > 0 && !leadAddr && !parentAddr && !ov.asLead ? ["--lead", "human"] : [];
       const args = [
         "spawn",
         profile.slug,
@@ -468,6 +488,8 @@ function submitCreateTemp(view, evCx, ov, ed, opts) {
         ...(effectiveProject ? ["--project", effectiveProject] : []),
         ...(task ? ["--task", task] : []),
         ...(ov.noWorktree ? ["--no-worktree"] : []),
+        ...spaceArgs,
+        ...standaloneSpaceArgs,
         ...(profile.bypass_permissions ? ["--bypass-permissions"] : []),
         "--json",
       ];
@@ -600,6 +622,14 @@ export function renderCreateTempOverlay(view, cx, t, state, ov) {
             selectedBead,
             selectedBeadObj,
             projectBeads,
+            spacePicker: buildSpacePickerProps(ov, {
+              selectedMachine,
+              connectedMachines,
+              binding: evaluateTempSpaceBinding(view, ov, selectedMachine, leadAddr),
+              onSelectSpace: (entry, evCx) => applySpaceSelection(ov, entry, evCx, {
+                onMachineChange: (m, mCx) => applyTempMachine(view, ov, state, m, mCx, { syncRepo: false }),
+              }),
+            }),
           }),
         )
         .child(

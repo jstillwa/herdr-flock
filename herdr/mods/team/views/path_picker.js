@@ -4,6 +4,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, Popup } from "gpui-base";
 import { checking, exec, pickFolder, pickFiles } from "herdr";
 import { btn } from "./ui.js";
+import { renderOpenSpacesDropdown, renderSpaceBindingHint } from "./space_picker.js";
 import {
   SEARCH_MIN_ITEMS,
   clearDropdownSearch,
@@ -290,8 +291,10 @@ function renderRemoteBrowsePopupContent(t, { id, browseState, machine, mode, onS
     );
 }
 
+// `spacePicker` (launch dialogs only): props from buildSpacePickerProps() in space_picker.js.
 export function renderPathInput(t, {
   id, inputEl, browseState, machine, initialPath, mode = "folder", disabled = false, tooltip = "", onSelect,
+  spacePicker = null,
 }) {
   const isLocal = isLocalTargetMachine(machine);
   const tip = tooltip || (
@@ -352,5 +355,11 @@ export function renderPathInput(t, {
           el.content(renderRemoteBrowsePopupContent(t, { id, browseState, machine, mode, onSelect })),
         );
 
-  return h_flex().gap(6).items_center().child(div().flex_1().min_w(0).child(inputEl)).child(browseControl);
+  const row = h_flex().gap(6).items_center().child(div().flex_1().min_w(0).child(inputEl)).child(browseControl);
+  if (!spacePicker) return row;
+  const hint = renderSpaceBindingHint(t, `${id}-space-hint`, spacePicker.binding);
+  return v_flex()
+    .gap(4)
+    .child(row.child(renderOpenSpacesDropdown(t, { ...spacePicker, id: `${id}-spaces`, disabled })))
+    .when(Boolean(hint), (el) => el.child(hint));
 }

@@ -8,13 +8,18 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from herdr_team._herdr_space_adopt import resolve_herdr_space_labels
+from herdr_team._herdr_space_adopt import (
+    resolve_herdr_space_labels,
+    should_adopt_herdr_space,
+    validate_herdr_space_id,
+    verify_explicit_herdr_space,
+    verify_spawned_space_attachment,
+)
 from herdr_team._runtime_fingerprint import (
     effective_runtime_settings,
     strip_bypass_and_sandbox_args,
 )
 from herdr_team.agents import (
-    VALID_HARNESSES,
     VALID_KEEP_WORKTREE,
     AgentProfile,
     agent_from_dict,
@@ -23,17 +28,10 @@ from herdr_team.agents import (
     load_agent,
     parse_agent_markdown,
     resolve_capability_policy,
-    validate_agent_slug,
 )
 from herdr_team.beads import BeadsHttpClient
-from herdr_team.commands._common import (
-    CliContext,
-    CliError,
-    _agent_search_dirs,
-    _print_output,
-    open_bd_client,
-    open_hub_client,
-)
+from herdr_team.commands._common import CliError, _agent_search_dirs
+from herdr_team.commands._spawn_cli import register_spawn_command
 from herdr_team.commands._spawn_prompt import (
     _build_agent_state_prompt_sections,
     _build_bead_state_prompt_section,
@@ -121,6 +119,9 @@ class SpawnRequest:
     launch_probe_delay_sec: float | None = None
     resume_session: str | None = None
     resume_prompt: str | None = None
+    space: str | None = None
+    # True when the caller already ran `verify_explicit_herdr_space` for `space` on this launch machine.
+    space_verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -192,6 +193,20 @@ def _ensure_harness_trust(ctx: _SpawnCtx, worktree_path: str | None) -> None:
     ensure_harness_trust(ctx.profile.harness, paths, machine=ctx.hc_on, runner=ctx.cmd_runner)
 
 
+def _verify_spawn_space(req: SpawnRequest, identity_ctx: IdentityContext, hc_on: str | None, parent: str) -> str:
+    """Validate `--space` before any mutation; return the verified bare space ID (or "" when unset)."""
+    if req.space is None:
+        return ""
+    if not should_adopt_herdr_space(is_lead=req.is_lead, effective_parent=parent):
+        msg = "--space applies only to Leads and standalone agents; subordinate workers stay headless"
+        raise CliError(msg, payload={"error": "space_not_supported_for_subordinate", "detail": msg}, exit_code=2)
+    if req.space_verified:
+        return validate_herdr_space_id(req.space)[1]
+    return verify_explicit_herdr_space(
+        raw_space_id=req.space, hc_on=hc_on, identity_ctx=identity_ctx, hc_runner=req.hc_runner
+    )
+
+
 def _resolve_spawn_ctx(req: SpawnRequest, identity_ctx: IdentityContext) -> _SpawnCtx:
     effective_project = validate_project_slug(req.project, allow_empty=True) if req.project is not None else ""
     effective_title = ""
@@ -232,6 +247,18 @@ def _resolve_spawn_ctx(req: SpawnRequest, identity_ctx: IdentityContext) -> _Spa
 
     raw_machine = req.on or profile.default_machine or req.cfg.default_machine or "local"
     target_machine, hc_on = resolve_observer_machine_route(raw_machine, identity_ctx)
+    raw_lead = (
+        req.lead if req.lead is not None else ("" if req.is_lead else os.environ.get("HC_TERMINAL_ID", ""))
+    ).strip()
+    lead_addr = identity_ctx.normalize_terminal(raw_lead, allow_empty=True, allow_human=True)
+    raw_parent = req.parent_addr.strip()
+    if raw_parent:
+        effective_parent = identity_ctx.normalize_terminal(raw_parent, allow_empty=False, allow_human=False)
+    elif not req.is_lead and lead_addr and lead_addr != "human":
+        effective_parent = lead_addr
+    else:
+        effective_parent = ""
+    herdr_space = _verify_spawn_space(req, identity_ctx, hc_on, effective_parent)
     cfg_aliases = ("local",) if hc_on is None else tuple(dict.fromkeys((hc_on, str(raw_machine).strip())))
     repo_path = req.cfg.resolve_repo(req.repo, target_machine, aliases=cfg_aliases)
     if hc_on is None and repo_path.strip():
@@ -244,17 +271,6 @@ def _resolve_spawn_ctx(req: SpawnRequest, identity_ctx: IdentityContext) -> _Spa
             exit_code=1,
             payload={"error": "repo_not_found", "detail": repo_err, "machine": target_machine, "repo": repo_path},
         )
-    raw_lead = (
-        req.lead if req.lead is not None else ("" if req.is_lead else os.environ.get("HC_TERMINAL_ID", ""))
-    ).strip()
-    lead_addr = identity_ctx.normalize_terminal(raw_lead, allow_empty=True, allow_human=True)
-    raw_parent = req.parent_addr.strip()
-    if raw_parent:
-        effective_parent = identity_ctx.normalize_terminal(raw_parent, allow_empty=False, allow_human=False)
-    elif not req.is_lead and lead_addr and lead_addr != "human":
-        effective_parent = lead_addr
-    else:
-        effective_parent = ""
     return _SpawnCtx(
         profile=profile,
         bead_id=(req.bead_id or "").strip(),
@@ -273,6 +289,7 @@ def _resolve_spawn_ctx(req: SpawnRequest, identity_ctx: IdentityContext) -> _Spa
         bd_client=req.bd_client,
         identity_ctx=identity_ctx,
         title=effective_title,
+        herdr_space=herdr_space,
     )
 
 
@@ -521,6 +538,9 @@ def _provision_and_launch_spawn(
                 target_cwd=target_cwd,
                 hc_on=ctx.hc_on,
                 hc_runner=req.hc_runner,
+                explicit_space_id=ctx.herdr_space or None,
+                identity_ctx=ctx.identity_ctx,
+                space_verified=True,
             )
         )
         hc_run_attempted = True
@@ -593,6 +613,21 @@ def _provision_and_launch_spawn(
         )
 
 
+def _attach_space_verification(res: dict[str, Any], ctx: _SpawnCtx, run_res: dict[str, Any], req: SpawnRequest) -> None:
+    """Record whether Herdr placed an explicit `--space` spawn in the requested space; warn when unconfirmed."""
+    if not ctx.herdr_space:
+        return
+    route_addr = _route_spawned_terminal(ctx, str(run_res.get("address") or "").strip())
+    verified = verify_spawned_space_attachment(route_addr, ctx.herdr_space, hc_runner=req.hc_runner)
+    res["space"] = ctx.herdr_space
+    res["space_attachment_verified"] = verified
+    if not verified:
+        res["space_warning"] = (
+            f"Terminal launched, but Herdr did not confirm attachment to space '{ctx.herdr_space}'; "
+            "it may have opened in a new space"
+        )
+
+
 def spawn_worker(
     request: SpawnRequest | None = None,
     **kwargs: Any,
@@ -610,7 +645,7 @@ def spawn_worker(
     preflight = _prepare_spawn_preflight(req, ctx)
     run_id = _create_spawn_run_intent(req, ctx, preflight)
     run_res, wt, ctx = _provision_and_launch_spawn(req, ctx, preflight, run_id)
-    return _finalize_spawn(
+    res = _finalize_spawn(
         ctx,
         run_id=run_id,
         run_res=run_res,
@@ -621,141 +656,13 @@ def spawn_worker(
         wt=wt,
         log_dispatch_fn=_log_spawn_dispatch,
     )
+    _attach_space_verification(res, ctx, run_res, req)
+    return res
 
 
 spawn_agent = spawn_worker
 
 
-def _build_inline_profile(args: argparse.Namespace) -> AgentProfile | None:
-    if args.profile_markdown is not None:
-        try:
-            clean_agent = validate_agent_slug(args.agent)
-            inline_profile = parse_agent_markdown(
-                args.profile_markdown,
-                source_path=f"inline:{clean_agent}",
-            )
-        except ValueError as exc:
-            raise CliError(
-                str(exc),
-                payload={"error": "invalid_inline_profile", "detail": str(exc)},
-                exit_code=2,
-            ) from exc
-        if inline_profile.slug != clean_agent:
-            raise CliError(
-                f"Inline profile slug '{inline_profile.slug}' does not match requested agent '{clean_agent}'",
-                payload={
-                    "error": "inline_slug_mismatch",
-                    "expected": clean_agent,
-                    "actual": inline_profile.slug,
-                },
-                exit_code=2,
-            )
-        if args.keep_worktree is not None and inline_profile.keep_worktree != args.keep_worktree:
-            inline_profile = replace(inline_profile, keep_worktree=args.keep_worktree)
-        return inline_profile
-
-    if args.harness is not None:
-        try:
-            clean_agent = validate_agent_slug(args.agent)
-        except ValueError as exc:
-            raise CliError(
-                str(exc),
-                payload={"error": "invalid_agent_slug", "detail": str(exc)},
-                exit_code=2,
-            ) from exc
-        if not args.model or not str(args.model).strip():
-            raise CliError(
-                "--model is required when spawning with --harness",
-                payload={"error": "missing_model"},
-                exit_code=2,
-            )
-        profile_data: dict[str, Any] = {
-            "slug": clean_agent,
-            "name": (args.display_name or "").strip() or clean_agent,
-            "harness": args.harness,
-            "model": str(args.model).strip(),
-            "role": args.role,
-            "thinking": args.thinking,
-            "keep_worktree": args.keep_worktree or "on_dirty",
-            "max_hops": args.max_hops,
-            "body": args.system_prompt,
-        }
-        if (args.display_name or "").strip():
-            profile_data["display_name"] = args.display_name.strip()
-        try:
-            return agent_from_dict(
-                profile_data,
-                source_path=f"inline:{clean_agent}",
-            )
-        except ValueError as exc:
-            raise CliError(
-                str(exc),
-                payload={"error": "invalid_inline_profile", "detail": str(exc)},
-                exit_code=2,
-            ) from exc
-    return None
-
-
-def _cmd_spawn(args: argparse.Namespace, ctx: CliContext) -> int:
-    as_json = bool(getattr(args, "json", False))
-    with open_hub_client(ctx.cfg, ctx.hub_client) as eff_hub, open_bd_client(ctx.cfg, ctx.bd_client) as eff_bd:
-        inline_profile = _build_inline_profile(args)
-        res = spawn_worker(
-            agent=args.agent,
-            bead_id=args.bead_id,
-            cfg=ctx.cfg,
-            hub_client=eff_hub,
-            bd_client=eff_bd,
-            on=args.machine,
-            repo=args.repo,
-            project=args.project,
-            lead=args.lead,
-            parent_addr=args.parent,
-            task_extra=args.task,
-            is_lead=args.as_lead,
-            is_persistent=args.persistent,
-            no_worktree=args.no_worktree,
-            bypass_permissions=args.bypass_permissions,
-            keep_worktree=args.keep_worktree,
-            title=args.title,
-            harness_override=args.override_harness,
-            model_override=args.override_model,
-            thinking_override=args.override_thinking,
-            inline_profile=inline_profile,
-            hc_runner=ctx.hc_runner,
-            cmd_runner=ctx.cmd_runner,
-            agent_dirs=ctx.agent_dirs,
-        )
-        _print_output(res, as_json)
-        return 0
-
-
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    p_spawn = subparsers.add_parser("spawn", help="Spawn an agent on a bead (worktree) or ad-hoc in a repo")
-    p_spawn.add_argument("agent")
-    p_spawn.add_argument("bead_id", nargs="?", default=None)
-    p_spawn.add_argument("--on", dest="machine", default=None)
-    p_spawn.add_argument("--repo", default=None)
-    p_spawn.add_argument("--project", default=None)
-    p_spawn.add_argument("--lead", default=None)
-    p_spawn.add_argument("--parent", default="")
-    p_spawn.add_argument("--task", default=None)
-    p_spawn.add_argument("--as-lead", action="store_true")
-    p_spawn.add_argument("--persistent", action="store_true")
-    p_spawn.add_argument("--no-worktree", action="store_true")
-    p_spawn.add_argument("--bypass-permissions", action="store_true")
-    p_spawn.add_argument("--profile-markdown", default=None)
-    p_spawn.add_argument("--harness", choices=sorted(VALID_HARNESSES), default=None)
-    p_spawn.add_argument("--model", default=None)
-    p_spawn.add_argument("--override-harness", choices=sorted(VALID_HARNESSES), default=None)
-    p_spawn.add_argument("--override-model", default=None)
-    p_spawn.add_argument("--override-thinking", default=None)
-    p_spawn.add_argument("--role", default="Temp")
-    p_spawn.add_argument("--display-name", default="")
-    p_spawn.add_argument("--title", "--name", dest="title", default=None)
-    p_spawn.add_argument("--thinking", default="")
-    p_spawn.add_argument("--keep-worktree", choices=sorted(VALID_KEEP_WORKTREE), default=None)
-    p_spawn.add_argument("--max-hops", type=int, default=20)
-    p_spawn.add_argument("--system-prompt", default="")
-    p_spawn.add_argument("--json", action="store_true")
-    p_spawn.set_defaults(func=_cmd_spawn)
+    """Register `team spawn`; resolve `spawn_worker` at call time so monkeypatched spawns apply."""
+    register_spawn_command(subparsers, spawn_fn=lambda **kwargs: spawn_worker(**kwargs))

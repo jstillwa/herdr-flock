@@ -144,7 +144,7 @@ class IdentityContext:
         )
 
     def normalize_machine(self, raw_machine: str) -> str:
-        """Normalize 'local', '', alias, or `core:<id>` into canonical `core:<id>`."""
+        """Normalize 'local', '', alias, `core:<id>`, or the local core hostname into canonical `core:<id>`."""
         clean = (raw_machine or "").strip()
         if not clean or clean == "local":
             return self.own_machine
@@ -152,6 +152,8 @@ class IdentityContext:
             return clean
         if clean in self.alias_to_machine:
             return self.alias_to_machine[clean]
+        if self.own_name and clean.lower() == self.own_name.lower():
+            return self.own_machine
         raise InvalidIdentityError(f"Unknown or unresolvable machine '{clean}' on observer {self.own_machine}")
 
     def normalize_terminal(

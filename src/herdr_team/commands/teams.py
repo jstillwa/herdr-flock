@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from herdr_team._herdr_space_adopt import verify_explicit_herdr_space
 from herdr_team._runtime_fingerprint import (
     strip_bypass_and_sandbox_args,
     strip_model_args,
@@ -25,16 +27,9 @@ from herdr_team.agents import (
 )
 from herdr_team.beads import BeadsHttpClient
 from herdr_team.commands import spawn as _spawn_cmd
-from herdr_team.commands._common import (
-    CliContext,
-    CliError,
-    _print_output,
-    _team_search_dirs,
-    open_bd_client,
-    open_hub_client,
-)
+from herdr_team.commands._common import CliError, _resolve_machine_label, _team_search_dirs
 from herdr_team.commands._spawn_prompt import _check_not_recursive_temp
-from herdr_team.commands._sync import staged_sync_directory, update_sync_manifest
+from herdr_team.commands._sync import staged_sync_directory
 from herdr_team.commands._teams_batches import (
     build_lead_task as _build_lead_task,
 )
@@ -42,6 +37,7 @@ from herdr_team.commands._teams_batches import (
     build_planned_slots,
     compute_launch_key,
     init_or_resume_batch,
+    resolve_lead_launch_target,
 )
 from herdr_team.commands._teams_batches import (
     notify_floor_teammates as _notify_floor_teammates,
@@ -55,6 +51,7 @@ from herdr_team.commands._teams_batches import (
 from herdr_team.commands._teams_batches import (
     resolve_target_repo as _resolve_target_repo,
 )
+from herdr_team.commands._teams_cli import _parse_member_spec, register_teams_commands
 from herdr_team.commands._teams_floor import _get_team_profile
 from herdr_team.commands._teams_launch import (
     launch_fanout as _launch_fanout,
@@ -69,55 +66,17 @@ from herdr_team.commands.spawn import _load_agent_with_hub_fallback
 from herdr_team.config import TeamConfig
 from herdr_team.herdr import HcRunner
 from herdr_team.hub_client import HubClient, HubError
-from herdr_team.identity import IdentityContext, discover_identity_context
+from herdr_team.identity import IdentityContext, discover_identity_context, resolve_observer_machine_route
 from herdr_team.teams import (
-    TEAM_SLUG_RE,
     TeamMember,
     TeamPreset,
-    delete_team_file,
     format_team_roster_prompt,
-    list_teams,
     load_team,
-    save_team,
     team_from_dict,
-    team_to_dict,
     team_to_yaml,
     validate_project_slug,
-    validate_team_preset,
     validate_team_title,
 )
-
-
-def _parse_member_spec(raw: str) -> list[TeamMember]:
-    members: list[TeamMember] = []
-    for chunk in raw.split(","):
-        item = chunk.strip()
-        if not item:
-            continue
-        parts = item.split(":")
-        if len(parts) > 4:
-            raise CliError(f"Invalid member spec '{item}' (expected agent[:role[:count[:auto]]])")
-        agent = parts[0].strip()
-        role = parts[1].strip() if len(parts) >= 2 else ""
-        count = 1
-        if len(parts) >= 3 and parts[2].strip():
-            try:
-                count = int(parts[2].strip())
-            except ValueError as exc:
-                raise CliError(f"Invalid count in member spec '{item}'") from exc
-        auto_spawn = False
-        if len(parts) >= 4 and parts[3].strip():
-            flag = parts[3].strip().lower()
-            if flag in ("1", "true", "yes", "auto"):
-                auto_spawn = True
-            elif flag in ("0", "false", "no"):
-                auto_spawn = False
-            else:
-                raise CliError(f"Invalid auto_spawn flag '{parts[3]}' in '{item}'")
-        members.append(TeamMember(agent=agent, role=role, count=count, auto_spawn=auto_spawn))
-    if not members:
-        raise CliError("At least one member is required")
-    return members
 
 
 def _load_team_with_hub_fallback(
@@ -291,6 +250,103 @@ def _build_effective_team_context(
     return replace(preset, members=eff_members), replace(preset, members=roster_members), effective_agents
 
 
+def _load_team_agents(
+    preset: TeamPreset,
+    required_slugs: set[str],
+    cfg: TeamConfig,
+    *,
+    agent_dirs: list[str | Path] | None,
+    hub_client: HubClient,
+) -> dict[str, AgentProfile]:
+    agents_by_slug: dict[str, AgentProfile] = {}
+    for req_slug in sorted(required_slugs):
+        try:
+            agents_by_slug[req_slug] = _load_agent_with_hub_fallback(
+                req_slug,
+                cfg,
+                agent_dirs=agent_dirs,
+                hub_client=hub_client,
+            )
+        except FileNotFoundError as exc:
+            raise CliError(
+                f"Agent profile '{req_slug}' not found for team '{preset.slug}'",
+                payload={"error": "agent_not_found", "agent": req_slug, "team": preset.slug},
+            ) from exc
+        except (FileParseError, ValueError) as exc:
+            raise CliError(
+                f"Invalid agent profile '{req_slug}': {exc}",
+                payload={"error": "invalid_agent_profile", "agent": req_slug, "detail": str(exc)},
+            ) from exc
+    return agents_by_slug
+
+
+@dataclass
+class _SpaceDispatchState:
+    """Verified bare `--space` ID handed to the first spawned Lead only; `consumed` flips once it is used."""
+
+    space: str | None
+    consumed: bool = False
+
+
+def _preflight_team_space(
+    space: str,
+    *,
+    eff_mode: str,
+    preset: TeamPreset,
+    lead_slug: str,
+    lead_target: tuple[bool, str | None],
+    agents: dict[str, AgentProfile],
+    cfg: TeamConfig,
+    identity_ctx: IdentityContext,
+    hc_runner: HcRunner | None,
+) -> str:
+    """Return the verified bare space ID, failing with exit 2 before any mutation unless a new Lead can attach."""
+    spawns_lead, lead_on = lead_target
+    if not spawns_lead:
+        msg = f"--space needs a Lead, but team '{preset.slug}' launches no Lead in {eff_mode} mode"
+        raise CliError(msg, payload={"error": "space_requires_lead", "detail": msg, "mode": eff_mode}, exit_code=2)
+    profile = agents.get(lead_slug)
+    _lead_machine, lead_hc_on = resolve_observer_machine_route(
+        _resolve_machine_label(lead_on, profile, cfg), identity_ctx
+    )
+    return verify_explicit_herdr_space(
+        raw_space_id=space, hc_on=lead_hc_on, identity_ctx=identity_ctx, hc_runner=hc_runner
+    )
+
+
+def _make_team_spawn(
+    *,
+    validated_overrides: dict[str, dict[str, Any]],
+    effective_agents: dict[str, AgentProfile],
+    space_state: _SpaceDispatchState,
+    **spawn_defaults: Any,
+) -> Callable[..., dict[str, Any]]:
+    """Build the per-member spawn callable; `space_state` hands the verified space to the first spawned Lead."""
+    team_bypass = bool(spawn_defaults.pop("bypass_permissions", False))
+
+    def _spawn(**kwargs: Any) -> dict[str, Any]:
+        agent_slug = str(kwargs.get("agent") or "")
+        ov = validated_overrides.get(agent_slug)
+        if agent_slug in effective_agents and kwargs.get("inline_profile") is None:
+            kwargs["inline_profile"] = effective_agents[agent_slug]
+        eff_bypass = effective_agents[agent_slug].bypass_permissions if agent_slug in effective_agents else team_bypass
+        if ov:
+            ov_machine = ov.get("machine")
+            if ov_machine and ov_machine != "default":
+                kwargs["on"] = ov_machine
+            ov_prompt = ov.get("prompt")
+            if ov_prompt:
+                existing_task = str(kwargs.get("task_extra") or "").strip()
+                kwargs["task_extra"] = f"{existing_task}\n\n{ov_prompt}" if existing_task else ov_prompt
+        if kwargs.get("is_lead") and space_state.space is not None and not space_state.consumed:
+            kwargs["space"] = space_state.space
+            kwargs["space_verified"] = True
+            space_state.consumed = True
+        return _spawn_cmd.spawn_worker(bypass_permissions=eff_bypass, **spawn_defaults, **kwargs)
+
+    return _spawn
+
+
 def launch_team(
     *,
     slug: str,
@@ -306,7 +362,7 @@ def launch_team(
     title: str | None = None,
     no_worktree: bool = False,
     bypass_permissions: bool = False,
-    member_overrides: dict[str, dict[str, Any]] | None = None,
+    member_overrides: str | dict[str, dict[str, Any]] | None = None,
     batch_id: str | None = None,
     resume: bool = True,
     hc_runner: HcRunner | None = None,
@@ -314,6 +370,7 @@ def launch_team(
     agent_dirs: list[str | Path] | None = None,
     team_dirs: list[str | Path] | None = None,
     identity_ctx: IdentityContext | None = None,
+    space: str | None = None,
 ) -> dict[str, Any]:
     """Launch a saved team preset in `team`, `lead`, or `fanout` mode (bead-bound or ad-hoc)."""
     if os.environ.get("TEAM_IS_TEMP") == "1":
@@ -350,7 +407,6 @@ def launch_team(
         allow_empty=True,
     )
     effective_repo = repo if repo is not None else (preset.repo or None)
-    effective_machine = on or preset.default_machine
 
     required_slugs = {m.agent for m in preset.members}
     if preset.lead:
@@ -362,26 +418,7 @@ def launch_team(
                 payload={"error": "unknown_member_override", "agent": ov_slug, "team": preset.slug},
             )
 
-    agents_by_slug: dict[str, AgentProfile] = {}
-    for req_slug in sorted(required_slugs):
-        try:
-            agents_by_slug[req_slug] = _load_agent_with_hub_fallback(
-                req_slug,
-                cfg,
-                agent_dirs=agent_dirs,
-                hub_client=hub_client,
-            )
-        except FileNotFoundError as exc:
-            raise CliError(
-                f"Agent profile '{req_slug}' not found for team '{preset.slug}'",
-                payload={"error": "agent_not_found", "agent": req_slug, "team": preset.slug},
-            ) from exc
-        except (FileParseError, ValueError) as exc:
-            raise CliError(
-                f"Invalid agent profile '{req_slug}': {exc}",
-                payload={"error": "invalid_agent_profile", "agent": req_slug, "detail": str(exc)},
-            ) from exc
-
+    agents_by_slug = _load_team_agents(preset, required_slugs, cfg, agent_dirs=agent_dirs, hub_client=hub_client)
     effective_preset, roster_preset, effective_agents = _build_effective_team_context(
         preset,
         agents_by_slug,
@@ -389,6 +426,21 @@ def launch_team(
         team_bypass_permissions=bypass_permissions,
     )
     clean_bead_id = (bead_id or "").strip() or None
+    lead_slug = _resolve_lead_slug(effective_preset)
+    lead_target = resolve_lead_launch_target(eff_mode, effective_preset, on, validated_overrides, clean_bead_id)
+    space_state = _SpaceDispatchState(space=None)
+    if space is not None:
+        space_state.space = _preflight_team_space(
+            space,
+            eff_mode=eff_mode,
+            preset=effective_preset,
+            lead_slug=lead_slug,
+            lead_target=lead_target,
+            agents=effective_agents,
+            cfg=cfg,
+            identity_ctx=caller_ctx,
+            hc_runner=hc_runner,
+        )
     parent_bead: dict[str, Any] | None = None
     if eff_mode == "fanout" and clean_bead_id:
         if bd_client is None:
@@ -396,7 +448,6 @@ def launch_team(
         parent_bead = bd_client.get_issue(clean_bead_id, include_comments=False)
 
     roster_prompt = format_team_roster_prompt(roster_preset, effective_agents)
-    lead_slug = _resolve_lead_slug(effective_preset)
     planned_slots = build_planned_slots(effective_preset, mode=eff_mode, lead_slug=lead_slug)
     launch_key = compute_launch_key(
         team_slug=effective_preset.slug,
@@ -419,40 +470,25 @@ def launch_team(
         batch_id=batch_id,
         resume=resume,
     )
-
-    def _spawn(**kwargs: Any) -> dict[str, Any]:
-        agent_slug = str(kwargs.get("agent") or "")
-        ov = validated_overrides.get(agent_slug)
-        if agent_slug in effective_agents and kwargs.get("inline_profile") is None:
-            kwargs["inline_profile"] = effective_agents[agent_slug]
-        eff_bypass = (
-            effective_agents[agent_slug].bypass_permissions if agent_slug in effective_agents else bypass_permissions
-        )
-        if ov:
-            ov_machine = ov.get("machine")
-            if ov_machine and ov_machine != "default":
-                kwargs["on"] = ov_machine
-            ov_prompt = ov.get("prompt")
-            if ov_prompt:
-                existing_task = str(kwargs.get("task_extra") or "").strip()
-                kwargs["task_extra"] = f"{existing_task}\n\n{ov_prompt}" if existing_task else ov_prompt
-        return _spawn_cmd.spawn_worker(
-            cfg=cfg,
-            hub_client=hub_client,
-            bd_client=bd_client,
-            repo=effective_repo,
-            project=effective_project or None,
-            no_worktree=no_worktree,
-            bypass_permissions=eff_bypass,
-            hc_runner=hc_runner,
-            cmd_runner=cmd_runner,
-            agent_dirs=agent_dirs,
-            identity_ctx=caller_ctx,
-            **kwargs,
-        )
+    _spawn = _make_team_spawn(
+        validated_overrides=validated_overrides,
+        effective_agents=effective_agents,
+        space_state=space_state,
+        bypass_permissions=bypass_permissions,
+        cfg=cfg,
+        hub_client=hub_client,
+        bd_client=bd_client,
+        repo=effective_repo,
+        project=effective_project or None,
+        no_worktree=no_worktree,
+        hc_runner=hc_runner,
+        cmd_runner=cmd_runner,
+        agent_dirs=agent_dirs,
+        identity_ctx=caller_ctx,
+    )
 
     if eff_mode == "team":
-        return _launch_floor_team(
+        res = _launch_floor_team(
             preset=effective_preset,
             clean_bead_id=clean_bead_id,
             effective_project=effective_project,
@@ -474,12 +510,12 @@ def launch_team(
             batch=batch,
             resumed=resumed,
         )
-    if eff_mode == "lead":
-        return _launch_lead_only(
+    elif eff_mode == "lead":
+        res = _launch_lead_only(
             preset=effective_preset,
             clean_bead_id=clean_bead_id,
             effective_project=effective_project,
-            effective_machine=effective_machine,
+            effective_machine=lead_target[1],
             extra_task=extra_task,
             title=effective_title,
             roster_prompt=roster_prompt,
@@ -488,21 +524,28 @@ def launch_team(
             batch=batch,
             resumed=resumed,
         )
-    return _launch_fanout(
-        preset=effective_preset,
-        clean_bead_id=clean_bead_id,
-        effective_project=effective_project,
-        extra_task=extra_task,
-        title=effective_title,
-        on=on,
-        roster_prompt=roster_prompt,
-        hub_client=hub_client,
-        bd_client=bd_client,
-        spawn=_spawn,
-        batch=batch,
-        resumed=resumed,
-        parent_bead=parent_bead,
-    )
+    else:
+        res = _launch_fanout(
+            preset=effective_preset,
+            clean_bead_id=clean_bead_id,
+            effective_project=effective_project,
+            extra_task=extra_task,
+            title=effective_title,
+            on=on,
+            lead_on=lead_target[1],
+            roster_prompt=roster_prompt,
+            hub_client=hub_client,
+            bd_client=bd_client,
+            spawn=_spawn,
+            batch=batch,
+            resumed=resumed,
+            parent_bead=parent_bead,
+        )
+    if space_state.space is not None and not space_state.consumed:
+        res["space_warning"] = (
+            f"--space {space} was not applied: no new Lead was spawned (a reused live Lead keeps its current space)"
+        )
+    return res
 
 
 def sync_teams(
@@ -542,214 +585,13 @@ def sync_teams(
     }
 
 
-def _cmd_teams_list(args: argparse.Namespace, ctx: CliContext) -> int:
-    as_json = bool(getattr(args, "json", False))
-    tdirs = _team_search_dirs(ctx.cfg, ctx.team_dirs)
-    presets = list_teams(search_dirs=tdirs)
-    payload = [team_to_dict(t) for t in presets]
-    _print_output(
-        payload,
-        as_json,
-        lambda items: "\n".join(f"{i['slug']}\t{i['launch_mode']}\t{i['name']}" for i in items),
-    )
-    return 0
-
-
-def _cmd_teams_show(args: argparse.Namespace, ctx: CliContext) -> int:
-    as_json = bool(getattr(args, "json", False))
-    tdirs = _team_search_dirs(ctx.cfg, ctx.team_dirs)
-    preset = load_team(args.slug, search_dirs=tdirs)
-    _print_output(team_to_dict(preset), as_json)
-    return 0
-
-
-def _cmd_teams_save(args: argparse.Namespace, ctx: CliContext) -> int:
-    as_json = bool(getattr(args, "json", False))
-    members = _parse_member_spec(args.members)
-    preset = validate_team_preset(
-        TeamPreset(
-            slug=args.slug,
-            name=args.name,
-            description=args.description,
-            when_to_use=args.when_to_use,
-            project=args.project,
-            repo=args.repo,
-            default_machine=args.machine,
-            launch_mode=args.mode,
-            lead=args.lead,
-            members=members,
-        )
-    )
-    hub_team_res: dict[str, Any] | None = None
-    if not args.local_only:
-        with open_hub_client(ctx.cfg, ctx.hub_client) as save_hub:
-            hub_team_res = save_hub.save_team(team_to_dict(preset))
-
-    dest = Path(args.target_dir).expanduser() if args.target_dir else Path(ctx.cfg.teams_dir).expanduser()
-    out_path = save_team(preset, dest)
-    if args.local_only:
-        update_sync_manifest(
-            dest,
-            extensions=(".yaml", ".yml"),
-            remove=[f"{preset.slug}.yaml", f"{preset.slug}.yml"],
-        )
-    else:
-        update_sync_manifest(
-            dest,
-            extensions=(".yaml", ".yml"),
-            add=[f"{preset.slug}.yaml"],
-            remove=[f"{preset.slug}.yml"],
-        )
-    team_payload: dict[str, Any] = {
-        "saved": str(out_path),
-        "team": team_to_dict(preset),
-        "hub_synced": not args.local_only,
-    }
-    if hub_team_res is not None:
-        team_payload["hub"] = hub_team_res
-    _print_output(
-        team_payload,
-        as_json,
-        lambda r: (
-            f"Saved team {r['team']['slug']} to {r['saved']}"
-            + (" (synced to hub)" if r.get("hub_synced") else " (local only)")
-        ),
-    )
-    return 0
-
-
-def _format_launch_text(res: dict[str, Any]) -> str:
-    lines = [
-        (
-            f"Team {res['team']} ({res['mode']}) batch={res.get('batch_id') or '-'} "
-            f"runs={len(res.get('runs') or ())} reused={len(res.get('reused') or ())}"
-        )
-    ]
-    for mm in res.get("mismatches") or ():
-        diffs = ", ".join(
-            f"{k}: live={v.get('live')!r} requested={v.get('requested')!r}"
-            for k, v in (mm.get("mismatches") or {}).items()
-        )
-        lines.append(f"Runtime mismatch (not reused): {mm.get('agent')} {mm.get('terminal')} ({diffs})")
-    return "\n".join(lines)
-
-
-def _cmd_teams_launch(args: argparse.Namespace, ctx: CliContext) -> int:
-    as_json = bool(getattr(args, "json", False))
-    member_overrides = _validate_member_overrides(getattr(args, "member_overrides_json", None))
-    with open_hub_client(ctx.cfg, ctx.hub_client) as eff_hub, open_bd_client(ctx.cfg, ctx.bd_client) as eff_bd:
-        res = launch_team(
-            slug=args.slug,
-            bead_id=args.bead_id,
-            cfg=ctx.cfg,
-            hub_client=eff_hub,
-            bd_client=eff_bd,
-            on=args.machine,
-            repo=args.repo,
-            project=args.project,
-            mode=args.mode,
-            extra_task=args.task,
-            title=args.title,
-            no_worktree=args.no_worktree,
-            bypass_permissions=args.bypass_permissions,
-            member_overrides=member_overrides,
-            batch_id=getattr(args, "batch_id", None),
-            resume=not bool(getattr(args, "no_resume", False)),
-            hc_runner=ctx.hc_runner,
-            cmd_runner=ctx.cmd_runner,
-            agent_dirs=ctx.agent_dirs,
-            team_dirs=ctx.team_dirs,
-        )
-        _print_output(res, as_json, _format_launch_text)
-        return 0
-
-
-def _cmd_teams_sync(args: argparse.Namespace, ctx: CliContext) -> int:
-    as_json = bool(getattr(args, "json", False))
-    with open_hub_client(ctx.cfg, ctx.hub_client) as eff_hub:
-        res = sync_teams(ctx.cfg, eff_hub)
-        _print_output(res, as_json)
-        return 0
-
-
-def _cmd_teams_delete(args: argparse.Namespace, ctx: CliContext) -> int:
-    as_json = bool(getattr(args, "json", False))
-    if not TEAM_SLUG_RE.fullmatch(args.slug):
-        raise ValueError(f"Invalid team slug '{args.slug}' (must match ^[a-z0-9-]{{1,32}}$)")
-    with open_hub_client(ctx.cfg, ctx.hub_client) as eff_hub:
-        hub_res = eff_hub.delete_team(args.slug)
-        local_deleted = delete_team_file(args.slug, ctx.cfg.teams_dir)
-        update_sync_manifest(
-            ctx.cfg.teams_dir,
-            extensions=(".yaml", ".yml"),
-            remove=[f"{args.slug}.yaml", f"{args.slug}.yml"],
-        )
-        _print_output(
-            {
-                "deleted": True,
-                "slug": args.slug,
-                "local_deleted": local_deleted,
-                "hub": hub_res,
-            },
-            as_json,
-        )
-        return 0
-
-
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    p_teams = subparsers.add_parser("teams", help="Manage and launch saved team presets")
-    teams_sub = p_teams.add_subparsers(dest="teams_command", required=True)
-
-    p_tl = teams_sub.add_parser("list", help="List saved team presets")
-    p_tl.add_argument("--json", action="store_true")
-    p_tl.set_defaults(func=_cmd_teams_list)
-
-    p_ts = teams_sub.add_parser("show", help="Show a saved team preset")
-    p_ts.add_argument("slug")
-    p_ts.add_argument("--json", action="store_true")
-    p_ts.set_defaults(func=_cmd_teams_show)
-
-    p_tsave = teams_sub.add_parser("save", help="Save a team preset YAML file")
-    p_tsave.add_argument("slug")
-    p_tsave.add_argument("--name", required=True)
-    p_tsave.add_argument("--members", required=True, help="Comma-separated agent[:role[:count[:auto]]]")
-    p_tsave.add_argument("--mode", choices=["team", "lead", "fanout"], default="lead")
-    p_tsave.add_argument("--lead", default=None)
-    p_tsave.add_argument("--description", default="")
-    p_tsave.add_argument("--when-to-use", default="")
-    p_tsave.add_argument("--project", default="")
-    p_tsave.add_argument("--repo", default="")
-    p_tsave.add_argument("--machine", default=None)
-    p_tsave.add_argument("--dir", dest="target_dir", default=None)
-    p_tsave.add_argument("--local-only", action="store_true")
-    p_tsave.add_argument("--json", action="store_true")
-    p_tsave.set_defaults(func=_cmd_teams_save)
-
-    p_tlaunch = teams_sub.add_parser("launch", help="Launch a saved team preset (bead-bound or ad-hoc)")
-    p_tlaunch.add_argument("slug")
-    p_tlaunch.add_argument("bead_id", nargs="?", default=None)
-    p_tlaunch.add_argument("--on", dest="machine", default=None)
-    p_tlaunch.add_argument("--repo", default=None)
-    p_tlaunch.add_argument("--project", default=None)
-    p_tlaunch.add_argument("--mode", choices=["team", "lead", "fanout"], default=None)
-    p_tlaunch.add_argument("--task", default="")
-    p_tlaunch.add_argument("--title", "--name", dest="title", default=None)
-    p_tlaunch.add_argument("--no-worktree", action="store_true")
-    p_tlaunch.add_argument("--bypass-permissions", action="store_true")
-    p_tlaunch.add_argument("--member-overrides-json", default=None)
-    p_tlaunch.add_argument("--batch-id", default=None)
-    p_tlaunch.add_argument("--no-resume", action="store_true")
-    p_tlaunch.add_argument("--json", action="store_true")
-    p_tlaunch.set_defaults(func=_cmd_teams_launch)
-
-    p_tsync = teams_sub.add_parser("sync", help="Sync team presets from team-hub into local teams_dir")
-    p_tsync.add_argument("--json", action="store_true")
-    p_tsync.set_defaults(func=_cmd_teams_sync)
-
-    p_tdel = teams_sub.add_parser("delete", help="Delete a team preset on team-hub and locally")
-    p_tdel.add_argument("slug")
-    p_tdel.add_argument("--json", action="store_true")
-    p_tdel.set_defaults(func=_cmd_teams_delete)
+    """Register `team teams list/show/save/launch/sync/delete`."""
+    register_teams_commands(
+        subparsers,
+        launch_fn=launch_team,
+        sync_fn=sync_teams,
+    )
 
 
 __all__ = [

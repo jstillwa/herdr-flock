@@ -48,6 +48,7 @@ class _SpawnCtx:
     bd_client: BeadsHttpClient | None
     identity_ctx: IdentityContext
     title: str = ""
+    herdr_space: str = ""
 
 
 def _log_spawn_dispatch(

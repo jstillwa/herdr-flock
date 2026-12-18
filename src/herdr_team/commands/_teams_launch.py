@@ -19,6 +19,7 @@ from herdr_team.commands._teams_batches import (
     persist_batch,
     raise_partial_launch_error,
     resolve_floor_member_machine,
+    resolve_lead_launch_target,
     resolve_lead_slug,
     resolve_target_repo,
 )
@@ -84,7 +85,7 @@ def launch_floor_team(
 
     lead_slug = resolve_lead_slug(preset)
     lead_member = next((m for m in preset.members if m.agent == lead_slug), None)
-    lead_on = resolve_floor_member_machine(overrides.get(lead_slug), on=on, member=lead_member, preset=preset)
+    _spawns_lead, lead_on = resolve_lead_launch_target("team", preset, on, overrides, clean_bead_id)
     lead_profile = agents_by_slug[lead_slug]
     lead_runtime = effective_runtime_settings(lead_profile)
     lead_machine_target = identity_ctx.normalize_machine(_resolve_machine_label(lead_on, lead_profile, cfg))
@@ -424,6 +425,7 @@ def launch_fanout(
     extra_task: str,
     title: str | None = None,
     on: str | None,
+    lead_on: str | None,
     roster_prompt: str,
     hub_client: HubClient,
     bd_client: BeadsHttpClient | None,
@@ -568,8 +570,7 @@ def launch_fanout(
     slot_idx = 0
     for member in selected:
         member_is_lead = bool(preset.lead and member.agent == preset.lead)
-        task_parts = [p.strip() for p in (member.prompt, extra_task) if p and p.strip()]
-        member_task = "\n\n".join(task_parts) if task_parts else None
+        member_task = "\n\n".join(p.strip() for p in (member.prompt, extra_task) if p and p.strip()) or None
         for idx in range(member.count):
             slot = batch_members[slot_idx]
             slot_idx += 1
@@ -588,7 +589,7 @@ def launch_fanout(
                 res = spawn(
                     agent=member.agent,
                     bead_id=None,
-                    on=on or member.machine or preset.default_machine,
+                    on=lead_on if member_is_lead else (on or member.machine or preset.default_machine),
                     task_extra=member_task,
                     extra_sections=[roster_prompt],
                     is_lead=member_is_lead,

@@ -1,11 +1,18 @@
 // Spawn Agent Worker overlay.
 
 import { div } from "gpui-kit";
-import { v_flex, h_flex, Input, InputState } from "gpui-base";
+import { v_flex, h_flex, InputState } from "gpui-base";
 import { machines, closeOverlay, props, shared } from "herdr";
 import { SHARED_KEYS, SENTINELS } from "../../constants.js";
 import { btn, checkboxRow, bindField, inputBox, setField } from "../ui.js";
 import { createPathBrowseState, renderPathInput } from "../path_picker.js";
+import {
+  applySpaceSelection,
+  buildSpacePickerProps,
+  evaluateOverlaySpaceBinding,
+  initSpaceBindingState,
+  spaceBindingArgs,
+} from "../space_picker.js";
 import {
   formatModelWithThinking,
   indexBy,
@@ -34,7 +41,7 @@ import {
   renderLaunchOverlayFeedback,
 } from "./shell.js";
 
-export function initSpawnOverlayState(p, _cx, view) {
+export function initSpawnOverlayState(p, cx, view) {
   const initMachine = p.machine || view?.client?.config?.default_machine || "local";
   const defaultRepo = p.repo ?? resolveDefaultRepoForMachine({ config: view?.client?.config }, initMachine);
   const ov = {
@@ -62,6 +69,7 @@ export function initSpawnOverlayState(p, _cx, view) {
     folderFilterOpen: false,
     machineMenuOpen: false,
   };
+  initSpaceBindingState(ov, p, view, cx);
   ov.agentFilterSearch = createDropdownSearchState({
     target: ov,
     key: "agentFilterVal",
@@ -265,6 +273,7 @@ function renderSpawnLaunchFields(ov, t, state, {
   connectedMachines,
   orderedBeads,
   selectedBead,
+  spacePicker,
 }) {
   return v_flex()
     .gap(8)
@@ -345,6 +354,7 @@ function renderSpawnLaunchFields(ov, t, state, {
               ov.repoDirty = true;
               ov.repoProbeKey = "";
             },
+            spacePicker,
           }),
         ),
     )
@@ -352,19 +362,7 @@ function renderSpawnLaunchFields(ov, t, state, {
       v_flex()
         .gap(4)
         .child(div().text_size(11).font_semibold().text_color(t.dim).child("INITIAL PROMPT (OPTIONAL)"))
-        .child(
-          div()
-            .id("ov-spawn-prompt-wrap")
-            .h(30)
-            .px(10)
-            .flex()
-            .items_center()
-            .rounded(7)
-            .border_1()
-            .border_color(t.input)
-            .bg(t.background)
-            .child(Input.new(ov.promptInput).flex_1().min_w(0).text_size(12).text_color(t.foreground)),
-        ),
+        .child(inputBox(t, "ov-spawn-prompt-wrap", ov.promptInput, { height: 30, px: 10, rounded: 7, textSize: 12 })),
     )
     .child(
       v_flex()
@@ -414,6 +412,33 @@ function renderSpawnLaunchFields(ov, t, state, {
           ),
         ),
     );
+}
+
+function evaluateSpawnSpaceBinding(view, ov, selectedMachine) {
+  return evaluateOverlaySpaceBinding(view, ov, selectedMachine, {
+    leadAddr: ov.asLead ? "" : (ov.leadAddr || ov.parentAddr),
+  });
+}
+
+function buildSpawnCliArgs(view, ov, { selectedAgent, selectedBead, selectedMachine, effectiveProject }) {
+  const args = ["spawn", selectedAgent];
+  if (selectedBead) args.push(selectedBead);
+  args.push("--on", selectedMachine);
+  if (effectiveProject) args.push("--project", effectiveProject);
+  if (ov.leadAddr) args.push("--lead", ov.leadAddr);
+  if (ov.parentAddr) args.push("--parent", ov.parentAddr);
+  const repo = (ov.repo || "").trim();
+  if (repo) args.push("--repo", repo);
+  const spaceArgs = spaceBindingArgs(evaluateSpawnSpaceBinding(view, ov, selectedMachine));
+  args.push(...spaceArgs);
+  // A space-bound standalone spawn pins `--lead human` so an ambient $HC_TERMINAL_ID never makes it a subordinate.
+  if (spaceArgs.length > 0 && !ov.leadAddr && !ov.parentAddr && !ov.asLead) args.push("--lead", "human");
+  if (ov.asLead) args.push("--as-lead");
+  if (ov.bypassPermissions) args.push("--bypass-permissions");
+  const prompt = (ov.prompt || "").trim();
+  if (prompt) args.push("--task", prompt);
+  args.push("--json");
+  return args;
 }
 
 export function renderSpawnOverlay(view, cx, t, state, ov) {
@@ -485,6 +510,12 @@ export function renderSpawnOverlay(view, cx, t, state, ov) {
         connectedMachines,
         orderedBeads,
         selectedBead,
+        spacePicker: buildSpacePickerProps(ov, {
+          selectedMachine,
+          connectedMachines,
+          binding: evaluateSpawnSpaceBinding(view, ov, selectedMachine),
+          onSelectSpace: (entry, evCx) => applySpaceSelection(ov, entry, evCx),
+        }),
       }),
     )
     .when(
@@ -532,19 +563,7 @@ export function renderSpawnOverlay(view, cx, t, state, ov) {
         textSize: 11,
         tooltip: [...offlineReasons, ...preflight.blockers].join("; ") || "Spawn worker terminal on selected machine",
         onClick: (_e, evCx) => {
-          const args = ["spawn", selectedAgent];
-          if (selectedBead) args.push(selectedBead);
-          args.push("--on", selectedMachine);
-          if (effectiveProject) args.push("--project", effectiveProject);
-          if (ov.leadAddr) args.push("--lead", ov.leadAddr);
-          if (ov.parentAddr) args.push("--parent", ov.parentAddr);
-          const repo = (ov.repo || "").trim();
-          if (repo) args.push("--repo", repo);
-          if (ov.asLead) args.push("--as-lead");
-          if (ov.bypassPermissions) args.push("--bypass-permissions");
-          const prompt = (ov.prompt || "").trim();
-          if (prompt) args.push("--task", prompt);
-          args.push("--json");
+          const args = buildSpawnCliArgs(view, ov, { selectedAgent, selectedBead, selectedMachine, effectiveProject });
           runLaunchAndFocus(view, evCx, ov, args, { fallbackError: "Spawn failed" });
         },
       }),

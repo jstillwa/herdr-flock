@@ -4,9 +4,16 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
 import { agents, focused, machines, terminals, closeOverlay, props, run, shared, setShared } from "herdr";
 import { SHARED_KEYS, LAUNCH_MODES } from "../../constants.js";
-import { btn, checkboxRow, bindField, fieldLabel, inputBox, setField, createAsyncHydrator } from "../ui.js";
+import { btn, checkboxRow, bindField, fieldLabel, inputBox, setField } from "../ui.js";
 import { createDropdownSearchState, renderDropdown } from "../dropdown.js";
 import { createPathBrowseState, renderPathInput } from "../path_picker.js";
+import { applySpaceSelection, buildSpacePickerProps, initSpaceBindingState } from "../space_picker.js";
+import {
+  collectActiveTeamMembers,
+  evaluateLoadTeamSpaceBinding,
+  submitLoadTeamLaunch,
+  syncLoadTeamPresetSelection,
+} from "./load_team_submit.js";
 import {
   indexBy,
   beadMatchesProject,
@@ -27,56 +34,14 @@ import {
   probeOverlayRepo,
   getLaunchOfflineReasons,
   getLaunchPreflightChecks,
-  resolveTeamLeadSlug,
   preflightNotice,
   renderMachinePicker,
   renderBeadPicker,
-  runLaunchAndFocus,
   renderLaunchStepProgress,
   renderLaunchOverlayFeedback,
 } from "./shell.js";
 
-function scheduleOverlayProjectSync(ov, cx, nextProject) {
-  if (!ov._projectHydrator) {
-    ov._projectHydrator = createAsyncHydrator(
-      (proj) => {
-        const clean = String(proj ?? "");
-        if (ov.project === clean && (!ov.projectInput || ov.projectInput.value() === clean)) {
-          return "";
-        }
-        return `project:${clean}`;
-      },
-      (proj) => {
-        if (!ov.projectDirty) {
-          setField(ov, "project", ov.projectInput, proj);
-        }
-      },
-    );
-  }
-  ov._projectHydrator(cx, nextProject);
-}
-
-function scheduleOverlayTeamTitleSync(ov, cx, nextTitle) {
-  if (!ov._teamTitleHydrator) {
-    ov._teamTitleHydrator = createAsyncHydrator(
-      (title) => {
-        const clean = String(title ?? "");
-        if (ov.teamTitle === clean && (!ov.teamTitleInput || ov.teamTitleInput.value() === clean)) {
-          return "";
-        }
-        return `teamTitle:${clean}`;
-      },
-      (title) => {
-        if (!ov.teamTitleDirty) {
-          setField(ov, "teamTitle", ov.teamTitleInput, title);
-        }
-      },
-    );
-  }
-  ov._teamTitleHydrator(cx, nextTitle);
-}
-
-export function initLoadTeamOverlayState(p, _cx, view) {
+export function initLoadTeamOverlayState(p, cx, view) {
   const initialMachineProp = String(p?.machine || "").trim();
   const initMachine = initialMachineProp || view?.client?.config?.default_machine || "local";
   const defaultRepo = p.repo ?? resolveDefaultRepoForMachine({ config: view?.client?.config }, initMachine);
@@ -111,6 +76,7 @@ export function initLoadTeamOverlayState(p, _cx, view) {
     busy: false,
     error: "",
   };
+  initSpaceBindingState(ov, p, view, cx);
   ov.teamSearchState = createDropdownSearchState({
     target: ov,
     key: "teamSearchVal",
@@ -255,6 +221,7 @@ function renderLoadTeamBody(ov, t, {
   effectiveProject,
   orderedBeads,
   selectedBead,
+  spacePicker,
 }) {
   return v_flex()
     .gap(6)
@@ -426,6 +393,7 @@ function renderLoadTeamBody(ov, t, {
               ov.repoDirty = true;
               ov.repoProbeKey = "";
             },
+            spacePicker,
           }),
         ),
     )
@@ -461,53 +429,6 @@ function renderLoadTeamBody(ov, t, {
         ),
     )
     .child(renderLoadTeamBeadSection(ov, t, orderedBeads, selectedBead));
-}
-
-function submitLoadTeamLaunch(view, evCx, ov, {
-  selectedSlug,
-  selectedBead,
-  selectedMachine,
-  selectedMode,
-  effectiveProject,
-  effectiveTeamTitle,
-  preset,
-}) {
-  const args = ["teams", "launch", selectedSlug];
-  if (selectedBead) args.push(selectedBead);
-  args.push("--on", selectedMachine, "--mode", selectedMode);
-  const cleanTitle = String(effectiveTeamTitle || "").trim();
-  if (cleanTitle) args.push("--title", cleanTitle);
-  const cleanProject = String(effectiveProject || "").trim();
-  if (cleanProject) {
-    args.push("--project", cleanProject);
-  } else if (preset?.project) {
-    args.push("--project", "");
-  }
-  const repo = (ov.repo || "").trim();
-  if (repo) args.push("--repo", repo);
-  if (ov.bypassPermissions) args.push("--bypass-permissions");
-  const prompt = (ov.prompt || "").trim();
-  if (prompt) args.push("--task", prompt);
-  const overridesForTeam = (shared(SHARED_KEYS.TEAM_LAUNCH_OVERRIDES) || {})[selectedSlug] || null;
-  if (overridesForTeam && Object.keys(overridesForTeam).length > 0) {
-    args.push("--member-overrides-json", JSON.stringify(overridesForTeam));
-  }
-  args.push("--json");
-  runLaunchAndFocus(view, evCx, ov, args, {
-    fallbackError: "Team launch failed",
-    timeoutMs: 240000,
-    spawnStepLabel: "Creating worktrees & spawning agents...",
-    onSuccess: () => {
-      if (overridesForTeam && Object.keys(overridesForTeam).length > 0) {
-        const current = shared(SHARED_KEYS.TEAM_LAUNCH_OVERRIDES) || {};
-        if (current[selectedSlug]) {
-          const next = { ...current };
-          delete next[selectedSlug];
-          setShared(SHARED_KEYS.TEAM_LAUNCH_OVERRIDES, next);
-        }
-      }
-    },
-  });
 }
 
 function renderLoadTeamFooter(view, ov, t, {
@@ -583,32 +504,13 @@ function renderLoadTeamFooter(view, ov, t, {
     .child(footerButtons);
 }
 
-function syncLoadTeamPresetSelection(ov, cx, preset, state) {
-  if (preset && preset.slug !== ov.lastTeamSlug) {
-    const isFirstSync = !ov.lastTeamSlug;
-    ov.lastTeamSlug = preset.slug;
-    if (!ov.machineDirty) {
-      if (isFirstSync && ov.initialMachineProp) {
-        ov.machine = ov.initialMachineProp;
-      } else {
-        ov.machine = preset.default_machine || ov.initialMachineProp || state.config?.default_machine || "local";
-      }
-    }
-    if (!ov.projectDirty) scheduleOverlayProjectSync(ov, cx, preset.project || "");
-    if (!ov.teamTitleDirty) scheduleOverlayTeamTitleSync(ov, cx, preset.name || preset.slug || "");
-    if (!ov.repoDirty) {
-      const differsFromPreset = Boolean(
-        preset.default_machine && ov.machine && ov.machine !== preset.default_machine,
-      );
-      const targetRepo = differsFromPreset
-        ? (state.config?.repos?.[ov.machine] || preset.repo || state.config?.default_repo || "")
-        : (preset.repo || state.config?.repos?.[ov.machine] || state.config?.default_repo || "");
-      scheduleOverlayRepoSync(ov, cx, targetRepo);
-    }
-  } else if (!preset) {
-    if (!ov.projectDirty && ov.project) scheduleOverlayProjectSync(ov, cx, "");
-    if (!ov.teamTitleDirty && ov.teamTitle) scheduleOverlayTeamTitleSync(ov, cx, "");
+function collectOverrideMachines(preset, selectedMode, teamOverrides) {
+  const overrideMachines = [];
+  for (const m of collectActiveTeamMembers(preset, selectedMode)) {
+    const ovM = String(teamOverrides?.[m.agent]?.machine || "").trim();
+    if (ovM && ovM !== "default") overrideMachines.push(ovM);
   }
+  return overrideMachines;
 }
 
 export function renderLoadTeamOverlay(view, cx, t, state, ov) {
@@ -645,21 +547,7 @@ export function renderLoadTeamOverlay(view, cx, t, state, ov) {
   const selectedMode = ov.teamMode || preset?.launch_mode || "lead";
   const allOverrides = shared(SHARED_KEYS.TEAM_LAUNCH_OVERRIDES) || {};
   const teamOverrides = selectedSlug ? (allOverrides[selectedSlug] || {}) : {};
-  const overrideMachines = [];
-  if (preset) {
-    const members = Array.isArray(preset.members) ? preset.members : [];
-    const leadSlug = resolveTeamLeadSlug(preset);
-    const activeMembers =
-      selectedMode === "fanout"
-        ? (members.some((m) => m.auto_spawn) ? members.filter((m) => m.auto_spawn) : members)
-        : (selectedMode === "team"
-            ? members
-            : members.filter((m) => m?.agent === leadSlug));
-    for (const m of activeMembers) {
-      const ovM = String(teamOverrides?.[m?.agent]?.machine || "").trim();
-      if (ovM && ovM !== "default") overrideMachines.push(ovM);
-    }
-  }
+  const overrideMachines = collectOverrideMachines(preset, selectedMode, teamOverrides);
   const connectedMachines = machines();
   const offlineReasons = getLaunchOfflineReasons(
     state,
@@ -730,6 +618,13 @@ export function renderLoadTeamOverlay(view, cx, t, state, ov) {
         effectiveProject,
         orderedBeads,
         selectedBead,
+        spacePicker: buildSpacePickerProps(ov, {
+          selectedMachine,
+          connectedMachines,
+          allTerminals: allTerms,
+          binding: evaluateLoadTeamSpaceBinding(view, ov, { preset, selectedMode, selectedBead, selectedMachine, teamOverrides }),
+          onSelectSpace: (entry, evCx) => applySpaceSelection(ov, entry, evCx),
+        }),
       }),
     )
     .when(Boolean(feedbackEl), (el) => el.child(feedbackEl));

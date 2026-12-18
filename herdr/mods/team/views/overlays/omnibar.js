@@ -24,11 +24,17 @@ import {
   buildOmnibarSuggestions,
   executeOmnibarAction,
 } from "../helpers/omnibar_commands.js";
+import { requestTabHarnessDiscovery } from "../helpers/omnibar_places.js";
 import { overlayShell } from "./shell.js";
 
 export { parseOmnibarQuery, buildOmnibarSuggestions, executeOmnibarAction };
 
-export function initOmnibarOverlayState(p, _cx, _view) {
+// `tab HARNESS` needs the knownAgents cache: deferred, cached, checking()-guarded discovery.
+function requestOmnibarHarnessDiscovery(view, cx, query, suggestions = []) {
+  requestTabHarnessDiscovery(view?.client, cx, parseOmnibarQuery(query), suggestions);
+}
+
+export function initOmnibarOverlayState(p, cx, view) {
   const ov = {
     kind: "omnibar",
     query: String(p?.initialQuery || ""),
@@ -41,28 +47,37 @@ export function initOmnibarOverlayState(p, _cx, _view) {
     "query",
     InputState.new({
       value: ov.query,
-      placeholder: "send <agent> <msg> | open <bead|agent> | stop <agent> | spawn <profile> [on <bead>] | filter project:x | view <name>",
+      placeholder: "send <agent> <msg> | open <bead|agent> | stop <agent> | spawn <profile> [on <bead>] | tab [shell|agent] <space> | view <name>",
     }),
     {
-      onChange: () => {
+      onChange: (next, _state, evCx) => {
         ov.selectedIndex = 0;
         ov.error = "";
+        requestOmnibarHarnessDiscovery(view, evCx, next);
       },
     },
   );
   ov.queryInput.focus();
+  if (/^tab\s/i.test(ov.query)) requestOmnibarHarnessDiscovery(view, cx, ov.query);
   return ov;
 }
 
-export function renderOmnibarOverlay(view, _cx, t, state, ov) {
-  const ovId = props()?.overlay;
+// One FFI snapshot per frame; the pure suggestion builders never schedule discovery themselves.
+function collectOmnibarSuggestions(view, cx, state, query) {
   const liveAgents = agents() || [];
   const allTerms = terminals() || [];
   const focusedInfo = focused();
   const fleetIndexes = resolveFleetIndexes(view, state, liveAgents, allTerms, focusedInfo);
-  const suggestions = buildOmnibarSuggestions(ov.query, state, {
-    liveAgents, allTerminals: allTerms, focusedInfo, connectedMachines: machines() || [], fleetIndexes,
+  const suggestions = buildOmnibarSuggestions(query, state, {
+    liveAgents, allTerminals: allTerms, focusedInfo, connectedMachines: machines() || [], fleetIndexes, view,
   });
+  requestOmnibarHarnessDiscovery(view, cx, query, suggestions);
+  return suggestions;
+}
+
+export function renderOmnibarOverlay(view, _cx, t, state, ov) {
+  const ovId = props()?.overlay;
+  const suggestions = collectOmnibarSuggestions(view, _cx, state, ov.query);
   const selectedIdx = suggestions.length > 0
     ? Math.max(0, Math.min(suggestions.length - 1, Number(ov.selectedIndex) || 0))
     : -1;

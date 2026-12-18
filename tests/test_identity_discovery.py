@@ -19,6 +19,7 @@ from herdr_team.identity import (
     IDENTITY_CAPABILITY,
     IDENTITY_VERSION,
     IdentityCache,
+    IdentityContext,
     IdentityRebindError,
     IdentityUnavailableError,
     InvalidIdentityError,
@@ -155,6 +156,18 @@ def test_discovery_resolves_locally_survives_alias_rename_and_detects_wipe(
     assert wiped_ctx.own_machine == "core:A-wiped-222"
     with pytest.raises(IdentityRebindError):
         ctx_a.verify_consistent(wiped_ctx)
+
+
+def test_normalize_machine_maps_local_core_hostname_and_keeps_aliases_first() -> None:
+    ctx = IdentityContext.from_discovery(
+        {"core": {"id": "A-core-111", "name": "Laptop-A"}},
+        {"machines": [{"id": "B-core-222", "name": "box", "state": "connected"}]},
+    )
+    assert ctx.normalize_machine("laptop-a") == ctx.own_machine
+    assert ctx.normalize_machine(" LAPTOP-A ") == ctx.own_machine
+    assert ctx.normalize_machine("box") == "core:B-core-222"
+    with pytest.raises(InvalidIdentityError):
+        ctx.normalize_machine("laptop-b")
 
 
 @pytest.mark.parametrize(

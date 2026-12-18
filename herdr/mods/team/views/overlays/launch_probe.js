@@ -405,6 +405,23 @@ function finishLaunchFocus(opts, focusAddr, launchedEntries, fallbackToRoom, asy
   }
 }
 
+// Surfaces CLI `--space` placement drops (space_warning, unverified attachment, per-run
+// warnings) as a warning toast so a dropped placement is never silent.
+function notifySpacePlacementWarnings(data) {
+  if (!data || typeof data !== "object") return;
+  const msgs = [];
+  const add = (raw) => {
+    const text = String(raw ?? "").replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 240);
+    if (text && !msgs.includes(text)) msgs.push(text);
+  };
+  add(data.space_warning);
+  if (data.space_attachment_verified === false && !data.space_warning) {
+    add("Herdr did not confirm attachment to the requested space; the agent may have opened in a new space");
+  }
+  for (const r of Array.isArray(data.runs) ? data.runs : []) add(r?.space_warning);
+  if (msgs.length > 0) notify({ level: "warning", title: "Space placement", body: msgs.slice(0, 3).join("\n") });
+}
+
 async function executeLaunchTask(view, asyncCx, ov, argsOrFn, opts) {
   const {
     fallbackError = "Launch failed",
@@ -427,6 +444,7 @@ async function executeLaunchTask(view, asyncCx, ov, argsOrFn, opts) {
       reportLaunchError(ov, opts, res.error || fallbackError, res);
       return;
     }
+    notifySpacePlacementWarnings(res.data);
 
     const rawFocusAddr = extractTerminal(res);
     const launchedEntries = typeof opts.extractTerminals === "function"
