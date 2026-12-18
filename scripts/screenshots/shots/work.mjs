@@ -49,14 +49,39 @@ export function buildShot4Inbox() {
   // Keep Inbox focused on the 2-question live prompt card + OUTSIDE / HELD WEBHOOKS
   // so both are cleanly visible without pushing actions below the fold.
   const recentIso = new Date(Date.now() - 180 * 1000).toISOString();
-  const inboxBeads = state.beads.map((b) => {
-    if (b.id === "acme-104") return { ...b, status: "in_progress", labels: ["project:acme-api"], updated_at: recentIso };
-    if (b.id === "acme-103") return { ...b, status: "in_progress", labels: ["project:acme-api", "security"] };
-    return b;
-  });
-  const inboxRuns = state.runs.map((r) => (
-    r.id === "run-104" ? { ...r, started_at: recentIso, updated_at: recentIso } : r
-  ));
+  const inboxBeads = [
+    ...state.beads.map((b) => {
+      if (b.id === "acme-104") return { ...b, status: "in_progress", labels: ["project:acme-api"], updated_at: recentIso };
+      if (b.id === "acme-103") return { ...b, status: "in_progress", labels: ["project:acme-api", "security"] };
+      return b;
+    }),
+    {
+      id: "acme-109",
+      title: "Backfill Redis fallback metrics",
+      status: "in_progress",
+      priority: 2,
+      labels: ["project:acme-api", "stage:failed"],
+      updated_at: recentIso,
+    },
+  ];
+  const inboxRuns = [
+    ...state.runs.map((r) => (
+      r.id === "run-104" ? { ...r, started_at: recentIso, updated_at: recentIso } : r
+    )),
+    {
+      id: "run-109",
+      bead_id: "acme-109",
+      agent: "coder",
+      project: "acme-api",
+      machine: "core:demo-box-01",
+      terminal: "core:demo-box-01/coder-109",
+      lead_addr: "core:demo-box-01/lead-01",
+      status: "exited_unreported",
+      worktree_kept: true,
+      started_at: recentIso,
+      updated_at: recentIso,
+    },
+  ];
   const inboxWebhookEvents = state.webhookEvents.map((ev) => (
     ev.id === "whev-1"
       ? {

@@ -49,7 +49,7 @@ At launch, `team spawn` injects the agent's full global role memory (`=== ROLE M
 
 Each spawned worker receives three prompt layers.
 
-- **Role Protocol**: Built-in role-scoped guide in `herdr-team` (`src/herdr_team/protocol/LEAD-PROTOCOL.md` for Team Leads spawned with `--as-lead`, or `src/herdr_team/protocol/WORKER-PROTOCOL.md` for execution workers).
+- **Role Protocol**: Built-in role-scoped guide in `herdr-team` (`src/herdr_team/protocol/LEAD-PROTOCOL.md` v2 for Team Leads spawned with `--as-lead`, covering git integration, orphaned `stage:review`/`stage:failed` adoption on startup, and reserving `stage:needs-human`/`team ask` for operator decisions; or `src/herdr_team/protocol/WORKER-PROTOCOL.md` v2 for execution workers).
 - **Repository Bead Workflow**: `.agent/project/PROC-Bead-Workflow.md` read from the target worktree or repository when present.
 - **Dynamic Project Scope and Standing Context Rules**: `TEAM_PROJECT` when set, matching enabled rules from `team-hub` (`=== STANDING CONTEXT RULES ===`), and stored agent memory and handoff state.
 
@@ -135,7 +135,7 @@ Run `team messages drain --watch --interval 5` as a user service on Desktop mach
 
 ### `team ask` and `team answer`
 
-`team ask` posts a structured question of up to 700 characters to `team-hub` and adds the `stage:needs-human` label. `team answer` records the operator answer, queues the reply in the `team-hub` outbox, and removes `stage:needs-human` and legacy `needs-human` labels. It then attempts immediate delivery to the worker or Lead. If delivery fails, the reply stays `queued` and `team answer` exits non-zero.
+`team ask` posts a structured question of up to 700 characters to `team-hub` and adds the `stage:needs-human` label. When invoked from a Team Lead or live terminal without explicit `--run` / `--agent` flags on a bead whose latest run belongs to another or completed worker, `team ask` attributes the question to the calling terminal's own agent, terminal, and run. `team answer` records the operator answer, queues the reply in the `team-hub` outbox, and removes `stage:needs-human` and legacy `needs-human` labels. It then attempts immediate delivery to the worker or Lead. If delivery fails, the reply stays `queued` and `team answer` exits non-zero.
 
 ```text
 team ask <bead_id> <question> [--option OPT ...] [--recommended N] [--multi] [--run ID] [--agent SLUG] [--json]

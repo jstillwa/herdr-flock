@@ -27,7 +27,7 @@ The nav bar is a compact icon rail with count badges and hover tooltips. It hold
 | **Shells** | Live shell count | Master-detail Shells room for live non-agent shells, remote `cwd` links, and output/file link parsing |
 | **Overview** | Live agent count | Fleet Overview with `Task`, `Done`, and `Now` summaries across machines |
 | **Board** | Open bead count | 6-column Kanban and List views of all Beads (`bd serve`) |
-| **Inbox** | `Ask me` item count | Two-pane inbox for held webhooks, live prompts, `team ask` questions, and the `Everyone` feed |
+| **Inbox** | `Needs Human` item count | Two-pane inbox for operator-only **Needs Human** items (prompts, `team ask` questions, held webhooks, Shepherd proposals), opt-in **Fleet** alerts, and the **Everyone** feed |
 | **Automations** | - | Master-detail Automations Studio for Schedules, Context Rules, and Webhooks |
 | **Memory** | - | Viewer for global role memory (`memory_md`), `bd memories`, and `team-hub` notes |
 | **Agents** | Saved profile count | Agents and Teams Studio with collapsible folders, profile editor, `.roomodes` interop, and team presets |
@@ -43,7 +43,7 @@ The nav bar is a compact icon rail with count badges and hover tooltips. It hold
 | Command | Action |
 | --- | --- |
 | `team.omnibar` | Open **Team Omnibar** with target matching (`send`, `steer`, `open`, `stop`, `spawn`, `filter`, `view`, `save view`, `snooze`, `wake`) |
-| `team.next-attention` | Focus the next live blocked or error agent in Room, or open **Inbox** when `Ask me` items wait |
+| `team.next-attention` | Focus the next live blocked or error agent in Room, or open **Inbox** when **Needs Human** items wait |
 | `team.focus` | Open **Inbox** directly in **Focus mode** (ranked Attention Queue) |
 | `team.focus-lead` | Focus the active worker's Lead in Room, or cycle through live Lead agents |
 | `team.shepherd` | Focus the live Shepherd session in Room or start it on demand |
@@ -60,6 +60,9 @@ The nav bar is a compact icon rail with count badges and hover tooltips. It hold
 | `team.batch-steer` | Open **Batch Steer** for selected agents |
 | `team.escalation-rules` | Open **Escalation Rules & Quiet Hours** |
 | `team.attention-window` | Open the floating keep-on-screen **Attention Counter** window |
+| `team.group-by-space` | Toggle **By space** grouping for Sidebar agents and teams |
+| `team.sort-spaces-az` / `team.sort-spaces-activity` | Reorder Herdr Spaces per ready machine alphabetically (`A-Z`) or by live activity/urgency |
+| `team.toggle-collapse-teams` | Collapse or expand all nested Lead/worker teams in the Sidebar |
 | `team.upgrade` | Open the **Upgrade** dialog to inspect release notes and upgrade This Desktop or Hub Server |
 
 Installing the mod never edits `~/.config/herdr-app/keys.json`. To add shortcuts scoped to the `team` layout, merge these bindings into the `"layout:team"` section of `~/.config/herdr-app/keys.json`. On Linux and Windows, replace `cmd-` with `ctrl-`. Put bindings in `"global"` if you want key badges inside the Command Palette.
@@ -93,7 +96,7 @@ Installing the mod never edits `~/.config/herdr-app/keys.json`. To add shortcuts
 - **Team Omnibar**: Click the search icon in the Sidebar header or run `team.omnibar` to open **Team Omnibar**. It matches targets live for `send <agent> <msg>`, `steer <agent> <msg>`, `open <bead|agent>`, `stop <agent>`, and `spawn <profile> [on <bead>]`. It also supports `filter project:<slug>`, `view <name>`, `save view <name>`, `snooze [minutes]`, and `wake`.
 - **Saved Views (`Views:` Dropdown)**: Open **`Views:`** in the Sidebar filter bar, or run `team.saved-views` or `team.saved-view-1..3`. The menu shows the active or edited view badge. Click **+ Save current view...** to save the current view and filters, or click **Update "<name>"** to overwrite it. You can also reset filters in one click or open **Manage views...**.
 - **Agent Order and Attention First Toggle**: By default, Sidebar agents, Room `agent.next` / `agent.prev`, and Fleet Overview follow Herdr's `(space, tab, pane)` layout order. Pinned terminals sit first. Remote terminals outside the local layout sort by machine, space and tab order, and name. Click **Attention first** in the `AGENTS` header or Overview bar. It sorts cards by urgency and recent work. Urgency order runs from `Needs you` to `Working`, `Subagents`, `Waiting`, `Done`, and `Idle`.
-- **Group by Space**: Click **By space** next to **Attention first** (or run **Team: Toggle Group by Space** from the Command Palette) to group Sidebar agent and team cards under collapsible Herdr Space headers. Each Team (Lead and nested workers) stays together under its Lead's Space, and headless terminals group under **No space**. Newly spawned Team Leads and standalone single agents automatically adopt into a matching repo Space on the target machine (or create a fresh Space), while subordinate team workers remain headless under their Lead. Space headers show live agent counts, remote host pills, and urgency badges when collapsed. Saved Views preserve the **By space** toggle.
+- **Group by Space, Space Sorting, and Collapse Teams**: Click **By space** next to **Attention first** (or run `team.group-by-space`) to group Sidebar agent and team cards under collapsible Herdr Space headers. Each Team (Lead and nested workers) stays together under its Lead's Space, and headless terminals group under **No space**. Newly spawned Team Leads and standalone single agents automatically adopt into a matching repo Space on the target machine (or create a fresh Space), while subordinate team workers remain headless under their Lead. Space headers show live agent counts, remote host pills, and urgency badges when collapsed. Use the **A-Z** and **Activity** controls in the By-space header (or `team.sort-spaces-az` / `team.sort-spaces-activity`) to reorder Herdr Spaces per ready machine, and click **Collapse teams** / **Expand teams** (`team.toggle-collapse-teams`) to fold all nested workers in one click. Saved Views preserve the **By space** toggle.
 - **Browse Path Pickers**: Every repo, worktree root, key file, and roster path input has a **Browse** button. On `local`, **Browse** opens the native OS folder or file picker. On remote `hc` machines, **Browse** opens a remote POSIX folder popup with `~`, `..`, and folder drill-down.
 - **Type-to-Filter Long Pick Lists**: Any pick list with more than 8 items opens with a focused search box at the top. Short lists with 8 or fewer items omit the search box.
   - This covers agents, folders, remote paths, machines, projects, assignees, saved views, team presets, target beads, and models.
@@ -302,23 +305,23 @@ Click any bead card or bead chip to open **Task Detail**.
 
 ## 4. Inbox
 
-**Inbox** splits operator work into two panes: **Ask me** on the left and **Everyone** on the right. The Sidebar badge, Dock badge (`setBadge`), Inbox **Ask me** header, and Board **Asks me** filter share one `collectAttentionItems()` model that counts each item once. New questions, held webhooks, failed sends, and crashes post toast alerts. Click a toast to open **Inbox**. Alerts play the `blocked` sound when Herdr sounds are on.
+**Inbox** splits operator work into two panes: **Needs Human** on the left and **Everyone** on the right. The Sidebar badge, Dock badge (`setBadge`), floating counter, Inbox **Needs Human** header, notifications, escalation rules, and Board **Asks me** filter share one `collectAttentionItems()` model scoped strictly to operator-actionable items (`audience: "human"`). Agent-owned operational alerts (`audience: "fleet"`) stay out of the default queue and red badges and remain inspectable on demand under the opt-in **`Fleet`** filter pill. New Needs Human questions, held webhooks, operator failed sends, launch failures, and Shepherd proposals post toast alerts. Click a toast to open **Inbox**. Alerts play the `blocked` sound when Herdr sounds are on.
 
-### Left Pane: Ranked Attention Queue (`Ask me`) and Focus Mode
+### Left Pane: Ranked Attention Queue (`Needs Human`), Opt-in `Fleet`, and Focus Mode
 
-Inbox ranks every operator item in one queue:
+Inbox ranks items in one priority queue:
 
-`blocked prompts > questions blocking dependents > open questions > held webhooks > crashes and failed deliveries > needs-you beads > awaiting-merge reviews`.
+`blocked prompts > questions blocking dependents > open questions > held webhooks > crashes and failed deliveries > needs-human beads and Shepherd proposals > awaiting-merge reviews`.
 
 Ties break by **age** (oldest first), **dependent count**, and **priority**.
 
-- **Filter Pills and Snooze**: Filter the queue with **`All`**, **`Decide`**, **`Review`**, or **`Broken`**. Click **Snooze** or press `s` to hide an item for 15 minutes. Open **`Snoozed (N)`** and click **Wake** or **Wake all** to bring items back anytime.
-- **Escalation Rules, Quiet Hours, and Counter**: Click **Pause alerts 15m** or **Wake** for a global alert snooze. Click **Rules** (`team.escalation-rules` or **Config -> Escalation Rules & Quiet Hours**) to set age and priority triggers. For example, fire sound plus toast for `blocked > 5m` and `<= P1`, or send a JSON webhook past `15m`. You can also set 24-hour quiet hours with a P0 override. Click **Counter** (`team.attention-window`) to pop out a floating keep-on-screen counter window.
-- **Focus Mode**: Click **Focus** in the Inbox header, press `f`, or run `team.focus` from the Command Palette. Focus mode hides `Everyone` and opens a two-column triage view. Compact queue rows sit on the left, while inline evidence and actions sit on the right.
+- **Filter Pills and Opt-in `Fleet`**: Filter the **Needs Human** queue with **`Needs Human`** (default, all operator-only items), **`Decide`**, **`Review`**, or **`Broken`**. Click the opt-in **`Fleet (N)`** pill to inspect orphaned agent `stage:review` / `stage:failed` beads, agent `stalled_run` / `stalled_agent_queue` runs, agent-to-agent `failed_message` rows, and orphaned `WAITING ON OPEN CHILDREN` parents without inflating the red Inbox badge or firing alerts. Click **Snooze** or press `s` to hide an item for 15 minutes. Open **`Snoozed (N)`** and click **Wake** or **Wake all** to bring items back anytime.
+- **Escalation Rules, Quiet Hours, and Counter**: Click **Pause alerts 15m** or **Wake** for a global alert snooze. Click **Rules** (`team.escalation-rules` or **Config -> Escalation Rules & Quiet Hours**) to set age and priority triggers against **Needs Human** items. For example, fire sound plus toast for `blocked > 5m` and `<= P1`, or send a JSON webhook past `15m`. You can also set 24-hour quiet hours with a P0 override. Click **Counter** (`team.attention-window`) to pop out a floating keep-on-screen **Needs Human** counter window.
+- **Focus Mode**: Click **Focus** in the Inbox header, press `f`, or run `team.focus` from the Command Palette. Focus mode hides `Everyone` and opens a two-column triage view with the same **Needs Human** and opt-in **`Fleet`** filter bar. Compact queue rows sit on the left, while inline evidence and actions sit on the right.
 - **One-Click Copy**: Every Inbox card has a compact top-right copy button. This covers questions, prompts, held webhooks, failed sends, and launch errors. It also covers stalled runs and queues, chain alerts, reviews, Shepherd cards, and waiting parents. Every `Everyone` message, inline evidence box (terminal tail and git diff), and error banner also has a copy button. Clicking copy puts the full text on your clipboard without focusing or selecting the card.
 - **Inline Evidence and Actions**:
-  - **Terminal Tail**: Click **Tail** on a prompt or stalled run, or select it in Focus mode, to inspect the last 12 lines inline.
-  - **Review Cards (`AWAITING MERGE`)**: Show `+insertions -deletions` counts and any active **Merge Queue** badge (`MQ: queued`, `MQ: verifying`, `MQ: bounced`).
+  - **Universal `Peek` and Terminal `Tail`**: Any live-terminal item (`prompt`, `question`, `stalled_run`, `needs_you_bead`, `review_bead`, or `failed_message`) offers **Peek** (`terminal.peek`) and inline **Tail** (last 12 terminal lines via `hc read`) directly from the card or queue header, or automatically on selection in Focus mode.
+  - **Review Cards (`AWAITING MERGE` / `READY FOR REVIEW`)**: Show `+insertions -deletions` counts and any active **Merge Queue** badge (`MQ: queued`, `MQ: verifying`, `MQ: bounced`).
   - **Review Cockpit**: Click **Review** to open the **Review & Merge Cockpit**. Browse the file list, read colored `+/-` hunks, and click lines to post bead comments and steer the agent. Review cross-worktree file-overlap warnings, click **Queue Merge** or **Retry Queue**, or run `team merge` via **Merge...** and **Merge + Close**.
   - **Quick Review Actions**: Toggle **Diff** for inline colored hunks, or click **Merge Branch**, **Queue Merge** (**Retry Queue** when bounced), **Approve & Close**, or **Detail**. Click **Request changes** to post a bead comment, move the bead back to `In Progress`, and alert the linked agent.
 - **Keyboard Navigation** (active when no text input has focus):
@@ -327,47 +330,48 @@ Ties break by **age** (oldest first), **dependent count**, and **priority**.
   - `a`: Run the main accept, approve, or retry step on the focused item.
   - `r`: Run the secondary action: reject webhook, open Request changes, open Reply, or retry or clean a broken run.
   - `s`: Snooze or wake the selected item.
-  - `Enter`: Open Room, toggle Diff, or open Task Detail for the selected item.
+  - `Enter`: Open Room, toggle Diff, or open Task Detail for the selected item (or submit the focused `team ask` reply input).
   - `f`: Toggle **Focus mode**.
   - `Esc`: Blur the active input, close inline reply or changes, or exit Focus mode.
 
 Queue item details by kind:
 
-1. **Outside / Held Webhooks (`OUTSIDE / HELD WEBHOOKS`)**: Inbound webhook events with `require_approval` wait here and raise the red Inbox badge. Each card shows the webhook name, `/hooks/<slug>` path, event type, and prompt preview. Click **Approve & Run** to dispatch to the agent, temp worker, or team, or click **Reject**.
-2. **Structured `team ask` Questions (`QUESTION`)**: Agents ask via `team ask <bead_id> "..."` with choice lists, a top pick tag, and `multi-select` mode. Inbox merges the question with the bead's `stage:needs-human` or `needs-human` label so it counts once. Pick options or type custom text, then click **Answer**. `herdr-team` saves the answer, clears `stage:needs-human` and `needs-human`, resets `hops` to `0`, and sends the reply to the worker or Lead.
-3. **Live Cross-Harness Terminal Prompts (`QUESTION`, `PROMPT`, `PERMISSION`, `BLOCKED`, `ERROR`)**:
+1. **Outside / Held Webhooks (`OUTSIDE / HELD WEBHOOKS`, Needs Human)**: Inbound webhook events with `require_approval` wait here and raise the red Inbox badge. Each card shows the webhook name, `/hooks/<slug>` path, event type, and prompt preview. Click **Approve & Run** to dispatch to the agent, temp worker, or team, or click **Reject**.
+2. **Structured `team ask` Questions (`QUESTION`, Needs Human)**: Agents ask via `team ask <bead_id> "..."` with choice lists, a subtle `Recommended` pill on the suggested option (while keeping the accent border strictly on the selected option), and `multi-select` mode. Each card displays the project chip, bead title, and origin terminal (`<agent> @ <machine> (<status>)`, falling back to a live Lead or showing `exited`), plus **Peek**, **Open Room**, **Detail**, and inline **Tail** above a full-width custom answer input. Inbox merges the question with the bead's `stage:needs-human` or `needs-human` label so it counts once. Pick options or type custom text, then press `Enter` or click **Answer**. `herdr-team` saves the answer, clears `stage:needs-human` and `needs-human`, resets `hops` to `0`, and sends the reply to the worker or Lead.
+3. **Live Cross-Harness Terminal Prompts (`QUESTION`, `PROMPT`, `PERMISSION`, `BLOCKED`, `ERROR`, Needs Human)**:
    - When a terminal reports `blocked` or `error`, Inbox inspects the live session via `team prompt inspect`.
    - **Claude Code**: Reads `AskUserQuestion` blocks from `~/.claude/projects/<encoded-cwd>/*.jsonl` and parses wizard tab checkmarks from `hc read`.
    - **Pi**: Reads `ask_user_question` blocks from `~/.pi/agent/sessions/--<encoded-cwd>--/*.jsonl`.
    - **Codex**: Reads `request_user_input` and `ask_user_question` blocks from `~/.codex/sessions/**/rollout-*.jsonl`.
    - **Screen Fallback**: Parses numbered `1.`, `2.`, `3.` menus from `hc read` when no JSONL question exists.
-   - Multi-question cards show descriptions, `Current` or `Answered` badges, and `multi-select` boxes. Click **`Type something...`** on any question to enter custom text that persists as you switch tabs.
+   - Multi-question cards show descriptions, `Current` or `Answered` badges, `Recommended` pills, and `multi-select` boxes. Click **`Type something...`** on any question to enter custom text that persists as you switch tabs.
    - Click **Submit answers (N/M)** to send paced keystrokes (`left`/`right`, `down`/`space`, custom text via `hc send --force`, and `Enter`). Inbox logs the summary to `Everyone`.
    - Single-prompt permissions and numbered options also show **Allow / Enter**, **Deny / Esc**, **Open Room**, **Peek**, and **Reply...**.
-4. **Failed Message Deliveries (`FAILED DELIVERY`)**:
-   - A queued send can fail when its target terminal quits or drops. If the sender still runs, `team-hub` bounces a report (`[kind=report: terminal, do not reply with ack] Delivery failed: ...`) back to that sender. It marks `bounced_to` on the original message so it stays out of `Ask me`. Bounces never bounce again.
-   - Inbox also hides `/exit` notes and Watchdog reports sent to dead targets. Closed terminals never fill `Ask me`.
-   - Remaining non-bounced `failed` messages appear in `Ask me`. Examples include `human` sends, rows where the sender also quit, and other send errors. Cards show error details (`undeliverable: recipient exited` when the target exited) and an optional bead link. Click **Retry** to re-queue delivery, or click **Dismiss** to delete the record.
-5. **Launch Failures (`LAUNCH FAILED`)**: The sidebar probes every new terminal across a 1-second launch window and on later ticks. If an agent or teammate exits right after launch, a persistent `LAUNCH FAILED` card stays in **Inbox** and in the launch or **Task Detail** overlay. It shows the exit code, last terminal lines, **Retry**, and **Dismiss**.
-6. **Stalled or Exited Runs (`launch_stalled` and `exited_unreported`)**:
+4. **Failed Message Deliveries (`FAILED DELIVERY`, Needs Human for operator sends / Fleet for agent-to-agent)**:
+   - A queued send can fail when its target terminal quits or drops. If the sender still runs, `team-hub` bounces a report (`[kind=report: terminal, do not reply with ack] Delivery failed: ...`) back to that sender. It marks `bounced_to` on the original message so it stays out of Inbox. Bounces never bounce again.
+   - Inbox also hides `/exit` notes and Watchdog reports sent to dead targets. Closed terminals never fill Inbox.
+   - Remaining non-bounced `failed` messages where `human` is the sender or recipient appear in **Needs Human**. Agent-to-agent failures appear under opt-in **`Fleet`**. Cards show error details (`undeliverable: recipient exited` when the target exited) and an optional bead link. Click **Retry** to re-queue delivery, or click **Dismiss** to delete the record.
+5. **Launch Failures (`LAUNCH FAILED`, Needs Human)**: The sidebar probes every new terminal across a 1-second launch window and on later ticks. If an operator-launched agent or teammate exits right after launch, a persistent `LAUNCH FAILED` card stays in **Needs Human** and in the launch or **Task Detail** overlay. It shows the exit code, last terminal lines, **Retry**, and **Dismiss**.
+6. **Stalled or Exited Runs (`launch_stalled` and `exited_unreported`, Needs Human when `lead_addr=human` / Fleet for agent runs)**:
    - Cards provide **Peek**, **Resume**, **Clean worktree**, and **Triage (Shepherd)** buttons. **Clean worktree** runs `team clean <id> --json` first and asks for **Confirm force clean** when dirty or unmerged changes exist.
    - Runs stopped on purpose via `team stop`, `hc kill`, or `/exit` record as `stopped_by_lead` and skip crash triage.
-   - For bead-backed runs, Shepherd triage sends the proposal to the Lead first (`team shepherd approve` or `reject`). If the Lead stays silent past `triage_escalate_after_sec` (default `1800s`), the card escalates to Inbox with a missed-lead banner.
+   - Runs with `lead_addr === "human"` (or on `stage:needs-human` / human-assigned beads) appear in **Needs Human**; agent-owned stalled runs appear in opt-in **`Fleet`**.
+   - For bead-backed runs, Shepherd triage sends the proposal to the Lead first (`team shepherd approve` or `reject`). If the Lead stays silent past `triage_escalate_after_sec` (default `1800s`), the operator-targeted triage card escalates to **Needs Human** with a missed-lead banner (never swallowed by a Fleet-scoped `stalled_run`).
    - Ad-hoc runs without a bead never generate `retry`, `reassign`, or `split` proposals. They send at most an info-only card to the Lead.
-   - Escalated cards and runs without a Lead show the fenced `UNTRUSTED LOGS` excerpt plus **Approve Retry**, **Approve Reassign -> <agent>**, **Approve Split**, and **Dismiss** buttons.
-7. **Stalled Agent with Queued Messages (`Stalled: model API errors`)**:
+   - Escalated triage cards show the fenced `UNTRUSTED LOGS` excerpt plus **Approve Retry**, **Approve Reassign -> <agent>**, **Approve Split**, and **Dismiss** buttons.
+7. **Stalled Agent with Queued Messages (`Stalled: model API errors`, Needs Human when `lead_addr=human` / Fleet for agent runs)**:
    - A live `working` agent can get stuck retrying model API errors (`503`, `429`, `overloaded`, `timed out`, `Retry failed after`). After `stall_watchdog_sec` (default `300s`) with no turn progress, Sidebar cards and the Room drawer show **`Stalled: model API errors`**.
-   - If messages wait in queue for that agent, Inbox shows `N message(s) waiting` with **Interrupt & deliver**, **Switch model**, and **Dismiss**. **Interrupt & deliver** sends `hc interrupt` (`Esc`) so normal sends run once idle. **Switch model** opens the model picker. Delivery stays non-interrupting by default unless you turn on `stall_auto_interrupt`.
-8. **Shepherd Copilot Digests, Memory Upkeep, Repo Knowledge, and Proposed Context Rules**:
+   - If messages wait in queue for that agent, Inbox shows `N message(s) waiting` (in **Needs Human** if human-led, or in **`Fleet`** for agent-led runs) with **Interrupt & deliver**, **Switch model**, and **Dismiss**. **Interrupt & deliver** sends `hc interrupt` (`Esc`) so normal sends run once idle. **Switch model** opens the model picker. Delivery stays non-interrupting by default unless you turn on `stall_auto_interrupt`.
+8. **Shepherd Copilot Digests, Memory Upkeep, Repo Knowledge, and Proposed Context Rules (Needs Human)**:
    - **Shepherd Digest**: Click **Digest** in the Inbox header or schedule `shepherd_digest` to show the latest standup summary. It renders as a foldable Markdown **SHEPHERD DIGEST** card and adds `CONTAINS UNTRUSTED` whenever webhook or transcript excerpts appear.
    - **Upkeep Digest**: Run the weekly pass via `shepherd_memory_upkeep`, **Memory -> Memory Upkeep**, or `team shepherd memory-upkeep`. Inbox shows one **MEMORY UPKEEP DIGEST** card with a **Diff** toggle and per-role **Apply** and **Skip** buttons. Clicking **Apply** tightens that role's global memory, promotes safe project lines to `.agent/project/`, and rewrites past-tense `.agent/project/` lines while holding conflicts. Nothing changes until you click **Apply**.
    - **Repo Knowledge**: Held `--repo-knowledge` updates from `team complete` appear as **REPO KNOWLEDGE** cards. Updates hold on rule conflicts, dirty repo trees, or non-main branches. Click **Apply** to write and commit `.agent/project/` and `PROJECT_AGENTS.md` once the main branch is clean, or click **Reject**.
-   - **Proposed Context Rules**: Closing a bead via `team complete --outcome done` extracts decisions into `kind=decision` hub notes. Any proposed standing rule appears as a **PROPOSED RULE** card with **Approve Rule** and **Reject** buttons.
-9. **Needs You and Awaiting merge Beads**:
-   - **Human-Owned Filter**: Review beads (`AWAITING MERGE` and `waits on: <lead>`) enter Inbox, Attention Queue, and alert rules only when a human must act. The counter follows the same rule. This occurs when no live agent lead or owner exists, when `lead_addr` or `assignee` is `human`, or when the lead exited. Beads waiting on a live agent lead stay on the Board and in that lead's Room.
-   - **Handoff Status**: Surfaced cards show the latest handoff verify status (`verified: <cmd>`, `verify failed: <cmd>`, or `unverified`) and `Next:` note. **Task Detail** and the **Room** Bead Drawer show the same handoff details.
-   - **Merge and Close Actions**: Click **Merge Branch** twice to preview `<branch> -> <current branch>` and commit count before merging. Click **Approve & Close** to finish, and confirm if the branch stays unmerged. If `team complete --outcome done` downgrades to `review` without passing checks, the card shows the verify gate error. Click **Detail** to open Task Detail.
-10. **Waiting on Open Children**: Parent beads with open children stay out of the urgent `Ask me` badge. That holds even with `stage:needs-human`, `stage:failed`, or `stage:review` (or bare) labels. When no live agent lead owns them, Inbox groups them under `WAITING ON OPEN CHILDREN` at the bottom with child links and **Open Parent**. Parents whose work or open children belong to a live lead stay out of Inbox.
+   - **Proposed Context Rules**: Closing a bead via `team complete --outcome done` extracts decisions into `kind=decision` hub notes. Pending `context_rule`, `memory_upkeep`, and `repo_knowledge` proposals remain visible in **Needs Human** even after their source bead closes (only stale `triage` proposals suppress on closed beads). Click **Approve Rule** or **Reject**.
+9. **Needs Human and Awaiting merge Beads**:
+   - **Needs Human vs Fleet vs Board**: Beads labeled `stage:needs-human` (or explicitly assigned to `human` / `lead_addr === "human"`) always surface in **Needs Human** and raise the red badge. Beads waiting on a live agent Lead (including projects where a replacement Lead started after the previous Lead exited via `live_project_lead_handoff`) stay strictly on the **Board** and in that Lead's **Room**. Orphaned non-human `stage:review` and `stage:failed` beads (projects with no live Lead) appear under opt-in **`Fleet`** rather than the default **Needs Human** queue.
+   - **Handoff Status**: Surfaced review cards show the latest handoff verify status (`verified: <cmd>`, `verify failed: <cmd>`, or `unverified`) and `Next:` note. **Task Detail** and the **Room** Bead Drawer show the same handoff details.
+   - **Inline Actions**: Needs Human / Failed bead cards include **Open Room** (when live), **Move to Ready**, two-click **Close**, and **Open Detail**. Review cards include **Diff**, **Merge Branch** (two-click preview), **Queue Merge** / **Retry Queue**, **Approve & Close**, **Request changes**, and **Detail**.
+10. **Waiting on Open Children**: Parent beads with open children stay out of the urgent **Needs Human** badge, even with `stage:needs-human`, `stage:failed`, or `stage:review` labels. Human-assigned or `stage:needs-human` parents appear under `WAITING ON OPEN CHILDREN` at the bottom of **Needs Human**; orphaned agent parents appear under `WAITING ON OPEN CHILDREN` inside opt-in **`Fleet`**. Parents whose work or open children belong to a live Lead stay out of Inbox.
 
 ### Right Pane: `Everyone`
 

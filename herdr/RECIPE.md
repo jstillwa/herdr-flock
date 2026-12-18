@@ -11,10 +11,10 @@ The window runs frameless (`titlebar: "none"`, `background: "canvas"`). A 1px `b
 ### Sidebar (280px wide, resizable 220-420px, `chrome` fill)
 
 - **Drag header (44px tall).** Shows the app mark, **Herdr Team** title, Search (Omnibar), and Refresh icon buttons. On macOS, it leaves a 34px top inset for traffic lights at `[12, 16]`.
-- **Icon rail (2 compact rows).** Switches between Room, Shells, Overview, Board, Inbox, Automations, Memory, Temps, Timeline, Studio, Config, and Shepherd. Live counts sit on each icon, and Inbox turns red when `Ask me` items wait.
+- **Icon rail (2 compact rows).** Switches between Room, Shells, Overview, Board, Inbox, Automations, Memory, Temps, Timeline, Studio, Config, and Shepherd. Live counts sit on each icon, and Inbox turns red when **Needs Human** items wait.
 - **Launch bar.** Two full-width buttons open **+ Add agent** and **Load team**.
 - **Filter strip.** Holds a live search box, status pills (`All`, `Attention`, `Working`, `Idle`), and scope pills (`All`, `Managed`, `Leads`, `Unmanaged`). Host pills appear when multiple machines run, beside `Project` and `Views` dropdowns.
-- **Agents list.** Scrolls sorted by `Attention first`. Each card uses two compact lines. Line 1 shows the name, a collapsed Lead `[> N]` or `[v N]` chip, and the status badge or spinner. Line 2 shows the host, project or role chips, the active bead ID and short title, and a `dispatch: queued` pill when messages wait. Child workers nest under their Lead.
+- **Agents list.** Scrolls sorted by Herdr layout order or `Attention first`, with optional **By space** grouping (including `A-Z` / `Activity` space sorting and **Collapse teams**). Each card uses two compact lines. Line 1 shows the name, a collapsed Lead `[> N]` or `[v N]` chip, and the status badge or spinner. Line 2 shows the host, project or role chips, the active bead ID and short title, and a `dispatch: queued` pill when messages wait. Child workers nest under their Lead.
 
 ### Stage Column (`weight: 1`) and Status Bar (28px tall)
 
@@ -23,14 +23,14 @@ The window runs frameless (`titlebar: "none"`, `background: "canvas"`). A 1px `b
   - **Room body (`8px` padding and gap).** The left column stacks the live PTY (`background` fill, `10px` radius, `1px` `border`, `terminal_padding: [14, 12]`) above the **Room Composer (82px tall)**. The composer holds a collapsible queued-message strip (`Deliver now`, `Cancel`), `Send` / `Steer` toggle, `to: <agent>` pill, text input, and Send button.
   - **Room Drawer (340px wide, resizable 280-520px).** Switches across three tabs. **Bead** shows the description, Git Diff Summary, thread, comments, and Complete / Approve & Close / Review & Merge buttons. **Overview** shows the cached or live Task/Done/Now summary and Session Journal. **Agent** shows the profile editor, permissions, handoff/memory, and an open-shell button.
 - **Shells (`shells-stage`).** A 44px drag header (`+ New`, Links toggle, caption buttons) sits above a master-detail view. A 260px (200-420px) searchable shell list sits on the left. The right side holds the live terminal PTY (or exited status card) over a hidden 170px linked-agents tray.
-- **Panels (`panel-stage`).** A 44px drag header sits over a full-weight panel body. It hosts **Overview** (2-column summary grid), **Board** (`Open`, `In Progress`, `Blocked`, `Review`, `Done`, Jira import, Runbooks), and **Inbox** (`Ask me` prompt cards, failed deliveries, held webhooks, 40-item `Everyone` feed, and 1-click copy buttons). It also hosts **Automations** (Schedules, Rules, Webhooks, Chains), **Memory**, **Temps**, **Timeline**, **Agents & Teams Studio**, and **Config**.
+- **Panels (`panel-stage`).** A 44px drag header sits over a full-weight panel body. It hosts **Overview** (2-column summary grid), **Board** (`Ready`, `In Progress`, `Awaiting merge`, `Needs You`, `Backlog / Blocked by deps`, `Done`, Jira import, Runbooks), and **Inbox** (operator-only **Needs Human** prompts, `team ask` questions with `Peek`/`Open Room`/`Tail`, held webhooks, Shepherd proposals, opt-in **Fleet** alerts, **Everyone** feed, and 1-click copy buttons). It also hosts **Automations** (Schedules, Rules, Webhooks, Chains), **Memory**, **Temps**, **Timeline**, **Agents & Teams Studio**, and **Config** (including in-app Updates).
 - **Bottom status bar (28px tall).** Uses the shipped `workspace-status` mod to show layout name, connectivity, and host count.
 
 ## How it behaves
 
 ### Live agent states
 
-- **Needs you** (`blocked` badge). The agent waits on a prompt or `team ask` question. It appears in Inbox `Ask me` and floats to the top under `Attention first`.
+- **Needs you** (`blocked` badge). The agent waits on a prompt or `team ask` question. It appears in Inbox **Needs Human** and floats to the top under `Attention first`.
 - **Working** (`working` spinner). The agent is running a turn.
 - **Subagents (N)** (accent indicator). The agent has child runs in flight.
 - **Waiting** (`working` dot). The agent waits on a queued dispatch, dependency, or reply.
@@ -45,7 +45,7 @@ The window runs frameless (`titlebar: "none"`, `background: "canvas"`). A 1px `b
 - **Context menus.** Right-clicking a Sidebar card or Room header opens actions to Rename terminal, Clone agent, Clone team, Switch harness, Restart & resume, Move to host, Move team to host, Collapse/Expand team, Send `/exit`, or Stop.
 - **Terminal links.** Clicking a `localhost` URL in a remote terminal runs `port-forward` to open an SSH tunnel and browser tab. Clicking a file path in a remote terminal opens `remote-files` in an 840x640 window to view, edit, download, or upload the file.
 - **Hover tooltips.** Every button, badge, and status pill shows a short tooltip describing its action or detail.
-- **Command Palette & keys.** The mod registers 34 palette commands (`team.omnibar`, `team.next-attention`, `team.focus`, `team.focus-lead`, `team.shepherd`, `team.spawn`, `team.load-team`, `team.runbook`, `team.new-task`, `team.refresh`, view jumps, saved views `1`-`3`, `team.batch-steer`, `team.escalation-rules`, `team.attention-window`). In Inbox `Ask me`, `j`/`k` navigates cards, `1`-`9` toggles options, `a` focuses custom reply, `Enter` submits, and `Esc` cancels.
+- **Command Palette & keys.** The mod registers 39 palette commands (`team.omnibar`, `team.next-attention`, `team.focus`, `team.focus-lead`, `team.shepherd`, `team.spawn`, `team.load-team`, `team.runbook`, `team.new-task`, `team.refresh`, view jumps, saved views `1`-`3`, `team.batch-steer`, `team.escalation-rules`, `team.attention-window`, `team.group-by-space`, `team.sort-spaces-az`, `team.sort-spaces-activity`, `team.toggle-collapse-teams`, `team.upgrade`). In Inbox **Needs Human**, `j`/`k` navigates cards, `1`-`9` toggles options, `a` runs the primary approve/answer action, `r` opens reply/reject/request-changes, `s` snoozes, `f` toggles Focus mode, `Enter` opens/submits, and `Esc` blurs or cancels.
 - **Live sync.** The mod streams `team-hub` Server-Sent Events (`GET /events`) with 150ms burst coalescing and `GET /snapshot` (`ETag` / `304`). When SSE drops, it polls every 15s, or every 5s while degraded. Mutations apply optimistically and roll back with an inline error on failure.
 
 ## Built from
@@ -58,7 +58,7 @@ The window runs frameless (`titlebar: "none"`, `background: "canvas"`). A 1px `b
   - `shells-stage` (`column`): `shells-header` (`44px`, `window_drag: true`, `role: "shells-header"`) over `shells-body` (`row`, `8px` gap/padding). Inside `shells-body`, `shells-list` (`260px`, min `200`, max `420`, `role: "shells-list"`) sits left of `shells-main`, which stacks `shells-terminal-stack` (`shells-terminal` `{ agent: "focused" }` or `shells-status` `role: "shells-status"`) over hidden `shells-links` (`170px`, `role: "shells-links"`).
   - `panel-stage` (`column`): `panel-header` (`44px`, `window_drag: true`, `role: "panel-header"`) over `panel` (`weight: 1`, `role: "panel"`).
 - **Mods (`mods/`).**
-  - `mods/team/`: Multi-role GPUI mod (`place: "none"`, `focusable: true`, 34 palette commands) serving all 11 layout roles plus overlays (`spawn`, `load-team`, `runbook`, `new-task`, `bead-detail`, `review-cockpit`, `move-agent`, `restart-lead`, `omnibar`, `agent-menu`, `bead-menu`, `import-jira`, `attention-window`, `escalation-rules`).
+  - `mods/team/`: Multi-role GPUI mod (`place: "none"`, `focusable: true`, 39 palette commands) serving all 11 layout roles plus overlays (`spawn`, `load-team`, `runbook`, `new-task`, `bead-detail`, `review-cockpit`, `move-agent`, `restart-lead`, `omnibar`, `agent-menu`, `bead-menu`, `import-jira`, `attention-window`, `escalation-rules`, `upgrade`).
   - `mods/port-forward/`: URL link handler (`link.js`, `logic.js`, `forward.py`, `forward.ps1`) matching `localhost`, `127.0.0.1`, and `[::1]`.
   - `mods/remote-files/`: File link handler (`link.js`) and `840x640` window file viewer/editor (`main.js`, `body_views.js`, `transfer.js`, `paths.js`, `ui_parts.js`).
   - Shipped Herdr mod: `workspace-status` (28px bottom bar).

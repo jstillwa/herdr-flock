@@ -615,6 +615,7 @@ export function resolveChromeBin({
 export function renderScreenshots(shots, { outDir = DEFAULT_OUT_DIR, chromeBin = resolveChromeBin() } = {}) {
   fs.mkdirSync(outDir, { recursive: true });
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-doc-shots-"));
+  const profileDir = path.join(tmpDir, "chrome-profile");
 
   try {
     for (const shot of shots) {
@@ -622,20 +623,34 @@ export function renderScreenshots(shots, { outDir = DEFAULT_OUT_DIR, chromeBin =
       assertSanitized(html, shot.name);
       const htmlPath = path.join(tmpDir, shot.name.replace(/\.png$/, ".html"));
       const outPath = path.join(outDir, shot.name);
+      const tmpOut = path.join(tmpDir, shot.name);
       fs.writeFileSync(htmlPath, html, "utf8");
-      execFileSync(
-        chromeBin,
-        [
-          "--headless=new",
-          "--disable-gpu",
-          `--screenshot=${outPath}`,
-          "--window-size=1440,900",
-          "--force-device-scale-factor=2",
-          "--hide-scrollbars",
-          `file://${htmlPath}`,
-        ],
-        { stdio: "pipe" },
-      );
+      try {
+        execFileSync(
+          chromeBin,
+          [
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-crash-reporter",
+            `--user-data-dir=${profileDir}`,
+            `--screenshot=${tmpOut}`,
+            "--window-size=1440,900",
+            "--force-device-scale-factor=2",
+            "--hide-scrollbars",
+            `file://${htmlPath}`,
+          ],
+          { stdio: "pipe" },
+        );
+      } catch (err) {
+        if (!fs.existsSync(tmpOut) || fs.statSync(tmpOut).size < 1024) {
+          throw err;
+        }
+      }
+      fs.copyFileSync(tmpOut, outPath);
       const stat = fs.statSync(outPath);
       console.log(`Rendered ${outPath} (${stat.size} bytes)`);
     }

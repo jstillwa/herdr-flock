@@ -15,7 +15,7 @@
 - **Fleet Overview**: Read `Task`, `Done`, and `Now` summaries for live `pi`, `claude`, `codex`, `agy`, and `opencode` sessions. Overview hides closed sessions and Shepherd at once. Click **Stop** twice to kill a live session. It caches summaries by log signature. Add `scripts/pi-extensions/herdr-session-map.ts` for exact Pi session lookup.
 - **Shepherd Flock Assistant**: Start the built-in Flock assistant (`pi / inception/mercury-3` by default) from the sidebar, Board, Studio, or a Lead card. Shepherd uses a `/grill-me` gate. It inspects your roster, asks 2 to 4 questions, and confirms your plan before it saves profiles, teams, or beads.
 - **Shared Kanban Board**: Track Beads tasks from `bd serve` across six columns: `Ready`, `In Progress`, `Awaiting merge`, `Needs You`, `Backlog / Blocked by deps`, and `Done`. Switch to List view, filter by **Project** or **Assignee**, and create tasks with the **New Task** project picker. Track parent-child links and archive closed tasks. Preview, edit, and launch **Runbooks** (`bugfix`, `audit-wave`, `release`, or saved templates).
-- **Operator Inbox**: Answer live prompts from Claude Code (`AskUserQuestion`), Pi (`ask_user_question`), Codex (`request_user_input`), and screen menus. Approve or reject held webhooks under **Outside / Held Webhooks**. Answer `team ask` questions, manage queued messages in **Everyone**, and read Lead alerts. Copy message bodies with 1-click Inbox clipboard copy buttons. Run `team inbox` (`--json`, `--limit N`) in a terminal for a grouped CLI view.
+- **Operator Inbox (`Needs Human` + Opt-in `Fleet`)**: Focus the default queue and red badge strictly on operator-actionable items: live prompts from Claude Code (`AskUserQuestion`), Pi (`ask_user_question`), Codex (`request_user_input`), and screen menus; `team ask` questions with terminal origin context, `Peek`, `Open Room`, `Detail`, and inline `Tail`; **Outside / Held Webhooks**; explicit `stage:needs-human` / human-assigned beads; and Shepherd Copilot proposals (including retro context rules from closed beads). Inspect orphaned agent reviews, failures, and stalled runs on demand via the opt-in **`Fleet`** filter without badge noise, and manage queued sends in **Everyone**. Copy any card or message with 1-click copy buttons, or run `team inbox` (`--json`, `--limit N`) in a terminal.
 - **Automations Studio**: Manage three automation types from one view. Set recurring **Schedules** (`Interval`, `Daily`, `Weekdays`, `Weekly`, and `Cron` with IANA timezones) for `Persistent`, `Temp`, or `Team` targets. Write **Context Rules** (`global`, `project`, `folder`, or `agent`) that `team spawn` injects at launch. Configure **Webhooks** with one-time secrets and an approval queue.
 - **Agents and Teams Studio**: Group `agents/<slug>.md` profiles into folders with per-folder `+` buttons. Pick models and thinking levels from searchable `Popup` dropdowns (`team models list`) to avoid typos. Edit `teams/<slug>.yaml` presets with folder-grouped dropdowns. Click any member name in Studio or Load Team to set launch overrides without editing saved files. Edit `handoff.md` and `memory.md`. Import or export Roo Code `.roomodes` YAML.
 - **Path Pickers and Hover Tooltips**: Click **Browse** beside path inputs to pick folders or files. Use native OS dialogs on `local` or browse remote `hc` hosts. Every button and control shows a short help tooltip.
@@ -44,9 +44,9 @@
 
 ### Operator Inbox
 
-![Two-pane Inbox with Outside / Held Webhooks, a live prompt, and the team message feed.](docs/images/inbox.png)
+![Two-pane Inbox with Needs Human queue, opt-in Fleet filter, live prompt, held webhook, and team message feed.](docs/images/inbox.png)
 
-*Inbox pairs **Outside / Held Webhooks** and multi-question prompts on the left with queued and sent messages on the right.*
+*Inbox scopes **Needs Human** on the left strictly to operator prompts, `team ask` questions, held webhooks, and Shepherd proposals (with agent alerts tucked under **Fleet**), paired with **Everyone** on the right.*
 
 ### Master-Detail Automations Studio
 
@@ -276,8 +276,8 @@ Run the uninstall script to switch back to the `main` layout and remove the mod 
 1. **Sync or create profiles**: Click **Agents** in the sidebar to edit `agents/<slug>.md` profiles, assign folders, and edit `teams/<slug>.yaml` presets. You can also run `team agents sync` and `team teams sync`, or click **Draft with Shepherd**.
 2. **Load a team or summon Shepherd**: Click **Load team** in the sidebar, or run `team teams launch <slug>`. In `team` mode, the Lead and all persistent teammates start on the target machine. Click **Shepherd** in the sidebar to design a team, agent, or epic first.
 3. **Talk to the Lead in Room**: Click a Lead card in the sidebar to focus its terminal in **Room**. Send tasks with the **Send | Steer** bar, which delivers when idle and queues FIFO when busy. Right-click a Lead card to add a teammate or temp worker, switch harnesses (**Switch harness...**), or resume in place (**Restart & resume...**). You can also migrate one agent (**Move to host...**) or the whole team (**Move team to host...**) to another host.
-4. **Monitor Board and Inbox**: Open **Board** to watch tasks move across columns. Open **Inbox** when the `Ask me` badge shows waiting prompts, alerts, or held webhooks.
-5. **Answer prompts and approve webhooks**: Select options or enter text inside the Inbox **Ask me** card. Click **Submit answers** to send keystrokes to the live terminal. Click **Approve & Run** to dispatch a held webhook event.
+4. **Monitor Board and Inbox**: Open **Board** to watch tasks move across columns. Open **Inbox** when the **Needs Human** badge shows waiting prompts, `team ask` questions, Shepherd proposals, or held webhooks (switch to **Fleet** anytime to inspect orphaned agent alerts).
+5. **Answer prompts and approve webhooks**: Select options or enter custom text inside the Inbox **Needs Human** card (with `Peek`, `Open Room`, and inline `Tail` for live context). Click **Submit answers** or **Answer** to reply, or click **Approve & Run** to dispatch a held webhook event.
 6. **Review and archive**: Inspect git diffs in the Room drawer or in **Temps**, and merge finished worktree branches. Click **Approve & Close** to finish beads. Click **Archive done** on the Board to clear closed cards.
 
 ## Supported Harnesses
