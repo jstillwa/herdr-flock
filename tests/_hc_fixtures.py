@@ -325,7 +325,7 @@ class RealisticHcRunner:
         if sub == "read":
             if self.read_handler is not None:
                 return self.read_handler(argv)
-            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"output": ""}), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
         if sub == "exec":
             if self.exec_handler is not None:

@@ -259,9 +259,8 @@ function buildRoomShellEntry(term, matchCtx) {
     cwdNorm &&
     ctxFolders.some((f) => cwdNorm === f || cwdNorm.startsWith(`${f}/`)),
   );
-  const shellSpaceId = ctx && machineMatch && agentSpaceId
-    ? resolveEntrySpaceId({ address, canonicalAddress, term }, spaceIndex)
-    : "";
+  const spaceId = resolveEntrySpaceId({ address, canonicalAddress, term }, spaceIndex);
+  const shellSpaceId = ctx && machineMatch && agentSpaceId ? spaceId : "";
   const spaceMatch = Boolean(
     ctx &&
     machineMatch &&
@@ -314,6 +313,7 @@ function buildRoomShellEntry(term, matchCtx) {
     ownerSlug: owner.ownerSlug,
     ownerName: owner.ownerName,
     spaceName: String(term.space_name || "").trim(),
+    spaceId,
   };
 }
 
@@ -395,16 +395,15 @@ export function collectRoomShells(ctx, state, allTerminals = [], connectedMachin
     if (!cachedLiveAgents) cachedLiveAgents = agents() || [];
     return cachedLiveAgents;
   };
-  const spaceIndex = ctx
-    ? (opts?.spaceIndex ||
-      fi?.spaceIndex ||
-      buildHerdrSpaceIndex(
-        opts?.spaces ?? (typeof spaces === "function" ? spaces() : []),
-        opts?.panes ?? (typeof panes === "function" ? panes() : []),
-        getLiveAgents(),
-        idCtx,
-      ))
-    : null;
+  // Built even without an agent ctx so every shell entry carries its Herdr spaceId.
+  const spaceIndex = opts?.spaceIndex ||
+    fi?.spaceIndex ||
+    buildHerdrSpaceIndex(
+      opts?.spaces ?? (typeof spaces === "function" ? spaces() : []),
+      opts?.panes ?? (typeof panes === "function" ? panes() : []),
+      getLiveAgents(),
+      idCtx,
+    );
   const agentSpaceId = ctx ? resolveContextSpaceId(ctx, allTerminals, spaceIndex) : "";
 
   let cachedAgentCards = Array.isArray(opts?.agentCards)
@@ -414,9 +413,7 @@ export function collectRoomShells(ctx, state, allTerminals = [], connectedMachin
   const getAgentCardByKey = () => {
     if (cachedAgentCardByKey) return cachedAgentCardByKey;
     if (!cachedAgentCards) {
-      cachedAgentCards = collectAgentCards(state, getLiveAgents(), allTerminals, focused(), {
-        ...(spaceIndex ? { spaceIndex } : {}),
-      });
+      cachedAgentCards = collectAgentCards(state, getLiveAgents(), allTerminals, focused(), { spaceIndex });
     }
     cachedAgentCardByKey = buildAgentCardKeyMap(cachedAgentCards, idCtx);
     return cachedAgentCardByKey;

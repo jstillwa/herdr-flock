@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tarfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import httpx
 import pytest
@@ -172,7 +173,7 @@ def _patch_upgrade_symbols(
         class _FakeUrlopenResp(io.BytesIO):
             status = 200
 
-            def __enter__(self) -> _FakeUrlopenResp:
+            def __enter__(self) -> Self:
                 return self
 
             def __exit__(self, *_: object) -> None:
@@ -688,6 +689,13 @@ def test_upgrade_client_windows_handoff_spawns_powershell_and_status_reads_file(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
+    # Python 3.13 shutil.which() consults _winapi when sys.platform is win32, which is None on POSIX.
+    fake_windows_bins = {
+        "uv": "C:\\Users\\test\\.local\\bin\\uv.exe",
+        "powershell": "powershell.exe",
+        "pwsh": "powershell.exe",
+    }
+    monkeypatch.setattr(shutil, "which", lambda name, *_a, **_k: fake_windows_bins.get(str(name)))
     home_dir = tmp_path / "home"
     home_dir.mkdir()
     herdr_home = tmp_path / "herdr-home"
@@ -814,57 +822,56 @@ def _make_systemd_hub_hc_runner(*, healthy_after_restart: bool = True) -> tuple[
             return subprocess.CompletedProcess(argv, 0, stdout=unit_info, stderr="")
         if "healthz" in payload_text and not healthy_after_restart:
             return subprocess.CompletedProcess(argv, 1, stdout="", stderr="healthz failed: 503")
-        if "python" in joined and input_text:
-            if "detect" in payload_text.lower() or "systemd" in payload_text.lower():
-                if (
-                    "rollback" in payload_text.lower()
-                    or "swap" in payload_text.lower()
-                    or "backup" in payload_text.lower()
-                ):
-                    if not healthy_after_restart:
-                        return subprocess.CompletedProcess(
-                            argv,
-                            1,
-                            stdout=json.dumps(
-                                {
-                                    "ok": False,
-                                    "error": "healthz_failed",
-                                    "rolled_back": True,
-                                    "rollback": {"ok": True, "restored": "/srv/herdr-flock.prev"},
-                                }
-                            ),
-                            stderr="post-restart /healthz failed; rolled back",
-                        )
+        if (
+            "python" in joined
+            and input_text
+            and ("detect" in payload_text.lower() or "systemd" in payload_text.lower())
+        ):
+            if "rollback" in payload_text.lower() or "swap" in payload_text.lower() or "backup" in payload_text.lower():
+                if not healthy_after_restart:
                     return subprocess.CompletedProcess(
                         argv,
-                        0,
+                        1,
                         stdout=json.dumps(
                             {
-                                "ok": True,
-                                "layout": "systemd_src",
-                                "backed_up_db": "/home/remote/.local/state/herdr-team/hub.db.bak",
-                                "cold_import_ok": True,
-                                "restarted": True,
-                                "healthz_ok": True,
+                                "ok": False,
+                                "error": "healthz_failed",
+                                "rolled_back": True,
+                                "rollback": {"ok": True, "restored": "/srv/herdr-flock.prev"},
                             }
                         ),
-                        stderr="",
+                        stderr="post-restart /healthz failed; rolled back",
                     )
                 return subprocess.CompletedProcess(
                     argv,
                     0,
                     stdout=json.dumps(
                         {
-                            "os": "Linux",
+                            "ok": True,
                             "layout": "systemd_src",
-                            "unit": "herdr-team-hub.service",
-                            "src_dir": "/srv/herdr-flock",
-                            "venv_dir": "/srv/herdr-flock/.venv",
-                            "db_path": "/home/remote/.local/state/herdr-team/hub.db",
+                            "backed_up_db": "/home/remote/.local/state/herdr-team/hub.db.bak",
+                            "cold_import_ok": True,
+                            "restarted": True,
+                            "healthz_ok": True,
                         }
                     ),
                     stderr="",
                 )
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "os": "Linux",
+                        "layout": "systemd_src",
+                        "unit": "herdr-team-hub.service",
+                        "src_dir": "/srv/herdr-flock",
+                        "venv_dir": "/srv/herdr-flock/.venv",
+                        "db_path": "/home/remote/.local/state/herdr-team/hub.db",
+                    }
+                ),
+                stderr="",
+            )
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
 
     hc.exec_handler = _exec_handler

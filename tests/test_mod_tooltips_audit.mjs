@@ -49,7 +49,49 @@ import {
   createView,
   renderWithGuard,
   walkJsFiles,
+  lastTooltip,
 } from "./_mod_test_helpers.mjs";
+
+const { SHARED_KEYS } = await import("../herdr/mods/team/constants.js");
+const spaceIndexMod = await import("../herdr/mods/team/views/helpers/space_index.js");
+
+// Walks a rendered tree and asserts every clickable node carries a non-empty tooltip that does
+// not merely echo its visible label.
+function assertAllClickablesHaveTooltips(root, label) {
+  const missing = [];
+  const echoes = [];
+  let visitedClickables = 0;
+  const walk = (node, pathStr) => {
+    if (!node || typeof node !== "object") return;
+    if (typeof node._handlers?.click === "function") {
+      visitedClickables += 1;
+      const tipCalls = (node._calls || []).filter(([m]) => m === "tooltip");
+      const lastTip = tipCalls.length > 0 ? tipCalls[tipCalls.length - 1][1]?.[0] : "";
+      if (typeof lastTip !== "string" || !lastTip.trim()) {
+        missing.push(`${pathStr} (id=${node._id || "none"}, tag=${node.tag})`);
+      } else {
+        const rawLabel = collectText(node).join(" ").replace(/\s+/g, " ").trim();
+        const cleanTip = lastTip.toLowerCase().trim();
+        const cleanLabel = rawLabel.toLowerCase().trim();
+        const strippedLabel = cleanLabel
+          .replace(/^(?:\u2713|\u25b8|\u25be|\u2610|\u2612|\[x\]|\[ \])\s*/i, "")
+          .replace(/\s*(?:\u25b4|\u25be)$/i, "")
+          .trim();
+        if (cleanLabel && (cleanTip === cleanLabel || (strippedLabel && cleanTip === strippedLabel))) {
+          echoes.push(`${pathStr} (id=${node._id || "none"}, label=${JSON.stringify(rawLabel)}, tooltip=${JSON.stringify(lastTip)})`);
+        }
+      }
+    }
+    const children = node._children || [];
+    for (let i = 0; i < children.length; i += 1) {
+      walk(children[i], `${pathStr}>${children[i]?._id || children[i]?.tag || i}`);
+    }
+  };
+  walk(root, label);
+  assert.ok(visitedClickables > 0, `Expected > 0 clickable controls in ${label}`);
+  assert.deepEqual(missing, [], `Clickable nodes missing tooltip in ${label}: ${missing.join(", ")}`);
+  assert.deepEqual(echoes, [], `Clickable nodes with label-echo tooltip in ${label}: ${echoes.join(", ")}`);
+}
 
 test("54. Every clickable control across all views, drawers, dropdowns, and overlays carries a non-empty descriptive hover tooltip", async () => {
   const origFetch = globalThis.fetch;
@@ -60,42 +102,6 @@ test("54. Every clickable control across all views, drawers, dropdowns, and over
     json: async () => ({}),
   });
   try {
-  const assertAllClickablesHaveTooltips = (root, label) => {
-    const missing = [];
-    const echoes = [];
-    let visitedClickables = 0;
-    const walk = (node, pathStr) => {
-      if (!node || typeof node !== "object") return;
-      if (typeof node._handlers?.click === "function") {
-        visitedClickables += 1;
-        const tipCalls = (node._calls || []).filter(([m]) => m === "tooltip");
-        const lastTip = tipCalls.length > 0 ? tipCalls[tipCalls.length - 1][1]?.[0] : "";
-        if (typeof lastTip !== "string" || !lastTip.trim()) {
-          missing.push(`${pathStr} (id=${node._id || "none"}, tag=${node.tag})`);
-        } else {
-          const rawLabel = collectText(node).join(" ").replace(/\s+/g, " ").trim();
-          const cleanTip = lastTip.toLowerCase().trim();
-          const cleanLabel = rawLabel.toLowerCase().trim();
-          const strippedLabel = cleanLabel
-            .replace(/^(?:\u2713|\u25b8|\u25be|\u2610|\u2612|\[x\]|\[ \])\s*/i, "")
-            .replace(/\s*(?:\u25b4|\u25be)$/i, "")
-            .trim();
-          if (cleanLabel && (cleanTip === cleanLabel || (strippedLabel && cleanTip === strippedLabel))) {
-            echoes.push(`${pathStr} (id=${node._id || "none"}, label=${JSON.stringify(rawLabel)}, tooltip=${JSON.stringify(lastTip)})`);
-          }
-        }
-      }
-      const children = node._children || [];
-      for (let i = 0; i < children.length; i += 1) {
-        walk(children[i], `${pathStr}>${children[i]?._id || children[i]?.tag || i}`);
-      }
-    };
-    walk(root, label);
-    assert.ok(visitedClickables > 0, `Expected > 0 clickable controls in ${label}`);
-    assert.deepEqual(missing, [], `Clickable nodes missing tooltip in ${label}: ${missing.join(", ")}`);
-    assert.deepEqual(echoes, [], `Clickable nodes with label-echo tooltip in ${label}: ${echoes.join(", ")}`);
-  };
-
   const env = resetHerdrTestEnv({
     machines: [{ name: "dev-02", layout: "ready" }],
     agents: [
@@ -402,7 +408,20 @@ test("54. Every clickable control across all views, drawers, dropdowns, and over
   assert.ok(findById(cfgCovTree, "cfg-shepherd-thinking-menu"), "expected open cfg-shepherd-thinking popup");
   assertAllClickablesHaveTooltips(cfgCovTree, "config");
 
-  // 11. All Overlays
+  // 11. All Overlays (Open Spaces pickers list a local + remote space; space-menu targets the local one)
+  env.spaces = [
+    { id: "sp-app", name: "App Repo", folder: "/Users/test/work/app", machine: null, tabs: [{ id: "tb-app", name: "lead", index: 0, active: true }] },
+    { id: "dev-02/sp-dev", name: "Dev App", folder: "/home/dev/work/app", machine: "dev-02", tabs: [{ id: "dev-02/tb-dev", name: "bash", index: 0, active: true }] },
+  ];
+  env.panes = [{ pane: "pn-app", terminal: "local/t1", tab: "tb-app" }];
+  env.knownAgents = [{ key: "claude", name: "Claude", shell: false, agent: true, run: ["claude"], installed: true }];
+  const auditSpaceEntry = spaceIndexMod.buildSpaceEntryIndex({
+    spacesList: env.spaces,
+    allTerminals: env.terminals,
+    panesList: env.panes,
+    connectedMachines: env.machines,
+  }).byId.get("sp-app");
+  assert.ok(auditSpaceEntry, "expected a SpaceEntry for the space-menu overlay audit");
   const overlayPropsList = [
     { role: "overlay", overlay: "ov-1", overlayKind: "load-team", machine: "dev-02" },
     { role: "overlay", overlay: "ov-2", overlayKind: "spawn-agent" },
@@ -422,7 +441,9 @@ test("54. Every clickable control across all views, drawers, dropdowns, and over
     { role: "overlay", overlay: "ov-14", overlayKind: "confirm-team-exit", target: { address: "local/t1", displayName: "Lead" }, teamChildren: [{ address: "local/t2", displayName: "Worker" }] },
     { role: "overlay", overlay: "ov-14b", overlayKind: "confirm-bulk-exit", targets: [{ address: "local/t1", displayName: "Lead" }, { address: "local/t2", displayName: "Worker" }] },
     { role: "overlay", overlay: "ov-15", overlayKind: "team-member-override", teamSlug: "core", agentSlug: "coder", memberRole: "Impl", memberMachine: "", baseProfile: richState.agentProfiles[1] },
+    { role: "overlay", overlay: "ov-16", overlayKind: "space-menu", spaceEntry: { ...auditSpaceEntry } },
   ];
+  const spacePickerKinds = new Set(["spawn-agent", "load-team", "create-temp"]);
   for (const ovProps of overlayPropsList) {
     env.props = ovProps;
     const ovViewItem = createView("overlay", ovProps, richState);
@@ -443,6 +464,21 @@ test("54. Every clickable control across all views, drawers, dropdowns, and over
       ovViewItem.overlayState.repoBrowse.cwd = "/home/dev/work";
       ovViewItem.overlayState.repoBrowse.parent = "/home/dev";
       ovViewItem.overlayState.repoBrowse.entries = [{ kind: "dir", name: "app", path: "/home/dev/work/app" }];
+    }
+    if (spacePickerKinds.has(ovProps.overlayKind)) {
+      ovViewItem.overlayState.spacePicker.open = true;
+      const pickerTree = panelsMod.renderOverlay(ovViewItem, env.createCx(), env.theme, richState);
+      const pickerText = collectText(pickerTree).join(" ");
+      assert.ok(pickerText.includes("App Repo") && pickerText.includes("Dev App"), `expected open spaces listed in ${ovProps.overlayKind} picker`);
+      assertAllClickablesHaveTooltips(pickerTree, `overlay-${ovProps.overlayKind}-space-picker-open`);
+      ovViewItem.overlayState.spacePicker.open = false;
+    }
+    if (ovProps.overlayKind === "space-menu") {
+      overlayRegistryMod.mountOverlay(ovViewItem, ovProps, env.createCx(), lifecycleMod.makeSleepFn);
+      await env.flushSpawns();
+      const menuTree = panelsMod.renderOverlay(ovViewItem, env.createCx(), env.theme, richState);
+      assert.ok(findById(menuTree, "ov-space-menu-agent-0-claude"), "expected a cached installed agent row in space-menu");
+      assert.ok(findById(menuTree, "ov-space-menu-load-team"), "expected Managed Flock actions in space-menu");
     }
     assertAllClickablesHaveTooltips(
       panelsMod.renderOverlay(ovViewItem, env.createCx(), env.theme, richState),
@@ -471,4 +507,92 @@ test("54. Every clickable control across all views, drawers, dropdowns, and over
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+// Herdr Space quick-launch surfaces: Spaces Quick-Launcher popup, By-space group headers,
+// Other open spaces rows + Prev/Next pager, and the spaced-shell `+ Agent` header button.
+function spacesAuditFixture(extraShellSpaces) {
+  const shell = (key) => ({ key, name: key, shell: true, agent: false });
+  const spaces = [
+    { id: "sp-alpha", name: "Alpha Repo", folder: "/work/alpha", machine: null, tabs: [{ id: "tb-a1", name: "lead", index: 0, active: true }] },
+    { id: "sp-shells", name: "Shell Only", folder: "", machine: null, tabs: [{ id: "tb-s1", name: "zsh", index: 0, active: true }] },
+    { id: "dev-box-01/sp-r1", name: "Remote API", folder: "/srv/api", machine: "dev-box-01", tabs: [{ id: "dev-box-01/tb-r1", name: "bash", index: 0, active: true }] },
+  ];
+  const panes = [
+    { pane: "pn-a1", terminal: "t-lead", tab: "tb-a1" },
+    { pane: "pn-s1", terminal: "t-shell", tab: "tb-s1" },
+    { pane: "dev-box-01/pn-r1", terminal: "dev-box-01/t-rshell", tab: "dev-box-01/tb-r1" },
+  ];
+  const terminals = [
+    {
+      address: "t-lead", name: "alpha-lead", state: "live", status: "idle", space: "sp-alpha", cwd: "/work/alpha",
+      program: { key: "claude", name: "Claude", shell: false, agent: true },
+      labels: { "team.agent": "lead", "team.lead": "1" },
+    },
+    { address: "t-shell", name: "zsh-1", state: "live", status: "idle", space: "sp-shells", cwd: "/work/shellonly", program: shell("zsh") },
+    { address: "dev-box-01/t-rshell", name: "bash-r", state: "live", status: "idle", space: "sp-r1", cwd: "/srv/api", program: shell("bash") },
+  ];
+  for (let i = 0; i < extraShellSpaces; i += 1) {
+    const n = String(i).padStart(2, "0");
+    spaces.push({ id: `sp-x${n}`, name: `Extra ${n}`, folder: `/work/x${n}`, machine: null, tabs: [{ id: `tb-x${n}`, name: "zsh", index: 0, active: true }] });
+    panes.push({ pane: `pn-x${n}`, terminal: `t-x${n}`, tab: `tb-x${n}` });
+    terminals.push({ address: `t-x${n}`, name: `zsh-x${n}`, state: "live", status: "idle", space: `sp-x${n}`, cwd: `/work/x${n}`, program: shell("zsh") });
+  }
+  return {
+    machines: [{ name: null, layout: "ready" }, { name: "dev-box-01", layout: "ready" }],
+    spaces,
+    panes,
+    terminals,
+    agents: [{ address: "t-lead", status: "idle", space: "sp-alpha", tab: "tb-a1" }],
+  };
+}
+
+test("54b. Herdr Space quick-launch surfaces (launcher popup, space groups, Other open spaces pager, spaced shell header) carry descriptive tooltips", async () => {
+  const claude = { key: "claude", name: "Claude", shell: false, agent: true, run: ["claude"], installed: true };
+  const env = resetHerdrTestEnv({
+    validateElementMethods: "auto",
+    ...spacesAuditFixture(34),
+    knownAgents: [claude],
+    knownAgentsByMachine: { "": [claude], local: [claude], "dev-box-01": [claude] },
+  });
+  const state = makeBaseState({ hubOnline: true, bdOnline: true });
+  const renderSidebar = (view) => renderWithGuard(env, () => sidebarMod.renderSidebar(view, env.createCx(), env.theme, state));
+
+  // Spaces Quick-Launcher popup open with local + remote spaces.
+  const launcherView = createView("sidebar", {}, state);
+  findById(renderSidebar(launcherView), "team-btn-spaces-launcher")._handlers.click({}, env.createCx());
+  await env.flushSpawns();
+  assert.equal(launcherView.spacesLauncherOpen, true);
+  const launcherTree = renderSidebar(launcherView);
+  const popup = findById(launcherTree, "team-spaces-launcher-popup");
+  assert.ok(popup, "expected the open Spaces Quick-Launcher popup");
+  const popupText = collectText(popup).join(" ");
+  assert.ok(popupText.includes("Alpha Repo") && popupText.includes("Remote API"), "launcher lists local and remote spaces");
+  assertAllClickablesHaveTooltips(popup, "sidebar-spaces-launcher-open");
+  assertAllClickablesHaveTooltips(launcherTree, "sidebar-spaces-launcher-tree");
+
+  // By-space grouping with Other open spaces expanded on a middle page (Prev and Next enabled).
+  env.sharedMap.set(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE, true);
+  env.sharedMap.set(SHARED_KEYS.OTHER_SPACES_EXPANDED, true);
+  const groupView = createView("sidebar", {}, state);
+  findById(renderSidebar(groupView), "team-other-spaces-next")._handlers.click({}, env.createCx());
+  const groupTree = renderSidebar(groupView);
+  assert.ok(collectIdsByPrefix(groupTree, "team-other-space-row-").length > 0, "expected Other open spaces rows");
+  for (const id of ["team-other-open-spaces-toggle", "team-other-spaces-prev", "team-other-spaces-next"]) {
+    assert.equal(typeof findById(groupTree, id)?._handlers?.click, "function", `expected clickable #${id}`);
+  }
+  assert.ok(collectText(groupTree).join(" ").includes("Alpha Repo"), "expected the Alpha Repo space group header");
+  assertAllClickablesHaveTooltips(groupTree, "sidebar-group-by-space-other-spaces");
+  env.sharedMap.set(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE, false);
+  env.sharedMap.set(SHARED_KEYS.OTHER_SPACES_EXPANDED, false);
+
+  // Shells header for a shell that lives in an open Herdr Space.
+  env.sharedMap.set(SHARED_KEYS.SELECTED_SHELL, "t-shell");
+  const shHdrView = createView("shells-header", {}, state);
+  const shTree = renderWithGuard(env, () => shellsMod.renderShellsHeader(shHdrView, env.createCx(), env.theme, state));
+  const newAgentBtn = findById(shTree, "shells-hdr-new-agent");
+  assert.ok(newAgentBtn?._handlers?.click, "expected #shells-hdr-new-agent for a spaced shell");
+  assert.match(lastTooltip(newAgentBtn), /Herdr Space/);
+  assertAllClickablesHaveTooltips(shTree, "shells-header-spaced-shell");
+  await env.flushSpawns();
 });

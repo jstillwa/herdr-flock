@@ -460,7 +460,7 @@ def evaluate_unanswered_lead_request_silence(
     bead_id = str(run.get("bead_id") or "").strip()
     bead_part = f" on bead {bead_id}" if bead_id else ""
     readable_addr = _hub_readable_addr(run, term_display, tick.hub_machine, identity_ctx=tick.identity_ctx)
-    tail = _capture_screen_tail(readable_addr, tick.hc_reader)
+    tail = _capture_screen_tail(readable_addr, tick.hc_reader, hc_runner=tick.hc_runner)
     detail_suffix = _format_detail_suffix(tail, include_report=False)
 
     body = (

@@ -2,11 +2,14 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { agents, checking, focused, machines, run, setShared, shared, terminals } from "herdr";
+import { agents, checking, focused, machines, openOverlay, run, setShared, shared, terminals } from "herdr";
 import { SHARED_KEYS } from "../../constants.js";
 import { btn } from "../ui.js";
 import { resolveFleetIndexes } from "../helpers/fleet_indexes.js";
 import { peekTerminal } from "../helpers/focus.js";
+import { MANAGED_OVERLAY_SPECS } from "../helpers/place_launch.js";
+import { buildSpaceEntryIndex, resolveSpaceEntry } from "../helpers/space_index.js";
+import { openSpaceMenu } from "../overlays/space_menu.js";
 import { iconPath } from "../helpers/status.js";
 import { renderWindowCaptionButtons } from "../window_controls.js";
 import { openRemoteFilesFromShell } from "../room/shell_links.js";
@@ -68,7 +71,44 @@ function renderListToggleBtn(t) {
   });
 }
 
-function renderHeaderActions(view, t, shell, allShells, { linksOpen, isArmed, peekDisabled, canOpenRemote }) {
+// Resolves the shell's open Herdr Space at click time from the render-frame snapshots
+// (no extra FFI reads during render).
+function openShellNewAgentMenu(shell, snapshot) {
+  if (checking()) return;
+  const spaceId = String(shell.spaceId || "").trim();
+  const entry = spaceId
+    ? resolveSpaceEntry(buildSpaceEntryIndex(snapshot), spaceId, shell.isLocal ? "" : shell.machine)
+    : null;
+  if (entry && openSpaceMenu(entry)) return;
+  const spec = MANAGED_OVERLAY_SPECS["spawn-agent"];
+  openOverlay({
+    mod: "team",
+    kind: "dialog",
+    width: spec.width,
+    height: spec.height,
+    props: {
+      role: "overlay",
+      overlayKind: "spawn-agent",
+      machine: shell.isLocal ? "local" : (shell.machine || "local"),
+      ...(shell.cwd ? { repo: shell.cwd } : {}),
+    },
+  });
+}
+
+function renderNewAgentBtn(t, shell, snapshot) {
+  const spaced = Boolean(String(shell.spaceId || "").trim());
+  return btn(t, "shells-hdr-new-agent", "+ Agent", {
+    h: 26,
+    px: 8,
+    stopMouseDown: true,
+    tooltip: spaced
+      ? "Start an agent or shell in this shell's Herdr Space (Quick tab or Managed Flock)"
+      : `Spawn a Flock agent on ${shell.machine || "local"} in ${shell.cwd || "this shell's folder"}`,
+    onClick: () => openShellNewAgentMenu(shell, snapshot),
+  });
+}
+
+function renderHeaderActions(view, t, shell, allShells, { linksOpen, isArmed, peekDisabled, canOpenRemote, snapshot }) {
   const linksTip = peekDisabled
     ? `Machine "${shell.machine}" is offline`
     : (linksOpen
@@ -85,6 +125,7 @@ function renderHeaderActions(view, t, shell, allShells, { linksOpen, isArmed, pe
     .flex_none()
     .gap(6)
     .items_center()
+    .child(renderNewAgentBtn(t, shell, snapshot))
     .child(
       btn(t, "shells-hdr-links", linksOpen ? "Hide links" : "Links", {
         active: linksOpen,
@@ -145,6 +186,13 @@ export function renderShellsHeader(view, _cx, t, state) {
   const allTerms = terminals() || [];
   const connectedMachines = machines();
   const fleetIndexes = resolveFleetIndexes(view, state, agents() || [], allTerms, focused());
+  const snapshot = {
+    spacesList: fleetIndexes.spacesList,
+    allTerminals: allTerms,
+    panesList: fleetIndexes.panesList,
+    connectedMachines,
+    cards: fleetIndexes.cards,
+  };
   const shellData = collectRoomShells(null, state, allTerms, connectedMachines, {
     agentCards: fleetIndexes.cards,
     fleetIndexes,
@@ -231,6 +279,6 @@ export function renderShellsHeader(view, _cx, t, state) {
         .child(div().flex_none().text_size(10.5).text_color(t.dim).child(shell.address))
         .when(Boolean(shell.cwd), (el) => el.child(renderHeaderCwd(t, shell, canOpenRemote))),
     )
-    .child(renderHeaderActions(view, t, shell, visibleShellOrder({ ...shellData, state }, view), { linksOpen, isArmed, peekDisabled, canOpenRemote }))
+    .child(renderHeaderActions(view, t, shell, visibleShellOrder({ ...shellData, state }, view), { linksOpen, isArmed, peekDisabled, canOpenRemote, snapshot }))
     .when(Boolean(captionBtns), (el) => el.child(captionBtns));
 }

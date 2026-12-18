@@ -1,5 +1,5 @@
 {
-  "version": "0.4.6",
+  "version": "0.5.0",
   "hub_api_version": 1,
   "place": "none",
   "focusable": true,
@@ -213,6 +213,12 @@
       "command": "team.group-by-space",
       "group": "Team",
       "words": "group space sidebar spaces organize"
+    },
+    {
+      "title": "Team: Spaces Quick-Launcher",
+      "command": "team.spaces-launcher",
+      "group": "Team",
+      "words": "spaces launcher quick tab shell agent resume open space herdr"
     },
     {
       "title": "Team: Sort Herdr Spaces (A-Z)",

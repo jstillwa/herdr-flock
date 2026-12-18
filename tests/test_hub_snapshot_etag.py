@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
+from herdr_team.hub import _roster_watch
+from herdr_team.hub._roster_watch import RosterWatcher
 from herdr_team.hub_server import (
     HubStore,
     create_app,
@@ -772,6 +776,41 @@ def test_snapshot_bounds_questions_and_summarizes_agent_state(tmp_path: Path) ->
         assert full_coder["memory_md"] == big_memory
 
 
+class _PipeBackedInotifyLibc:
+    """Minimal fake libc driving RosterWatcher's real inotify path when the host denies inotify_init1."""
+
+    def __init__(self) -> None:
+        self.read_fd: int | None = None
+        self.write_fd: int | None = None
+        self.watches: dict[int, bytes] = {}
+        self._next_wd = 0
+
+    def inotify_init1(self, flags: int) -> int:
+        del flags
+        self.read_fd, self.write_fd = os.pipe()
+        os.set_blocking(self.read_fd, False)
+        return self.read_fd
+
+    def inotify_add_watch(self, fd: int, path: bytes, mask: int) -> int:
+        del fd, mask
+        self._next_wd += 1
+        self.watches[self._next_wd] = path
+        return self._next_wd
+
+    def inotify_rm_watch(self, fd: int, wd: int) -> int:
+        del fd
+        self.watches.pop(wd, None)
+        return 0
+
+
+def _host_roster_watcher_backend(watch_dir: Path) -> str:
+    probe = RosterWatcher((watch_dir,))
+    try:
+        return probe._backend
+    finally:
+        probe.close()
+
+
 def test_snapshot_304_path_does_no_file_stats(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -790,6 +829,15 @@ def test_snapshot_304_path_does_no_file_stats(
             encoding="utf-8",
         )
 
+    # When the host denies inotify_init1 (for example EMFILE once fs.inotify.max_user_instances is
+    # saturated), RosterWatcher degrades to stat-polling. Drive its real inotify path through a
+    # pipe-backed fake libc so this O(1) 304 contract is still exercised instead of skipped.
+    fake_libc: _PipeBackedInotifyLibc | None = None
+    if _host_roster_watcher_backend(agents_dir) == "fallback":
+        fake_libc = _PipeBackedInotifyLibc()
+        monkeypatch.setattr(_roster_watch, "_load_inotify_libc", lambda: fake_libc)
+        monkeypatch.setattr(_roster_watch, "sys", SimpleNamespace(platform="linux"))
+
     app = create_app(
         db_path=tmp_path / "stat_304.db",
         hub_token=HUB_TOKEN,
@@ -798,6 +846,22 @@ def test_snapshot_304_path_does_no_file_stats(
         teams_dir=teams_dir,
         start_scheduler=False,
     )
+    watcher = app.state.ctx._roster_watcher
+    assert watcher is not None
+    assert watcher._backend != "fallback"
+    if fake_libc is not None:
+        assert watcher._backend == "inotify"
+    try:
+        _assert_snapshot_304_does_no_file_stats(app, monkeypatch)
+        if fake_libc is not None:
+            assert set(fake_libc.watches.values()) >= {os.fsencode(agents_dir), os.fsencode(teams_dir)}
+    finally:
+        watcher.close()
+        if fake_libc is not None and fake_libc.write_fd is not None:
+            os.close(fake_libc.write_fd)
+
+
+def _assert_snapshot_304_does_no_file_stats(app: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     with _asgi_client(app) as client:
         r0 = client.get("/snapshot", headers=_auth_headers())
         assert r0.status_code == 200

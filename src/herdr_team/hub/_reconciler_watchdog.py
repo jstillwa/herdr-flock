@@ -301,7 +301,7 @@ def _evaluate_working_watchdog(
     def _get_raw_tail() -> str:
         nonlocal raw_tail
         if raw_tail is None:
-            raw_tail = _capture_raw_screen_tail(readable_addr, tick.hc_reader, lines=60)
+            raw_tail = _capture_raw_screen_tail(readable_addr, tick.hc_reader, lines=60, hc_runner=tick.hc_runner)
         return raw_tail
 
     def _get_tail() -> str:
@@ -623,7 +623,7 @@ def _build_policy_claim(
     terminal = str(term_display or run.get("terminal") or "unknown")
     bead_label = f"bead {bead_id}" if bead_id else "ad-hoc run"
     readable_addr = _hub_readable_addr(run, term_display, tick.hub_machine, identity_ctx=tick.identity_ctx)
-    tail = _capture_screen_tail(readable_addr, tick.hc_reader)
+    tail = _capture_screen_tail(readable_addr, tick.hc_reader, hc_runner=tick.hc_runner)
     detail_suffix = _format_detail_suffix(tail, report_msg, include_report=bool(policy["include_report"]))
 
     body = policy["template"].format(

@@ -664,6 +664,12 @@ export function resetHerdrTestEnv(overrides = {}) {
     },
     hcImpl: async () => ({ code: 0, stdout: "", stderr: "" }),
     execImpl: async () => ({ code: 0, stdout: "", stderr: "" }),
+    // herdr.knownAgents(opts) test boundary (items mirror api/herdr.d.ts:
+    // { key, name, icon, tint, tile, color, shell, agent, run, installed }).
+    knownAgents: [],
+    knownAgentsByMachine: {},
+    knownAgentsImpl: null,
+    knownAgentsCalls: [],
     netConnectImpl: null,
     pickFolderCalls: [],
     pickFolderResult: null,
@@ -696,9 +702,26 @@ export function resetHerdrTestEnv(overrides = {}) {
     },
     ...overrides,
   };
+  // `omitKnownAgents = true` simulates an older herdr-app without the knownAgents
+  // API: the live `knownAgents` export of the herdr mock becomes `undefined`.
+  let omitKnownAgents = Boolean(overrides.omitKnownAgents);
+  Object.defineProperty(env, "omitKnownAgents", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return omitKnownAgents;
+    },
+    set(next) {
+      omitKnownAgents = Boolean(next);
+      if (globalThis.__HERDR_TEST_ENV__ === env) {
+        globalThis.__HERDR_SYNC_KNOWN_AGENTS__?.();
+      }
+    },
+  });
   validateMachines(env.machines);
   validateWindow(env.window);
   globalThis.__HERDR_TEST_ENV__ = env;
+  globalThis.__HERDR_SYNC_KNOWN_AGENTS__?.();
   return env;
 }
 
@@ -801,6 +824,20 @@ const VIRTUAL_MODULES = {
     export function watchFolder(path) {
       return env().watchFolderImpl(path);
     }
+    async function knownAgentsImpl(opts) {
+      const e = env();
+      e.knownAgentsCalls.push(opts || {});
+      if (typeof e.knownAgentsImpl === "function") return await e.knownAgentsImpl(opts);
+      const on = opts?.on ?? "";
+      return e.knownAgentsByMachine?.[on] ?? e.knownAgents ?? [];
+    }
+    export let knownAgents = knownAgentsImpl;
+    function syncKnownAgents() {
+      const e = env();
+      knownAgents = e && e.omitKnownAgents ? undefined : knownAgentsImpl;
+    }
+    globalThis.__HERDR_SYNC_KNOWN_AGENTS__ = syncKnownAgents;
+    syncKnownAgents();
   `,
   "herdr-mock://net": `
     const env = () => globalThis.__HERDR_TEST_ENV__;

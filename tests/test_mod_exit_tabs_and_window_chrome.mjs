@@ -993,7 +993,8 @@ test("Deliverable 2B: Room shell tab switching preserves owning agent context ac
     assert.ok(agFocusIdx > agSelectIdx);
     env.focused = { address: "t1", agent: "t1", terminal: "t1" };
 
-    // 4. Clicking #room-tab-new-shell spawns local space.new without leaving Room, then focuses new shell on 120ms tick
+    // 4. Clicking #room-tab-new-shell spawns tab.new in the agent's explicit Herdr Space (INV-1) without leaving Room,
+    // then focuses new shell on 120ms tick
     const hdrTreeOnAgent = renderWithGuard(env, () =>
       roomMod.renderRoomHeader(hdrView, env.createCx(), env.theme, state),
     );
@@ -1008,8 +1009,8 @@ test("Deliverable 2B: Room shell tab switching preserves owning agent context ac
       "+ Shell in Room must not jump to shells-stage",
     );
     assert.deepEqual(
-      env.runCalls.find((c) => c.cmd === "space.new")?.args,
-      { machine: "", folder: "/workspace/.herdr/worktrees/run-1", focus: false },
+      env.runCalls.find((c) => c.cmd === "tab.new")?.args,
+      { space: "sp-agent-1", folder: "/workspace/.herdr/worktrees/run-1", focus: false },
     );
 
     env.spaces.push({

@@ -94,6 +94,11 @@ import {
   mountUpgradeOverlay,
   renderUpgradeOverlay,
 } from "./upgrade.js";
+import {
+  initSpaceMenuOverlayState,
+  mountSpaceMenuOverlay,
+  renderSpaceMenuOverlay,
+} from "./space_menu.js";
 
 const OVERLAY_REGISTRY = {
   "create-temp": {
@@ -219,6 +224,11 @@ const OVERLAY_REGISTRY = {
     init: initUpgradeOverlayState,
     onMount: mountUpgradeOverlay,
     render: renderUpgradeOverlay,
+  },
+  "space-menu": {
+    init: initSpaceMenuOverlayState,
+    onMount: mountSpaceMenuOverlay,
+    render: renderSpaceMenuOverlay,
   },
 };
 

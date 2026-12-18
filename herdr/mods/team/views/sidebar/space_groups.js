@@ -3,20 +3,25 @@
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { checking, machines, notify, run, shared, setShared, spaces } from "herdr";
-import { SHARED_KEYS } from "../../constants.js";
+import { SENTINELS, SHARED_KEYS } from "../../constants.js";
 import { compareAgentCards } from "../helpers.js";
 import { sidebarStatusBucket } from "./filter_helpers.js";
+import {
+  buildSpaceEntryIndex,
+  cleanStr,
+  folderBaseName,
+  resolveCardSpaceEntry,
+  sanitizeSpaceGroupId,
+  spaceEntryMatchesQuery,
+  spaceStatusColor,
+  spaceTabWord,
+} from "../helpers/space_index.js";
+import { resumeSpace } from "../helpers/place_launch.js";
+import { openSpaceMenu } from "../overlays/space_menu.js";
+
+export { sanitizeSpaceGroupId };
 
 export const UNSPACED_GROUP_KEY = "__no_space__";
-
-export function sanitizeSpaceGroupId(raw) {
-  const clean = String(raw ?? "")
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return clean || "space";
-}
 
 export function isGroupBySpaceEnabled() {
   return Boolean(shared(SHARED_KEYS.SIDEBAR_GROUP_BY_SPACE));
@@ -46,106 +51,38 @@ export function toggleCollapsedSpace(spaceKey, evCx = null) {
   return nowCollapsed;
 }
 
-function inferMachineFromId(rawId) {
-  const clean = String(rawId || "").trim();
-  const slash = clean.indexOf("/");
-  if (slash <= 0) return "";
-  return clean.slice(0, slash);
+const UNSPACED_GROUP_INFO = Object.freeze({
+  key: UNSPACED_GROUP_KEY,
+  name: "No space",
+  machine: "",
+  isRemote: false,
+  order: Number.MAX_SAFE_INTEGER,
+  space: null,
+});
+
+// Group info for a resolved SpaceEntry; an unnamed, folderless space is named by its full id.
+function spaceInfoFromEntry(entry, spacesList) {
+  if (!entry) return UNSPACED_GROUP_INFO;
+  const sp = Array.isArray(spacesList) ? spacesList[entry.order] || null : null;
+  const name = cleanStr(sp?.name) || folderBaseName(entry.folder) || entry.id;
+  return { key: entry.id, name, machine: entry.machine, isRemote: entry.isRemote, order: entry.order, space: sp };
 }
 
-function buildSpaceLookup(spacesList) {
-  if (spacesList && spacesList.__isSpaceLookup) return spacesList;
-  const byId = new Map();
-  const byBare = new Map();
-  const list = Array.isArray(spacesList) ? spacesList : [];
-  for (let i = 0; i < list.length; i += 1) {
-    const sp = list[i];
-    if (!sp || !sp.id) continue;
-    const id = String(sp.id).trim();
-    if (!id) continue;
-    const inferred = inferMachineFromId(id);
-    const machine = String(sp.machine || inferred || "local").trim() || "local";
-    const entry = { space: sp, order: i, machine };
-    byId.set(id, entry);
-    const slash = id.indexOf("/");
-    const bare = slash > 0 ? id.slice(slash + 1) : id;
-    if (!byBare.has(bare)) byBare.set(bare, []);
-    byBare.get(bare).push(entry);
-  }
-  return { __isSpaceLookup: true, byId, byBare };
+// Machine-scoped card -> space resolution shared with the Spaces launcher and space-menu.
+export function resolveCardSpaceInfo(card, spacesList, spaceEntryIndex = null) {
+  const index = spaceEntryIndex?.byId instanceof Map ? spaceEntryIndex : buildSpaceEntryIndex({ spacesList });
+  return spaceInfoFromEntry(resolveCardSpaceEntry(card, index), spacesList);
 }
 
-function matchSpaceCandidate(rawCand, cardMachine, lookup) {
-  const cand = String(rawCand || "").trim();
-  if (!cand) return null;
-  const exact = lookup.byId.get(cand);
-  if (exact) return exact;
-
-  if (!cand.includes("/") && cardMachine && cardMachine !== "local") {
-    const qualified = lookup.byId.get(`${cardMachine}/${cand}`);
-    if (qualified) return qualified;
-  }
-  if (cand.startsWith("local/")) {
-    const bareLocal = lookup.byId.get(cand.slice(6));
-    if (bareLocal && bareLocal.machine === "local") return bareLocal;
-  }
-
-  const slash = cand.indexOf("/");
-  const candMach = slash > 0 ? cand.slice(0, slash) : cardMachine;
-  const bare = slash > 0 ? cand.slice(slash + 1) : cand;
-  const bareHits = lookup.byBare.get(bare) || [];
-  for (const entry of bareHits) {
-    if (entry.machine === candMach) return entry;
-  }
-  return null;
-}
-
-export function resolveCardSpaceInfo(card, spacesList) {
-  const lookup = buildSpaceLookup(spacesList);
-  const cardMachine = String(
-    card?.machine || card?.herdrTarget?.machine || inferMachineFromId(card?.address) || "local",
-  ).trim() || "local";
-
-  const candidates = [
-    card?.herdrTarget?.spaceId,
-    card?.spaceKey,
-    card?.labels?.["herdr.space"],
-  ];
-
-  let matched = null;
-  for (const cand of candidates) {
-    matched = matchSpaceCandidate(cand, cardMachine, lookup);
-    if (matched) break;
-  }
-
-  if (!matched) {
-    return {
-      key: UNSPACED_GROUP_KEY,
-      name: "No space",
-      machine: "",
-      isRemote: false,
-      order: Number.MAX_SAFE_INTEGER,
-      space: null,
-    };
-  }
-
-  const sp = matched.space;
-  const id = String(sp.id);
-  const folderBase = sp.folder ? String(sp.folder).split(/[\\/]/).filter(Boolean).pop() : "";
-  const name = String(sp.name || "").trim() || folderBase || id;
-  const inferred = inferMachineFromId(id);
-  const spaceMachineRaw = String(sp.machine || inferred || "").trim();
-  const machine = String(sp.machine || inferred || card?.machine || "local").trim() || "local";
-  const isRemote = Boolean(spaceMachineRaw && spaceMachineRaw !== "local");
-
-  return {
-    key: id,
-    name,
-    machine,
-    isRemote,
-    order: matched.order,
-    space: sp,
-  };
+// Reuses the frame's buildSpaceEntryIndex card -> space resolution so space groups and
+// `Other open spaces` occupancy can never disagree.
+function resolveIndexedCardSpaceInfo(card, spaceEntryIndex) {
+  const byCard = spaceEntryIndex.spaceIdByCard;
+  const entry = byCard instanceof Map && byCard.has(card)
+    ? (spaceEntryIndex.byId.get(byCard.get(card)) || null)
+    : resolveCardSpaceEntry(card, spaceEntryIndex);
+  if (!entry) return UNSPACED_GROUP_INFO;
+  return { key: entry.id, name: entry.name, machine: entry.machine, isRemote: entry.isRemote, order: entry.order, space: null };
 }
 
 function partitionTreeBlocks(visibleRows) {
@@ -169,15 +106,18 @@ function groupUrgencyTier(group) {
   return 0;
 }
 
-export function groupSidebarRowsBySpace(visibleRows, spacesList, { attentionFirst = false, t = {} } = {}) {
+export function groupSidebarRowsBySpace(visibleRows, spacesList, { attentionFirst = false, t = {}, spaceEntryIndex = null } = {}) {
   const rows = Array.isArray(visibleRows) ? visibleRows : [];
   if (rows.length === 0) return [];
-  const lookup = buildSpaceLookup(spacesList);
+  const indexed = spaceEntryIndex?.byId instanceof Map;
+  const listIndex = indexed ? null : buildSpaceEntryIndex({ spacesList });
   const blocks = partitionTreeBlocks(rows);
   const byKey = new Map();
 
   for (const block of blocks) {
-    const info = resolveCardSpaceInfo(block.leadRow.card, lookup);
+    const info = indexed
+      ? resolveIndexedCardSpaceInfo(block.leadRow.card, spaceEntryIndex)
+      : resolveCardSpaceInfo(block.leadRow.card, spacesList, listIndex);
     let grp = byKey.get(info.key);
     if (!grp) {
       grp = {
@@ -284,14 +224,14 @@ function computeSpaceActivityTierMap(spacesList, cards = []) {
     }
   }
   if (Array.isArray(cards) && cards.length > 0) {
-    const lookup = buildSpaceLookup(spacesList);
+    const index = buildSpaceEntryIndex({ spacesList });
     for (const card of cards) {
       if (!card) continue;
-      const info = resolveCardSpaceInfo(card, lookup);
-      if (!info || info.key === UNSPACED_GROUP_KEY) continue;
+      const entry = resolveCardSpaceEntry(card, index);
+      if (!entry) continue;
       const bucket = sidebarStatusBucket(card);
-      if (bucket === "attention" || Boolean(card.isOrphanedLead)) raise(info.key, 2);
-      else if (bucket === "working") raise(info.key, 1);
+      if (bucket === "attention" || Boolean(card.isOrphanedLead)) raise(entry.id, 2);
+      else if (bucket === "working") raise(entry.id, 1);
     }
   }
   return tierById;
@@ -390,8 +330,8 @@ export function renderSortSpacesButton(t) {
     .child("A-Z");
 }
 
-export function renderSpaceGroupHeader(t, group, { collapsed = false, multiMachine = false } = {}) {
-  const safeId = sanitizeSpaceGroupId(group.key);
+export function renderSpaceGroupHeader(t, group, { collapsed = false, multiMachine = false, spaceEntry = null } = {}) {
+  const safeId = spaceEntry?.safeId || sanitizeSpaceGroupId(group.key);
   const urgentCollapsed = Boolean(collapsed && group.attentionCount > 0);
   const countColor = group.attentionCount > 0
     ? t.blocked
@@ -412,7 +352,7 @@ export function renderSpaceGroupHeader(t, group, { collapsed = false, multiMachi
   const actionText = collapsed ? "Click to expand space group" : "Click to collapse space group";
   const tipText = group.key === UNSPACED_GROUP_KEY
     ? `Agents without a Herdr Space: ${countWord}${statusSuffix}. ${actionText}.`
-    : `Herdr Space "${group.name}"${hostSuffix}: ${countWord}${statusSuffix}. ${actionText}.`;
+    : `Herdr Space "${group.name}"${hostSuffix}: ${countWord}${statusSuffix}. ${actionText}; right-click for space actions.`;
 
   return h_flex()
     .id(`team-space-group-${safeId}`)
@@ -431,6 +371,11 @@ export function renderSpaceGroupHeader(t, group, { collapsed = false, multiMachi
     .tooltip(tipText)
     .on_click((_e, evCx) => {
       toggleCollapsedSpace(group.key, evCx);
+    })
+    .on_mouse_down("right", (_e, evCx) => {
+      evCx?.stop_propagation?.();
+      if (checking() || group.key === UNSPACED_GROUP_KEY || !spaceEntry) return;
+      openSpaceMenu(spaceEntry);
     })
     .child(
       div()
@@ -494,4 +439,148 @@ export function renderSpaceGroupHeader(t, group, { collapsed = false, multiMachi
         .text_color(countColor)
         .child(String(group.cardCount)),
     );
+}
+
+const DEFAULT_OTHER_SPACES_LIMIT = 15;
+
+// Open spaces with no live agent card, from UNFILTERED fleet occupancy (sidebar filters ignored).
+function collectOtherOpenSpaces(spaceEntryIndex, { machineFilter = SENTINELS.FILTER_ALL } = {}) {
+  const entries = Array.isArray(spaceEntryIndex?.entries) ? spaceEntryIndex.entries : [];
+  const occupied = spaceEntryIndex?.spacesWithAgents instanceof Set ? spaceEntryIndex.spacesWithAgents : new Set();
+  const machine = machineFilter && machineFilter !== SENTINELS.FILTER_ALL ? String(machineFilter) : "";
+  return entries.filter((e) => !occupied.has(e.id) && (!machine || e.machine === machine));
+}
+
+function setOtherSpacesPage(view, page, evCx) {
+  if (view) view.otherSpacesPage = Math.max(0, page);
+  evCx?.notify?.();
+}
+
+// Compact 4-node row (status as a left border) to keep the expanded window inside the sidebar node budget.
+function renderOtherSpaceRow(view, t, entry, { multiMachine, state }) {
+  const rowId = `team-other-space-row-${entry.safeId}`;
+  const spaceName = entry.name || entry.id;
+  const statusColor = spaceStatusColor(t, entry, t.muted);
+  const tabWord = spaceTabWord(entry);
+  const metaText = multiMachine && entry.isRemote ? `${entry.machine} - ${tabWord}` : tabWord;
+  const openMenu = (evCx) => {
+    evCx?.stop_propagation?.();
+    if (checking()) return;
+    openSpaceMenu(entry);
+  };
+  return h_flex()
+    .id(rowId)
+    .flex_none()
+    .h(22)
+    .px(7)
+    .gap(5)
+    .items_center()
+    .rounded(5)
+    .border_l(2)
+    .border_color(statusColor)
+    .cursor_pointer()
+    .hover((s) => s.bg(t.hover))
+    .tooltip(`Resume the active tab of Herdr Space ${spaceName}; right-click or + for space actions`)
+    .on_click((_e, evCx) => {
+      if (checking()) return;
+      resumeSpace(view, evCx, entry, state);
+    })
+    .on_mouse_down("right", (_e, evCx) => openMenu(evCx))
+    .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.foreground).child(spaceName))
+    .child(div().flex_none().max_w(110).truncate().text_size(9.5).text_color(t.dim).child(metaText))
+    .child(
+      div()
+        .id(`${rowId}-plus`)
+        .flex_none()
+        .px(5)
+        .rounded(4)
+        .text_size(11)
+        .font_semibold()
+        .text_color(t.muted)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.raised).text_color(t.foreground))
+        .tooltip(`Open shell, agent, or Managed Flock actions for ${spaceName}`)
+        .on_mouse_down("left", (_e, evCx) => evCx?.stop_propagation?.())
+        .on_click((_e, evCx) => openMenu(evCx))
+        .child("+"),
+    );
+}
+
+function renderOtherSpacesPager(view, t, page, pageCount, total) {
+  const start = page * DEFAULT_OTHER_SPACES_LIMIT;
+  const end = Math.min(total, start + DEFAULT_OTHER_SPACES_LIMIT);
+  const pagerBtn = (id, label, enabled, tooltip, nextPage) =>
+    div()
+      .id(id)
+      .flex_none()
+      .px(6)
+      .rounded(4)
+      .text_size(9.5)
+      .text_color(enabled ? t.foreground : t.dim)
+      .tooltip(tooltip)
+      .when(!enabled, (el) => el.opacity(0.45))
+      .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, evCx) => setOtherSpacesPage(view, nextPage, evCx)))
+      .child(label);
+  return h_flex()
+    .id("team-other-spaces-pager")
+    .flex_none()
+    .px(7)
+    .gap(8)
+    .items_center()
+    .text_size(9.5)
+    .text_color(t.dim)
+    .child(pagerBtn("team-other-spaces-prev", "Prev", page > 0, "Show the previous 15 open spaces", page - 1))
+    .child(`${start + 1}-${end} of ${total}`)
+    .child(pagerBtn("team-other-spaces-next", "Next", page < pageCount - 1, "Show the next 15 open spaces", page + 1));
+}
+
+// Collapsed `Other open spaces (N)` footer with a non-cumulative 15-row window when expanded
+// (or when the sidebar search matches agent-free spaces).
+export function renderOtherOpenSpacesSection(view, t, { spaceEntryIndex, machineFilter, query = "", multiMachine = false, state = null }) {
+  const all = collectOtherOpenSpaces(spaceEntryIndex, { machineFilter });
+  if (all.length === 0) return [];
+  const cleanQuery = String(query || "").trim();
+  const list = cleanQuery ? all.filter((e) => spaceEntryMatchesQuery(e, cleanQuery)) : all;
+  const expanded = Boolean(shared(SHARED_KEYS.OTHER_SPACES_EXPANDED));
+  const showRows = list.length > 0 && (expanded || Boolean(cleanQuery));
+  const out = [
+    h_flex()
+      .id("team-other-open-spaces-toggle")
+      .flex_none()
+      .mt(5)
+      .px(7)
+      .py(3)
+      .gap(5)
+      .items_center()
+      .rounded(5)
+      .border_1()
+      .border_color(t.border)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip(expanded
+        ? "Hide open Herdr Spaces that have no live agents"
+        : "Show open Herdr Spaces that have no live agents (shell-only or empty)")
+      .on_click((_e, evCx) => {
+        if (checking()) return;
+        setShared(SHARED_KEYS.OTHER_SPACES_EXPANDED, !expanded);
+        setOtherSpacesPage(view, 0, evCx);
+      })
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_size(10.5)
+          .font_semibold()
+          .text_color(t.muted)
+          .child(`${showRows ? "v" : ">"}  Other open spaces (${all.length})`),
+      ),
+  ];
+  if (!showRows) return out;
+  const pageCount = Math.max(1, Math.ceil(list.length / DEFAULT_OTHER_SPACES_LIMIT));
+  const page = Math.min(Math.max(0, Number(view?.otherSpacesPage) || 0), pageCount - 1);
+  const windowRows = list.slice(page * DEFAULT_OTHER_SPACES_LIMIT, (page + 1) * DEFAULT_OTHER_SPACES_LIMIT);
+  for (const entry of windowRows) out.push(renderOtherSpaceRow(view, t, entry, { multiMachine, state }));
+  if (pageCount > 1) out.push(renderOtherSpacesPager(view, t, page, pageCount, list.length));
+  return out;
 }

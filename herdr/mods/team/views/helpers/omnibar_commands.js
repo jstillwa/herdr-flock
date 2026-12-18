@@ -27,6 +27,13 @@ import {
   upsertSavedView,
 } from "./saved_views.js";
 import { clearGlobalEscalationSnooze, setGlobalEscalationSnooze } from "./escalation.js";
+import {
+  buildSpaceResumeSuggestions,
+  buildTabSuggestions,
+  createPlaceContext,
+  executeOmnibarPlaceAction,
+  parseTabVerb,
+} from "./omnibar_places.js";
 
 const BUILTIN_VIEWS = [
   { id: "room", label: "Room", desc: "Focused live terminal, composer, and drawer" },
@@ -90,6 +97,8 @@ export function parseOmnibarQuery(raw) {
   ) {
     return { verb: cmd, rest, raw: cleaned };
   }
+
+  if (cmd === "tab") return parseTabVerb(rest, cleaned);
 
   if (cmd === "spawn") {
     const sm = rest.match(/^(\S+)(?:\s+(?:on\s+)?(\S+))?/i);
@@ -263,6 +272,14 @@ function buildFuzzySuggestions(q, { cards, beads, viewsList }) {
       action: { type: "fill", text: "spawn " },
     },
     {
+      id: "omni-cmd-tab-tpl",
+      badge: "CMD",
+      title: "tab [shell|agent] <space>",
+      subtitle: "Open a Quick tab (unmanaged) in an open Herdr Space (Tab to complete)",
+      fillText: "tab ",
+      action: { type: "fill", text: "tab " },
+    },
+    {
       id: "omni-cmd-esc",
       badge: "RULES",
       title: "Escalation Rules & Quiet Hours",
@@ -312,7 +329,7 @@ function buildFuzzySuggestions(q, { cards, beads, viewsList }) {
 
 export function buildOmnibarSuggestions(rawQuery, state, {
   liveAgents = [], allTerminals = [], focusedInfo = null,
-  connectedMachines = [], savedViews = null, fleetIndexes = null,
+  connectedMachines = [], savedViews = null, fleetIndexes = null, view = null,
 } = {}) {
   const parsed = parseOmnibarQuery(rawQuery);
   const rawCards = Array.isArray(fleetIndexes?.cards) ? fleetIndexes.cards : collectAgentCards(state, liveAgents, allTerminals, focusedInfo);
@@ -463,32 +480,37 @@ export function buildOmnibarSuggestions(rawQuery, state, {
     return items;
   }
 
-  if (parsed.verb === "snooze" || parsed.verb === "wake") {
-    if (parsed.verb === "wake") {
-      return [{
-        id: "omni-wake",
-        kind: "wake",
-        badge: "ALERT",
-        title: "Wake escalation alerts",
-        subtitle: "Clear global escalation snooze immediately",
-        fillText: "wake",
-        action: { type: "wake" },
-      }];
-    }
-    const mins = Number.parseInt(parsed.rest || "15", 10);
-    const effMins = Number.isFinite(mins) && mins >= 1 ? Math.min(1440, mins) : 15;
+  if (parsed.verb === "snooze" || parsed.verb === "wake") return buildSnoozeSuggestions(parsed);
+
+  const placeCtx = createPlaceContext({ fleetIndexes, allTerminals, connectedMachines, cards: rawCards, view });
+  if (parsed.verb === "tab") return buildTabSuggestions(parsed, placeCtx);
+  const q = parsed.raw.toLowerCase();
+  return [...buildFuzzySuggestions(q, { cards, beads, viewsList }), ...buildSpaceResumeSuggestions(q, placeCtx)];
+}
+
+function buildSnoozeSuggestions(parsed) {
+  if (parsed.verb === "wake") {
     return [{
-      id: `omni-snooze-${effMins}`,
-      kind: "snooze",
-      badge: "SNOOZE",
-      title: `Snooze escalation alerts for ${effMins}m`,
-      subtitle: "Pause sound, toast, and webhook escalations globally",
-      fillText: `snooze ${effMins}`,
-      action: { type: "snooze", minutes: effMins },
+      id: "omni-wake",
+      kind: "wake",
+      badge: "ALERT",
+      title: "Wake escalation alerts",
+      subtitle: "Clear global escalation snooze immediately",
+      fillText: "wake",
+      action: { type: "wake" },
     }];
   }
-
-  return buildFuzzySuggestions(parsed.raw.toLowerCase(), { cards, beads, viewsList });
+  const mins = Number.parseInt(parsed.rest || "15", 10);
+  const effMins = Number.isFinite(mins) && mins >= 1 ? Math.min(1440, mins) : 15;
+  return [{
+    id: `omni-snooze-${effMins}`,
+    kind: "snooze",
+    badge: "SNOOZE",
+    title: `Snooze escalation alerts for ${effMins}m`,
+    subtitle: "Pause sound, toast, and webhook escalations globally",
+    fillText: `snooze ${effMins}`,
+    action: { type: "snooze", minutes: effMins },
+  }];
 }
 
 function executeOmnibarViewAction(view, cx, act) {
@@ -504,6 +526,56 @@ function executeOmnibarViewAction(view, cx, act) {
     setShared(SHARED_KEYS.VIEW, act.viewId);
     run("layout.select", { stack: "team-stage", child: "panel-stage" });
   }
+}
+
+function executeOmnibarSend(view, cx, ov, act, overlayId) {
+  if (ov.busy) return;
+  const tgt = act.target || {};
+  const addr = String(tgt.canonicalAddress || tgt.address || "").trim();
+  const msg = String(act.message || "").trim();
+  if (!addr || !msg) return;
+  ov.busy = true;
+  ov.error = "";
+  cx?.notify?.();
+  let closed = false;
+  cx.spawn(async (asyncCx) => {
+    try {
+      const args = [
+        "send",
+        tgt.address || addr,
+        msg,
+        "--mode",
+        act.mode === "steer" ? "steer" : "send",
+        "--kind",
+        "note",
+        "--from",
+        "human",
+        "--json",
+      ];
+      if (tgt.beadId) args.push("--bead", String(tgt.beadId));
+      if (tgt.project) args.push("--project", String(tgt.project));
+      const res = await view.client.runTeamCli(args);
+      if (!res?.ok) {
+        ov.error = res?.error || "team send failed";
+        return;
+      }
+      notify({
+        title: res?.data?.queued ? `Queued for ${tgt.displayName || addr}` : `Sent to ${tgt.displayName || addr}`,
+        body: truncateText(msg, 80),
+        level: "success",
+      });
+      view.bumpRefresh();
+      if (overlayId) {
+        closed = true;
+        closeOverlay(overlayId);
+      }
+    } catch (e) {
+      ov.error = String(e?.message || e);
+    } finally {
+      ov.busy = false; bumpDataVersion();
+      if (!closed) asyncCx.notify();
+    }
+  });
 }
 
 export function executeOmnibarAction(view, cx, item, { overlayId = "", state: explicitState = null } = {}) {
@@ -524,55 +596,11 @@ export function executeOmnibarAction(view, cx, item, { overlayId = "", state: ex
   }
 
   if (act.type === "send") {
-    if (ov.busy) return;
-    const tgt = act.target || {};
-    const addr = String(tgt.canonicalAddress || tgt.address || "").trim();
-    const msg = String(act.message || "").trim();
-    if (!addr || !msg) return;
-    ov.busy = true;
-    ov.error = "";
-    cx?.notify?.();
-    let closed = false;
-    cx.spawn(async (asyncCx) => {
-      try {
-        const args = [
-          "send",
-          tgt.address || addr,
-          msg,
-          "--mode",
-          act.mode === "steer" ? "steer" : "send",
-          "--kind",
-          "note",
-          "--from",
-          "human",
-          "--json",
-        ];
-        if (tgt.beadId) args.push("--bead", String(tgt.beadId));
-        if (tgt.project) args.push("--project", String(tgt.project));
-        const res = await view.client.runTeamCli(args);
-        if (!res?.ok) {
-          ov.error = res?.error || "team send failed";
-          return;
-        }
-        notify({
-          title: res?.data?.queued ? `Queued for ${tgt.displayName || addr}` : `Sent to ${tgt.displayName || addr}`,
-          body: truncateText(msg, 80),
-          level: "success",
-        });
-        view.bumpRefresh();
-        if (overlayId) {
-          closed = true;
-          closeOverlay(overlayId);
-        }
-      } catch (e) {
-        ov.error = String(e?.message || e);
-      } finally {
-        ov.busy = false; bumpDataVersion();
-        if (!closed) asyncCx.notify();
-      }
-    });
+    executeOmnibarSend(view, cx, ov, act, overlayId);
     return;
   }
+
+  if (executeOmnibarPlaceAction(view, cx, act, { overlayId, state: explicitState })) return;
 
   if (overlayId) closeOverlay(overlayId);
 

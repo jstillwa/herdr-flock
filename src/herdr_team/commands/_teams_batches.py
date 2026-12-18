@@ -75,6 +75,30 @@ def resolve_floor_member_machine(
     return on or (member.machine if member else None) or preset.default_machine
 
 
+def resolve_lead_launch_target(
+    eff_mode: str,
+    preset: TeamPreset,
+    on: str | None,
+    overrides: dict[str, dict[str, Any]],
+    bead_id: str | None,
+) -> tuple[bool, str | None]:
+    """Return `(spawns_lead, raw_on)` for the Lead that launch mode `eff_mode` spawns (single source for all modes)."""
+    if eff_mode == "fanout":
+        selected = [m for m in preset.members if m.auto_spawn] or list(preset.members)
+        lead_member = next((m for m in selected if preset.lead and m.agent == preset.lead), None)
+        if bead_id or lead_member is None:
+            return False, None
+        base_on = on or lead_member.machine or preset.default_machine
+    elif eff_mode == "team":
+        lead_slug = resolve_lead_slug(preset)
+        member = next((m for m in preset.members if m.agent == lead_slug), None)
+        return True, resolve_floor_member_machine(overrides.get(lead_slug), on=on, member=member, preset=preset)
+    else:
+        base_on = on or preset.default_machine
+    ov_machine = (overrides.get(resolve_lead_slug(preset)) or {}).get("machine")
+    return True, (ov_machine if ov_machine and ov_machine != "default" else base_on)
+
+
 def resolve_target_repo(
     cfg: TeamConfig,
     repo: str | None,
