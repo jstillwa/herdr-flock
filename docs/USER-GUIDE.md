@@ -108,6 +108,8 @@ Installing the mod never edits `~/.config/herdr-app/keys.json`. To add shortcuts
 
 ### Herdr Space Quick-Launch
 
+![By-space sidebar with expanded Other open spaces footer and open Spaces Quick-Launcher popup.](images/spaces-quick-launch.png)
+
 Flock reaches every open Herdr Space from the Sidebar, the Omnibar, the Shells header, and the launch dialogs. A **Quick tab (unmanaged)** is a native Herdr tab. It does not need `team-hub` and gets no bead, run, or worktree. A **Managed Flock** launch opens a `team` dialog that `team-hub` tracks.
 
 - **Spaces Quick-Launcher (`#team-btn-spaces-launcher`)**: Click the Spaces icon beside **+ Add agent**, or run `team.spaces-launcher`. A searchable popup lists every open Herdr Space with a status dot, name, remote host pill, tab count, and folder. It shows up to 20 rows. Type to filter the rest by name, folder, branch, or machine.

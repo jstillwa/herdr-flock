@@ -74,10 +74,10 @@ test("resolveChromeBin skips non-executable candidates and throws if none found"
   );
 });
 
-test("screenshot module exports and all 11 shot builders produce sanitized HTML", () => {
+test("screenshot module exports and all 12 shot builders produce sanitized HTML", () => {
   assert.equal(reexportedLoadLeakConfig, loadLeakConfig);
   assert.equal(typeof sanitizeText, "function");
-  assert.equal(SHOTS.length, 11);
+  assert.equal(SHOTS.length, 12);
 
   for (const shot of SHOTS) {
     const html = shot.build();

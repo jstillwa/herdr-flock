@@ -20,7 +20,7 @@ Inventory of all living documentation, screenshots, and starter templates in `he
 | `README.md` | Project landing page, architecture diagram, setup, quickstart, harness table, security model, testing commands | `src/herdr_team/`, `deploy/`, `scripts/`, `docs/images/` | Install/deploy flow, harness flags, security model, testing commands, or headline capabilities change |
 | `docs/USER-GUIDE.md` | End-to-end Herdr Desktop `team` layout workflow guide and troubleshooting | `herdr/mods/team/**`, `herdr/layouts/team.json` | Any view, sidebar control, overlay, dropdown, drawer behavior, badge state, or troubleshooting flow changes |
 | `docs/CLI-REFERENCE.md` | Complete `team` CLI reference, `team-hub` flags, file schemas, and HTTP API table | `src/herdr_team/cli.py`, `commands/*.py`, `hub/routes/*.py`, `config.py`, `agents.py`, `teams.py` | Any CLI subcommand/flag, `team-hub` flag, schema field/default, or HTTP route is added, changed, or removed |
-| `docs/images/*.png` | 11 sanitized 2x Retina screenshots embedded in `README.md` and `docs/USER-GUIDE.md` | `scripts/render_doc_screenshots.mjs` + `herdr/mods/team/**` | Any visual change to Sidebar, Room, Overview, Drawers, Board, Inbox, Agents Studio, Load Team, Config, Create Temp, Shepherd, or Automations |
+| `docs/images/*.png` | 12 sanitized 2x Retina screenshots embedded in `README.md` and `docs/USER-GUIDE.md` | `scripts/render_doc_screenshots.mjs` + `herdr/mods/team/**` | Any visual change to Sidebar, Room, Overview, Drawers, Board, Inbox, Agents Studio, Load Team, Config, Create Temp, Shepherd, Automations, or Space Quick-Launch |
 | `.agent/project/REF/REF-Herdr-Flock-Architecture-Invariants.md` | Platform contracts, GPUI rendering rules, polling/persistence boundaries, canonical module ownership, hygiene rules | `src/herdr_team/`, `herdr/mods/team/`, `scripts/install_mod.sh` | Canonical module ownership, GPUI rendering rules, transport/polling contracts, or hygiene invariants change |
 | `.agent/project/REF/REF-Herdr-Flock-Documentation-Maintenance.md` | This maintenance catalog and regeneration guide | Repo doc layout + `scripts/render_doc_screenshots.mjs` | A new doc file, screenshot, or verification gate is added or renamed |
 | `PROJECT_AGENTS.md` | Repo overview and index of all `.agent/project/{REF,PROC,STD}/` files | `.agent/project/` | Any document is added, renamed, or removed under `.agent/project/` (update in the same commit) |
@@ -31,7 +31,7 @@ Inventory of all living documentation, screenshots, and starter templates in `he
 
 ## Screenshot Catalog and Regeneration
 
-All 11 documentation screenshots are generated deterministically by `scripts/render_doc_screenshots.mjs` using real mod renderers (`herdr/mods/team/**`) and headless Google Chrome at `1440x900` (`--force-device-scale-factor=2`, 2880x1800 px). Every rendered HTML payload passes `assertSanitized(...)` before capture so personal hostnames, IPs, paths, or private identifiers cannot leak into PNGs.
+All 12 documentation screenshots are generated deterministically by `scripts/render_doc_screenshots.mjs` using real mod renderers (`herdr/mods/team/**`) and headless Google Chrome at `1440x900` (`--force-device-scale-factor=2`, 2880x1800 px). Every rendered HTML payload passes `assertSanitized(...)` before capture so personal hostnames, IPs, paths, or private identifiers cannot leak into PNGs.
 
 | Screenshot (`docs/images/`) | Builder in `scripts/render_doc_screenshots.mjs` | Embedded In | Visual Scope Covered |
 | --- | --- | --- | --- |
@@ -46,11 +46,12 @@ All 11 documentation screenshots are generated deterministically by `scripts/ren
 | `shepherd.png` | `buildShot9Shepherd` | `README.md`, `docs/USER-GUIDE.md` | Shepherd focused in Room: Flock Assistant header, `/grill-me` interview output, starter chips, Shepherd right drawer |
 | `automations.png` | `buildShot10Automations` | `README.md`, `docs/USER-GUIDE.md` | Master-Detail Automations Studio: Schedules, Chains, Context Rules, Webhooks list, and inline Schedule editor with unified target section |
 | `overview.png` | `buildShot11Overview` | `README.md`, `docs/USER-GUIDE.md` | Fleet Overview panel: `Task`, `Done`, and `Now` summaries across `Needs you`, `Working`, `Done`, and `Idle` agents spanning `local` and `dev-box-01` |
+| `spaces-quick-launch.png` | `buildShot12SpacesQuickLaunch` | `README.md`, `docs/USER-GUIDE.md` | `By space` sidebar with joined `+ Add agent` / `Spaces` split trigger, expanded `Other open spaces (2)` footer for shell-only Spaces, and open **Spaces** quick-launcher popup (`+ Pi`, `+ Claude`, `+ Shell`, `...`) |
 
 ### Regeneration Procedure
 
 1. If view state shapes changed (for example panel state sub-objects, overlay state fields, or dropdown props), update the corresponding builder in `scripts/render_doc_screenshots.mjs` first.
-2. Regenerate all 11 PNGs:
+2. Regenerate all 12 PNGs:
    ```bash
    node scripts/render_doc_screenshots.mjs
    ```
