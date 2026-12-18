@@ -239,11 +239,12 @@ def _capture_raw_screen_tail(
     hc_reader: Callable[[str], str] | None = None,
     *,
     lines: int = 30,
+    hc_runner: HcRunner | None = None,
 ) -> str:
     if not local_addr:
         return ""
     try:
-        raw = hc_reader(local_addr) if hc_reader is not None else hc_read(local_addr, lines=lines)
+        raw = hc_reader(local_addr) if hc_reader is not None else hc_read(local_addr, lines=lines, runner=hc_runner)
     except Exception:
         return ""
     return raw if isinstance(raw, str) else ""
@@ -262,10 +263,9 @@ def _collapse_screen_tail(raw: str) -> str:
 
 
 def _capture_screen_tail(
-    local_addr: str,
-    hc_reader: Callable[[str], str] | None = None,
+    local_addr: str, hc_reader: Callable[[str], str] | None = None, *, hc_runner: HcRunner | None = None
 ) -> str:
-    return _collapse_screen_tail(_capture_raw_screen_tail(local_addr, hc_reader, lines=20))
+    return _collapse_screen_tail(_capture_raw_screen_tail(local_addr, hc_reader, lines=20, hc_runner=hc_runner))
 
 
 def _screen_tail_signature(tail: str) -> str:

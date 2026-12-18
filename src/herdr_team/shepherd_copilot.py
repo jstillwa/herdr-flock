@@ -709,11 +709,11 @@ def execute_copilot_approval(
         return "failed", {"detail": str(exc), "proposal": failed or claimed}
 
 
-from herdr_team._copilot_digest_retro import (  # noqa: E402
+from herdr_team._copilot_digest_retro import (
     generate_shepherd_digest,
     run_bead_close_retro,
 )
-from herdr_team._memory_upkeep import (  # noqa: E402
+from herdr_team._memory_upkeep import (
     apply_memory_upkeep_item,
     run_memory_upkeep_pass,
 )

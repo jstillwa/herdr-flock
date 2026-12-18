@@ -454,7 +454,7 @@ def test_fetch_github_updates_filters_drafts_prereleases_and_honors_ttl_cache(tm
         cache_path=cache_path,
         force=False,
         interval_hours=6,
-        http_get=lambda url, hdrs: (calls.append((url, dict(hdrs))) or (304, {}, "")),
+        http_get=lambda url, hdrs: calls.append((url, dict(hdrs))) or (304, {}, ""),
         now_ts=t0 + 6 * 3600 + 1.0,
     )
     assert len(calls) >= 2

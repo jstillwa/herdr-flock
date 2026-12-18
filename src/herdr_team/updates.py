@@ -493,9 +493,7 @@ def _sha_matches(installed_sha: str, target_sha: str) -> bool:
         return True
     if len(a) >= 7 and b.startswith(a):
         return True
-    if len(b) >= 7 and a.startswith(b):
-        return True
-    return False
+    return len(b) >= 7 and a.startswith(b)
 
 
 def _empty_status(channel: str, unreleased: str) -> dict[str, Any]:

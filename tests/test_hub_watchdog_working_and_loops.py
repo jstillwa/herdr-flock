@@ -710,3 +710,62 @@ def test_watchdog_skips_screen_read_and_loop_check_for_non_hub_machine_runs(
         assert "Last output: constant idle shell tail" in hub_msgs[0]["body"]
     finally:
         store.close()
+
+
+def _forbid_real_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
+    import herdr_team.herdr as herdr_mod
+
+    def _no_real_hc(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"watchdog screen read escaped the injected hc_runner: {args!r}")
+
+    monkeypatch.setattr(herdr_mod.subprocess, "run", _no_real_hc)
+
+
+def test_capture_screen_tail_uses_injected_hc_runner_not_live_hc(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    from herdr_team.hub._reconciler_watchdog_helpers import _capture_raw_screen_tail, _capture_screen_tail
+
+    _forbid_real_subprocess(monkeypatch)
+    calls: list[list[str]] = []
+
+    def fake_hc(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="line one\nline two\n", stderr="")
+
+    raw = _capture_raw_screen_tail("t4", None, lines=60, hc_runner=fake_hc)
+    assert raw == "line one\nline two\n"
+    assert _capture_screen_tail("t4", hc_runner=fake_hc) == "line one | line two"
+    assert calls == [["hc", "read", "--lines", "60", "t4"], ["hc", "read", "--lines", "20", "t4"]]
+    # An explicit hc_reader still wins over the runner.
+    assert _capture_raw_screen_tail("t4", lambda _addr: "reader text", hc_runner=fake_hc) == "reader text"
+    assert len(calls) == 2
+
+
+def test_adapt_hc_runner_routes_plain_text_read_off_the_json_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    import herdr_team.hub.context as context_mod
+    from herdr_team.herdr import default_json_hc_runner, hc_read
+    from herdr_team.hub.context import adapt_hc_runner
+
+    _forbid_real_subprocess(monkeypatch)
+    text_calls: list[list[str]] = []
+
+    def fake_text_runner(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        text_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="$ plain screen text\n", stderr="")
+
+    monkeypatch.setattr(context_mod, "default_hc_runner", fake_text_runner)
+    assert hc_read("t4", lines=60, runner=adapt_hc_runner(default_json_hc_runner)) == "$ plain screen text\n"
+    assert text_calls == [["hc", "read", "--lines", "60", "t4"]]
+
+    hub_calls: list[list[str]] = []
+
+    def fake_hub_runner(args: list[str]) -> dict[str, Any]:
+        hub_calls.append(list(args))
+        return {"output": "fake"}
+
+    assert hc_read("t4", lines=20, runner=adapt_hc_runner(fake_hub_runner)) == '{"output": "fake"}'
+    assert hub_calls == [["read", "--lines", "20", "t4"]]
+    assert len(text_calls) == 1
