@@ -7,6 +7,8 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-18
+
 ### Added
 
 - Add `--space [MACHINE/]SPACE_ID` to `team spawn` and `team teams launch` to attach a Lead or standalone agent to one open Herdr Space. The CLI verifies the Space live through `hc ls` and `hc get` before any mutation, exits with code `2` on invalid, unknown, missing, mismatched, or subordinate targets, and reports `space_attachment_verified` (with `space_warning` when Herdr does not confirm placement) after launch.
@@ -16,6 +18,11 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Add an Open Spaces (**Spaces**) dropdown to Spawn Agent, Load Team Preset, and Create Temp Agent that fills machine and repo, binds the launch with `--space`, and shows a visible notice whenever the binding drops.
 - Add the Omnibar `tab [shell|HARNESS] [SPACE]` verb and lower-ranked fuzzy `SPACE` rows that resume a Space's active tab.
 - Add a **`+ Agent`** button to the Shells header that opens the shell's Space actions or a prefilled Spawn Agent dialog.
+
+### Fixed
+
+- Thread `hc_runner` into watchdog screen-tail capture (`_capture_raw_screen_tail`, `_capture_screen_tail`) and route plain-text `hc read` in `adapt_hc_runner` to `default_hc_runner` when wrapping `default_json_hc_runner` so tests never escape to live host terminals while production loop detection stays intact.
+- Fix Python 3.13 Windows handoff test (`shutil.which` stub under `sys.platform == "win32"`), Linux `EMFILE` inotify-saturation 304 test coverage, and pre-existing `ruff` lint/format issues across `scripts/migrate_stage_labels.py`, `shepherd_copilot.py`, `updates.py`, `test_updates.py`, and `test_upgrade_command.py`.
 
 ## [0.4.6] - 2026-12-17
 
