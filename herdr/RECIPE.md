@@ -12,7 +12,7 @@ The window runs frameless (`titlebar: "none"`, `background: "canvas"`). A 1px `b
 
 - **Drag header (44px tall).** Shows the app mark, **Herdr Team** title, Search (Omnibar), and Refresh icon buttons. On macOS, it leaves a 34px top inset for traffic lights at `[12, 16]`.
 - **Icon rail (2 compact rows).** Switches between Room, Shells, Overview, Board, Inbox, Automations, Memory, Temps, Timeline, Studio, Config, and Shepherd. Live counts sit on each icon, and Inbox turns red when **Needs Human** items wait.
-- **Launch bar.** Full-width **+ Add agent** and **Load team** buttons flank a compact **Spaces** icon button (`#team-btn-spaces-launcher`) that opens the Spaces quick-launcher popup.
+- **Launch bar.** A joined split button (`#team-add-agent-split`) pairs **+ Add agent** with a 28px **Spaces** quick-launcher trigger (`#team-btn-spaces-launcher`, separated by a 1px border) beside **Load team**.
 - **Filter strip.** Holds a live search box, status pills (`All`, `Attention`, `Working`, `Idle`), and scope pills (`All`, `Managed`, `Leads`, `Unmanaged`). Host pills appear when multiple machines run, beside `Project` and `Views` dropdowns.
 - **Agents list.** Scrolls sorted by Herdr layout order or `Attention first`, with optional **By space** grouping (including `A-Z` / `Activity` space sorting, **Collapse teams**, right-click space headers, and a collapsed `Other open spaces (N)` footer paged 15 rows at a time). Each card uses two compact lines. Line 1 shows the name, a collapsed Lead `[> N]` or `[v N]` chip, and the status badge or spinner. Line 2 shows the host, project or role chips, the active bead ID and short title, and a `dispatch: queued` pill when messages wait. Child workers nest under their Lead.
 

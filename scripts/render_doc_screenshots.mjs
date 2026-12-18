@@ -8,7 +8,12 @@ import { fileURLToPath } from "node:url";
 import { renderScreenshots, resolveChromeBin } from "./screenshots/renderer.mjs";
 import { assertSanitized, loadLeakConfig, sanitizeText } from "./screenshots/sanitize.mjs";
 import { buildShot6LoadTeam, buildShot8CreateTemp } from "./screenshots/shots/overlays.mjs";
-import { buildShot1RoomBeadDrawer, buildShot2RoomAgentDrawer, buildShot9Shepherd } from "./screenshots/shots/room.mjs";
+import {
+  buildShot1RoomBeadDrawer,
+  buildShot2RoomAgentDrawer,
+  buildShot9Shepherd,
+  buildShot12SpacesQuickLaunch,
+} from "./screenshots/shots/room.mjs";
 import { buildShot5AgentsStudio, buildShot7Config, buildShot10Automations } from "./screenshots/shots/studio_config.mjs";
 import { buildShot3Board, buildShot4Inbox, buildShot11Overview } from "./screenshots/shots/work.mjs";
 
@@ -24,6 +29,7 @@ export const SHOTS = [
   { name: "shepherd.png", build: buildShot9Shepherd },
   { name: "automations.png", build: buildShot10Automations },
   { name: "overview.png", build: buildShot11Overview },
+  { name: "spaces-quick-launch.png", build: buildShot12SpacesQuickLaunch },
 ];
 
 export function main() {

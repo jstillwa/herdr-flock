@@ -19,7 +19,7 @@ import { spaceEntryMatchesQuery, spaceFolderLabel, spaceStatusColor, spaceTabWor
 import { openSpaceMenu } from "../overlays/space_menu.js";
 
 const SPACES_LAUNCHER_MAX_ROWS = 20;
-const POPUP_WIDTH = 320;
+const POPUP_WIDTH = 348;
 const ROW_H = 40;
 const MAX_LIST_H = 260;
 
@@ -100,6 +100,7 @@ function renderLauncherRow(view, t, entry) {
     })
     .child(
       h_flex()
+        .min_w(0)
         .gap(5)
         .items_center()
         .child(div().size(6).flex_none().rounded(3).bg(dotColor))
@@ -109,7 +110,7 @@ function renderLauncherRow(view, t, entry) {
         )
         .child(div().flex_none().text_size(9.5).text_color(t.dim).child(tabWord)),
     )
-    .child(div().truncate().text_size(9.5).text_color(t.muted).child(truncateText(folderText, 48)));
+    .child(div().min_w(0).truncate().text_size(9.5).text_color(t.muted).child(truncateText(folderText, 48)));
 
   return h_flex()
     .id(rowId)

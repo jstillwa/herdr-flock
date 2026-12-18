@@ -2,6 +2,9 @@ import { GRAPHITE_THEME, renderNodeToHtml, wrapDesktopShell } from "../renderer.
 import { sanitizeTree } from "../sanitize.mjs";
 import { createView, setupEnv } from "./env.mjs";
 
+const spaceIndexMod = await import("../../../herdr/mods/team/views/helpers/space_index.js");
+const spacesLauncherMod = await import("../../../herdr/mods/team/views/sidebar/spaces_launcher.js");
+
 function renderSimulatedTerminalHtml() {
   const t = GRAPHITE_THEME;
   return `
@@ -295,5 +298,154 @@ export function buildShot9Shepherd() {
     sidebarHtml: renderNodeToHtml(sbTree),
     stageHtml,
     statusRight: "dev-box-01/shepherd  |  pi / inception/mercury-3  |  7 live terminals",
+  });
+}
+
+function buildDemoSpacesForShot12(env) {
+  const demoSpaces = [
+    {
+      id: "dev-box-01/sp-acme-api",
+      name: "acme-api",
+      named: true,
+      folder: "/home/dev/work/acme-api",
+      machine: "dev-box-01",
+      branch: "feat/acme-101-rate-limit",
+      active: true,
+      tabs: [
+        { id: "dev-box-01/tb-api-1", index: 1, name: "Floor Lead", named: true, active: true },
+        { id: "dev-box-01/tb-api-2", index: 2, name: "pytest-watch", named: true, active: false },
+        { id: "dev-box-01/tb-api-3", index: 3, name: "zsh", named: false, active: false },
+      ],
+    },
+    {
+      id: "sp-acme-web",
+      name: "acme-web",
+      named: true,
+      folder: "/home/dev/work/acme-web",
+      machine: null,
+      branch: "main",
+      active: false,
+      tabs: [
+        { id: "tb-web-1", index: 1, name: "Docs Lead", named: true, active: true },
+        { id: "tb-web-2", index: 2, name: "dev-server", named: true, active: false },
+      ],
+    },
+    {
+      id: "sp-acme-marketing",
+      name: "acme-marketing",
+      named: true,
+      folder: "/home/dev/work/acme-marketing",
+      machine: null,
+      branch: "redesign",
+      active: false,
+      tabs: [{ id: "tb-mkt-1", index: 1, name: "zsh", named: false, active: true }],
+    },
+    {
+      id: "dev-box-01/sp-acme-infra",
+      name: "acme-infra",
+      named: true,
+      folder: "/home/dev/work/acme-infra",
+      machine: "dev-box-01",
+      branch: "main",
+      active: false,
+      tabs: [
+        { id: "dev-box-01/tb-infra-1", index: 1, name: "bash", named: false, active: true },
+        { id: "dev-box-01/tb-infra-2", index: 2, name: "logs", named: true, active: false },
+      ],
+    },
+  ];
+  env.spaces = demoSpaces;
+  env.terminals.push(
+    {
+      address: "local/shell-mkt",
+      name: "zsh",
+      state: "live",
+      status: "idle",
+      cwd: "/home/dev/work/acme-marketing",
+      space: "sp-acme-marketing",
+      tab: "tb-mkt-1",
+      program: { key: "zsh", name: "zsh", shell: true, agent: false },
+      labels: {},
+    },
+    {
+      address: "dev-box-01/shell-infra",
+      name: "bash",
+      state: "live",
+      status: "working",
+      cwd: "/home/dev/work/acme-infra",
+      space: "dev-box-01/sp-acme-infra",
+      tab: "dev-box-01/tb-infra-1",
+      program: { key: "bash", name: "bash", shell: true, agent: false },
+      labels: {},
+    },
+  );
+  for (const term of env.terminals) {
+    if (term.address === "dev-box-01/lead-01") {
+      term.space = "dev-box-01/sp-acme-api";
+      term.tab = "dev-box-01/tb-api-1";
+      term.labels = { ...term.labels, "herdr.space": "sp-acme-api" };
+    } else if (term.address === "local/lead-docs") {
+      term.space = "sp-acme-web";
+      term.tab = "tb-web-1";
+      term.labels = { ...term.labels, "herdr.space": "sp-acme-web" };
+    }
+  }
+  for (const ag of env.agents) {
+    if (ag.address === "dev-box-01/lead-01") {
+      ag.space = "dev-box-01/sp-acme-api";
+      ag.tab = "dev-box-01/tb-api-1";
+    } else if (ag.address === "local/lead-docs") {
+      ag.space = "sp-acme-web";
+      ag.tab = "tb-web-1";
+    }
+  }
+  env.panes = [
+    { pane: "p-api-1", tab: "dev-box-01/tb-api-1", terminal: "dev-box-01/lead-01" },
+    { pane: "p-web-1", tab: "tb-web-1", terminal: "local/lead-docs" },
+    { pane: "p-mkt-1", tab: "tb-mkt-1", terminal: "local/shell-mkt" },
+    { pane: "p-infra-1", tab: "dev-box-01/tb-infra-1", terminal: "dev-box-01/shell-infra" },
+  ];
+}
+
+export function buildShot12SpacesQuickLaunch() {
+  const env = setupEnv({ viewId: "room", drawerTab: "bead" });
+  buildDemoSpacesForShot12(env);
+  env.sharedMap.set("team.sidebarGroupBySpace", true);
+  env.sharedMap.set("team.otherSpacesExpanded", true);
+  env.sharedMap.set("team.lastHarnessByMachine", {
+    local: { key: "claude", name: "Claude" },
+    "dev-box-01": { key: "pi", name: "Pi" },
+  });
+
+  const cx = env.createCx();
+  const { view: sbView, state } = createView(env, "sidebar");
+  const sbTree = sanitizeTree(sbView.render(cx));
+  const stageHtml = renderRoomStage({ env, state, drawerTab: "bead" });
+
+  const spaceEntryIndex = spaceIndexMod.buildSpaceEntryIndex({
+    spacesList: env.spaces,
+    allTerminals: env.terminals,
+    panesList: env.panes,
+    connectedMachines: env.machines,
+    cards: sbView.client.getFleetIndexes(state, env.agents, env.terminals, env.focused).cards,
+  });
+  sbView.spacesLauncherOpen = true;
+  const popupWrap = spacesLauncherMod.renderSpacesLauncher(sbView, GRAPHITE_THEME, {
+    spaceEntryIndex,
+    machineFilter: "all",
+  });
+  const popupContent = sanitizeTree(popupWrap?._props?.content);
+  const t = GRAPHITE_THEME;
+  const overlayHtml = `
+    <div style="position:absolute;left:288px;top:164px;width:348px;border-radius:10px;border:1px solid ${t.border};box-shadow:0 18px 44px rgba(0,0,0,0.68);overflow:hidden;z-index:50;">
+      ${renderNodeToHtml(popupContent)}
+    </div>
+  `;
+
+  return wrapDesktopShell({
+    sidebarHtml: renderNodeToHtml(sbTree),
+    stageHtml,
+    overlayHtml,
+    statusRight: "dev-box-01 | acme-api | 9 live terminals | 4 open spaces",
   });
 }
