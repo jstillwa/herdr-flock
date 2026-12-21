@@ -25,7 +25,6 @@ from herdr_team.identity import (
     validate_message_identity,
     validate_snapshot_envelope,
 )
-from herdr_team.terminals import TerminalIndex
 
 
 async def _handle_retarget_messages(ctx: HubContext, request: Request) -> JSONResponse:
@@ -161,54 +160,29 @@ async def _handle_ack_message(ctx: HubContext, msg_id: str, request: Request) ->
             and raw_err
             and classify_send_error(raw_err) == "dead"
             and not str(payload.get("bounced_to") or "").strip()
-            and ctx.has_terminal_snapshot
         ):
-            with ctx.activity_lock:
-                cached_terms = ctx.cached_terminals_locked()
-                covered = list(ctx._terminals_by_machine.keys())
-            id_ctx = ctx.identity_context
-            if id_ctx is not None:
-                snap_for_idx: dict[str, Any] = {
-                    "observer_machine": ctx.hub_machine,
-                    "local_machine": ctx.hub_machine,
-                    "machines": [
-                        {"id": m, "machine": m, "state": "connected"} for m in covered if m != ctx.hub_machine
-                    ],
-                    "terminals": cached_terms,
-                }
-            else:
-                snap_for_idx = {
-                    "local_machine": ctx.hub_machine,
-                    "machines": [
-                        {"name": m, "state": "connected"} for m in covered if m not in (ctx.hub_machine, "local")
-                    ],
-                    "terminals": cached_terms,
-                }
-            ack_index = TerminalIndex.from_snapshot(
-                snap_for_idx,
-                hub_machine=ctx.hub_machine,
-                identity_ctx=id_ctx,
-            )
-            bounce_to, bounce_agent, eff_err = resolve_exited_bounce_plan(
-                ctx.store,
-                payload,
-                ack_index,
-                default_error=raw_err,
-            )
-            if bounce_to or eff_err != str(payload.get("last_error") or ""):
-                upd = ctx.store.update_message(
-                    msg_id,
-                    {"bounced_to": bounce_to, "last_error": eff_err},
+            ack_index = ctx.cached_terminal_index()
+            if ack_index is not None:
+                bounce_to, bounce_agent, eff_err = resolve_exited_bounce_plan(
+                    ctx.store,
+                    payload,
+                    ack_index,
+                    default_error=raw_err,
                 )
-                if upd is not None:
-                    payload = upd
-                if bounce_to:
-                    post_exited_bounce_message(
-                        ctx.store,
-                        payload,
-                        bounce_to_addr=bounce_to,
-                        bounce_to_agent=bounce_agent,
+                if bounce_to or eff_err != str(payload.get("last_error") or ""):
+                    upd = ctx.store.update_message(
+                        msg_id,
+                        {"bounced_to": bounce_to, "last_error": eff_err},
                     )
+                    if upd is not None:
+                        payload = upd
+                    if bounce_to:
+                        post_exited_bounce_message(
+                            ctx.store,
+                            payload,
+                            bounce_to_addr=bounce_to,
+                            bounce_to_agent=bounce_agent,
+                        )
         return code, payload
 
     code, payload = await asyncio.to_thread(_ack_and_maybe_bounce)

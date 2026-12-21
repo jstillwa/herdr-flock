@@ -24,7 +24,7 @@ from herdr_team.herdr import (
     default_json_team_cli_runner as _default_team_cli_runner,
 )
 from herdr_team.hub.store_core import HubStore
-from herdr_team.hub.wave import run_wave_automation, wave_has_pending_work
+from herdr_team.hub.wave import WaveChildSig, run_wave_automation, wave_has_pending_work
 from herdr_team.identity import IdentityContext
 
 logger = logging.getLogger("herdr_team.hub_server")
@@ -147,7 +147,7 @@ def run_claimed_automation(
     hub_machine: str = "local",
     identity_ctx: IdentityContext | None = None,
     merge_runner: Callable[..., dict[str, Any]] | None = None,
-    wave_seen_state: dict[str, dict[str, tuple[str, str, str]]] | None = None,
+    wave_seen_state: dict[str, dict[str, WaveChildSig]] | None = None,
 ) -> dict[str, Any]:
     aid = str(automation["id"])
     ar_id = str(ar["id"])
@@ -279,7 +279,7 @@ def run_automation_now(
     identity_ctx: IdentityContext | None = None,
     trigger_source: str = "manual",
     merge_runner: Callable[..., dict[str, Any]] | None = None,
-    wave_seen_state: dict[str, dict[str, tuple[str, str, str]]] | None = None,
+    wave_seen_state: dict[str, dict[str, WaveChildSig]] | None = None,
 ) -> dict[str, Any]:
     status, payload = store.claim_automation_run(
         str(automation["id"]),
@@ -322,7 +322,7 @@ def run_due_automations(
     hub_machine: str = "local",
     identity_ctx: IdentityContext | None = None,
     merge_runner: Callable[..., dict[str, Any]] | None = None,
-    wave_seen_state: dict[str, dict[str, tuple[str, str, str]]] | None = None,
+    wave_seen_state: dict[str, dict[str, WaveChildSig]] | None = None,
 ) -> list[dict[str, Any]]:
     now_iso = _utc_iso()
     due = store.list_due_automations(now_iso)

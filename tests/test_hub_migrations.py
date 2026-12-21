@@ -728,3 +728,85 @@ def test_hub_store_remaining_composed_repositories(tmp_path: Path) -> None:
         assert len(snap["notes"]) == 1
     finally:
         store.close()
+
+
+def _schema_fingerprint(conn) -> dict[str, dict[str, object]]:
+    tables = [
+        str(r[0])
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+    ]
+    out: dict[str, dict[str, object]] = {}
+    for tbl in tables:
+        cols = [
+            (str(r[1]), str(r[2]), int(r[3]), r[4], int(r[5]))
+            for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+        ]
+        idxs: dict[str, tuple[int, tuple[str, ...]]] = {}
+        for idx_row in conn.execute(f"PRAGMA index_list({tbl})").fetchall():
+            idx_name = str(idx_row[1])
+            if idx_name.startswith("sqlite_autoindex_"):
+                continue
+            idx_cols = tuple(str(c[2]) for c in conn.execute(f"PRAGMA index_info({idx_name})").fetchall())
+            idxs[idx_name] = (int(idx_row[2]), idx_cols)
+        out[tbl] = {"cols": cols, "indexes": idxs}
+    return out
+
+
+def test_fresh_vs_upgraded_v0_and_v14_schema_parity(tmp_path: Path) -> None:
+    import sqlite3
+
+    from tests._hub_fixtures import seed_legacy_v14_db
+
+    fresh_db = tmp_path / "fresh.db"
+    v14_db = tmp_path / "upgraded_v14.db"
+    v0_db = tmp_path / "upgraded_v0.db"
+
+    seed_legacy_v14_db(v14_db)
+    conn_v0 = sqlite3.connect(str(v0_db))
+    conn_v0.executescript(
+        """
+        CREATE TABLE runs (
+            id TEXT PRIMARY KEY, bead_id TEXT NOT NULL, agent TEXT NOT NULL, machine TEXT NOT NULL,
+            repo TEXT NOT NULL DEFAULT '', worktree TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '',
+            base_commit TEXT NOT NULL DEFAULT '', base_branch TEXT NOT NULL DEFAULT '',
+            terminal TEXT NOT NULL DEFAULT '', lead_addr TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+            outcome TEXT, exit_code INTEGER, hops INTEGER NOT NULL DEFAULT 0,
+            max_hops INTEGER NOT NULL DEFAULT 20, worktree_kept INTEGER NOT NULL DEFAULT 1,
+            started_at TEXT NOT NULL, ended_at TEXT, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE messages (
+            id TEXT PRIMARY KEY, from_addr TEXT NOT NULL, to_addr TEXT NOT NULL,
+            bead_id TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'request', mode TEXT NOT NULL DEFAULT 'send',
+            body TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        """
+    )
+    conn_v0.close()
+
+    fresh = HubStore(fresh_db)
+    up14 = HubStore(v14_db)
+    up0 = HubStore(v0_db)
+    try:
+        fp_fresh = _schema_fingerprint(fresh._conn)
+        fp_up14 = _schema_fingerprint(up14._conn)
+        fp_up0 = _schema_fingerprint(up0._conn)
+
+        assert set(fp_fresh.keys()) == set(fp_up14.keys()) == set(fp_up0.keys())
+        for tbl in sorted(fp_fresh):
+            assert fp_fresh[tbl]["indexes"] == fp_up14[tbl]["indexes"], f"v14 index drift on {tbl}"
+            assert fp_fresh[tbl]["indexes"] == fp_up0[tbl]["indexes"], f"v0 index drift on {tbl}"
+            fresh_cols = {c[0]: c for c in fp_fresh[tbl]["cols"]}  # type: ignore[index]
+            up14_cols = {c[0]: c for c in fp_up14[tbl]["cols"]}  # type: ignore[index]
+            up0_cols = {c[0]: c for c in fp_up0[tbl]["cols"]}  # type: ignore[index]
+            assert set(fresh_cols) == set(up14_cols), f"v14 column drift on {tbl}"
+            assert set(fresh_cols) == set(up0_cols), f"v0 column drift on {tbl}"
+            for col_name, spec in fresh_cols.items():
+                assert spec[1] == up14_cols[col_name][1], f"v14 type drift on {tbl}.{col_name}"
+                assert spec[1] == up0_cols[col_name][1], f"v0 type drift on {tbl}.{col_name}"
+    finally:
+        fresh.close()
+        up14.close()
+        up0.close()

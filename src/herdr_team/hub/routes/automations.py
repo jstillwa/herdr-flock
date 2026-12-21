@@ -20,6 +20,76 @@ from herdr_team.hub.store_wave import (
 )
 from herdr_team.identity import validate_durable_machine
 
+_WAVE_CACHE_INVALIDATION_FIELDS: frozenset[str] = frozenset({"auto_merge", "merge_into", "epic_id", "repo", "enabled"})
+
+
+def _register_context_rule_routes(router: APIRouter, ctx: HubContext) -> None:
+    @router.get("/context-rules")
+    def list_context_rules_endpoint(
+        enabled: str | None = None,
+        project: str | None = None,
+        folder: str | None = None,
+        agent: str | None = None,
+        match: str | None = None,
+    ) -> dict[str, Any]:
+        eff_enabled: bool | None = None
+        if enabled is not None and enabled.strip() != "":
+            low = enabled.strip().lower()
+            if low in ("1", "true", "yes"):
+                eff_enabled = True
+            elif low in ("0", "false", "no"):
+                eff_enabled = False
+            else:
+                raise _BadRequest(f"invalid_enabled_filter: {enabled}")
+        eff_match = bool(match is not None and match.strip().lower() in ("1", "true", "yes"))
+        return {
+            "items": ctx.store.list_context_rules(
+                enabled=eff_enabled,
+                project=project,
+                folder=folder,
+                agent=agent,
+                match=eff_match,
+            )
+        }
+
+    @router.post("/context-rules")
+    async def create_context_rule_endpoint(request: Request) -> JSONResponse:
+        body = await _parse_json_object(request)
+        name = body.get("name")
+        rule_body = body.get("body")
+        if not isinstance(name, str) or not isinstance(rule_body, str):
+            raise _BadRequest("name and body must be strings")
+        scope_type = body.get("scope_type", "global")
+        scope_value = body.get("scope_value", "")
+        if not isinstance(scope_type, str) or (scope_value is not None and not isinstance(scope_value, str)):
+            raise _BadRequest("scope_type and scope_value must be strings")
+        priority = _parse_int(body.get("priority"), "priority", default=100)
+        enabled = _parse_bool(body.get("enabled"), "enabled", default=True)
+        created = await asyncio.to_thread(
+            ctx.store.create_context_rule,
+            name=name,
+            body=rule_body,
+            scope_type=scope_type,
+            scope_value=scope_value or "",
+            priority=priority,
+            enabled=enabled,
+        )
+        return JSONResponse(status_code=201, content=created)
+
+    @router.patch("/context-rules/{rule_id}")
+    async def patch_context_rule_endpoint(rule_id: str, request: Request) -> JSONResponse:
+        body = await _parse_json_object(request)
+        updated = await asyncio.to_thread(ctx.store.update_context_rule, rule_id, body)
+        if updated is None:
+            return JSONResponse(status_code=404, content={"detail": "context_rule_not_found"})
+        return JSONResponse(status_code=200, content=updated)
+
+    @router.delete("/context-rules/{rule_id}")
+    def delete_context_rule_endpoint(rule_id: str) -> JSONResponse:
+        if not ctx.store.delete_context_rule(rule_id):
+            return JSONResponse(status_code=404, content={"detail": "context_rule_not_found"})
+        return JSONResponse(status_code=200, content={"deleted": True, "id": rule_id})
+
 
 def build_router(ctx: HubContext) -> APIRouter:
     router = APIRouter()
@@ -131,6 +201,8 @@ def build_router(ctx: HubContext) -> APIRouter:
         updated = await asyncio.to_thread(ctx.store.update_automation, aid, body)
         if updated is None:
             return JSONResponse(status_code=404, content={"detail": "automation_not_found"})
+        if updated.get("kind") != "wave" or (body.keys() & _WAVE_CACHE_INVALIDATION_FIELDS):
+            ctx.wave_seen_state.pop(aid, None)
         if updated.get("kind") == "wave" and updated.get("enabled"):
             ctx.notify_wave_event()
         return JSONResponse(status_code=200, content=updated)
@@ -139,6 +211,7 @@ def build_router(ctx: HubContext) -> APIRouter:
     def delete_automation(aid: str) -> JSONResponse:
         if not ctx.store.delete_automation(aid):
             return JSONResponse(status_code=404, content={"detail": "automation_not_found"})
+        ctx.wave_seen_state.pop(aid, None)
         return JSONResponse(status_code=200, content={"deleted": True, "id": aid})
 
     @router.post("/automations/{aid}/run")
@@ -186,70 +259,5 @@ def build_router(ctx: HubContext) -> APIRouter:
             )
         }
 
-    @router.get("/context-rules")
-    def list_context_rules_endpoint(
-        enabled: str | None = None,
-        project: str | None = None,
-        folder: str | None = None,
-        agent: str | None = None,
-        match: str | None = None,
-    ) -> dict[str, Any]:
-        eff_enabled: bool | None = None
-        if enabled is not None and enabled.strip() != "":
-            low = enabled.strip().lower()
-            if low in ("1", "true", "yes"):
-                eff_enabled = True
-            elif low in ("0", "false", "no"):
-                eff_enabled = False
-            else:
-                raise _BadRequest(f"invalid_enabled_filter: {enabled}")
-        eff_match = bool(match is not None and match.strip().lower() in ("1", "true", "yes"))
-        return {
-            "items": ctx.store.list_context_rules(
-                enabled=eff_enabled,
-                project=project,
-                folder=folder,
-                agent=agent,
-                match=eff_match,
-            )
-        }
-
-    @router.post("/context-rules")
-    async def create_context_rule_endpoint(request: Request) -> JSONResponse:
-        body = await _parse_json_object(request)
-        name = body.get("name")
-        rule_body = body.get("body")
-        if not isinstance(name, str) or not isinstance(rule_body, str):
-            raise _BadRequest("name and body must be strings")
-        scope_type = body.get("scope_type", "global")
-        scope_value = body.get("scope_value", "")
-        if not isinstance(scope_type, str) or (scope_value is not None and not isinstance(scope_value, str)):
-            raise _BadRequest("scope_type and scope_value must be strings")
-        priority = _parse_int(body.get("priority"), "priority", default=100)
-        enabled = _parse_bool(body.get("enabled"), "enabled", default=True)
-        created = await asyncio.to_thread(
-            ctx.store.create_context_rule,
-            name=name,
-            body=rule_body,
-            scope_type=scope_type,
-            scope_value=scope_value or "",
-            priority=priority,
-            enabled=enabled,
-        )
-        return JSONResponse(status_code=201, content=created)
-
-    @router.patch("/context-rules/{rule_id}")
-    async def patch_context_rule_endpoint(rule_id: str, request: Request) -> JSONResponse:
-        body = await _parse_json_object(request)
-        updated = await asyncio.to_thread(ctx.store.update_context_rule, rule_id, body)
-        if updated is None:
-            return JSONResponse(status_code=404, content={"detail": "context_rule_not_found"})
-        return JSONResponse(status_code=200, content=updated)
-
-    @router.delete("/context-rules/{rule_id}")
-    def delete_context_rule_endpoint(rule_id: str) -> JSONResponse:
-        if not ctx.store.delete_context_rule(rule_id):
-            return JSONResponse(status_code=404, content={"detail": "context_rule_not_found"})
-        return JSONResponse(status_code=200, content={"deleted": True, "id": rule_id})
-
+    _register_context_rule_routes(router, ctx)
     return router

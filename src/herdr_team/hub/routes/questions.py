@@ -79,7 +79,7 @@ def build_router(ctx: HubContext) -> APIRouter:
             lead_addr=lead_addr,
             options=[str(o) for o in options],
             recommended=rec,
-            multi=bool(body.get("multi", False)),
+            multi=_parse_bool(body.get("multi"), "multi", default=False),
             asked_turn=asked_turn,
         )
         return JSONResponse(status_code=201, content=item)

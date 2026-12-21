@@ -12,6 +12,9 @@ STAGE_FAILED = "stage:failed"
 STAGE_NEEDS_HUMAN = "stage:needs-human"
 WORKFLOW_LABELS = (STAGE_REVIEW, STAGE_FAILED, STAGE_NEEDS_HUMAN)
 LEGACY_STAGE_LABELS = ("review", "failed", "needs-human")
+REVIEW_LABELS = (STAGE_REVIEW, "review")
+FAILED_LABELS = (STAGE_FAILED, "failed")
+NEEDS_HUMAN_LABELS = (STAGE_NEEDS_HUMAN, "needs-human")
 ALL_STAGE_LABELS = WORKFLOW_LABELS + LEGACY_STAGE_LABELS
 
 
@@ -86,7 +89,10 @@ _strip_stage_labels = strip_stage_labels
 
 __all__ = [
     "ALL_STAGE_LABELS",
+    "FAILED_LABELS",
     "LEGACY_STAGE_LABELS",
+    "NEEDS_HUMAN_LABELS",
+    "REVIEW_LABELS",
     "STAGE_FAILED",
     "STAGE_NEEDS_HUMAN",
     "STAGE_REVIEW",

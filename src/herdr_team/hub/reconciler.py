@@ -6,19 +6,20 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
 
+from herdr_team.core.stage_labels import FAILED_LABELS, STAGE_FAILED
 from herdr_team.core.time import _parse_iso, _utc_iso, _utc_now
 from herdr_team.herdr import HcRunner
+from herdr_team.hub._bd_ops import get_issue_brief
 from herdr_team.hub._reconciler_bead_notices import (
     DEFAULT_BEAD_NOTICE_BATCH_SEC,
     DEFAULT_BEAD_NOTICE_POLL_INTERVAL_SEC,
     poll_and_notify_bead_notices,
 )
 from herdr_team.hub._reconciler_exit_and_lead import (
-    _SHELL_AGENTS,
-    was_stopped_by_exit_message,
+    is_live_worker_terminal as _is_live_worker_terminal,
 )
 from herdr_team.hub._reconciler_exit_and_lead import (
-    is_live_worker_terminal as _is_live_worker_terminal,
+    was_stopped_by_exit_message,
 )
 from herdr_team.hub._reconciler_leases import process_leases_and_breakers
 from herdr_team.hub._reconciler_post_merge import (
@@ -26,7 +27,6 @@ from herdr_team.hub._reconciler_post_merge import (
     reconcile_closed_beads_post_merge,
 )
 from herdr_team.hub._reconciler_questions import (
-    _get_bd_issue_brief,
     _heal_live_exited_runs,
     _process_exited_and_escalated_side_effects,
     _reconcile_pending_question_terminal_replies,
@@ -48,7 +48,7 @@ from herdr_team.identity import (
     InvalidIdentityError,
     validate_snapshot_envelope,
 )
-from herdr_team.terminals import TerminalIndex, extract_status
+from herdr_team.terminals import SHELL_AGENTS, TerminalIndex, extract_status
 
 DEFAULT_RUNNING_GRACE_SEC = 15.0
 
@@ -65,13 +65,13 @@ def _apply_crash_bead_side_effects(
         return updated
     try:
         already_failed = False
-        issue = _get_bd_issue_brief(tick.bd_client, bead_id)
+        issue = get_issue_brief(tick.bd_client, bead_id)
         if issue is not None:
             if str(issue.get("status") or "").strip().lower() == "closed":
                 return updated
-            already_failed = any(lbl in ("stage:failed", "failed") for lbl in (issue.get("labels") or ()))
+            already_failed = any(lbl in FAILED_LABELS for lbl in (issue.get("labels") or ()))
         if not already_failed:
-            tick.bd_client.add_label(bead_id, "stage:failed")
+            tick.bd_client.add_label(bead_id, STAGE_FAILED)
             marked = tick.store.update_run(updated["id"], {"reconciler_added_failed": True})
             if marked is not None:
                 updated = marked
@@ -260,11 +260,11 @@ def _reconcile_active_run(tick: ReconcileTick, run: dict[str, Any]) -> int:
             exited = True
             exit_code = matched.get("exit_code")
             killed_by_lead = str(matched.get("reason") or "").strip().lower() == "killed"
-        elif str(matched.get("agent") or "").strip().lower() in _SHELL_AGENTS or (
+        elif str(matched.get("agent") or "").strip().lower() in SHELL_AGENTS or (
             matched_run_id and matched_run_id != run_id
         ):
             exited = True
-            if str(matched.get("agent") or "").strip().lower() in _SHELL_AGENTS:
+            if str(matched.get("agent") or "").strip().lower() in SHELL_AGENTS:
                 transient_exit = True
         else:
             live_term = matched

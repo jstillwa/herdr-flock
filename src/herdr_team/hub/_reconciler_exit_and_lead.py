@@ -19,12 +19,11 @@ from herdr_team.identity import (
     is_canonical_terminal,
     qualify_run_terminal,
 )
-from herdr_team.terminals import TerminalIndex, match_run_by_terminal
+from herdr_team.terminals import SHELL_AGENTS, TerminalIndex, match_run_by_terminal
 
 _WIRE_KIND_HEADER_RE = re.compile(r"^\s*\[kind=[^\]]*\]\s*")
 _EXIT_CMD_RE = re.compile(r"^/exit(?:\s|$)", re.IGNORECASE)
 _DEAD_EXIT_ERROR_RE = re.compile(r"\b(?:not_found|not found|no terminal|exited|finished)\b", re.IGNORECASE)
-_SHELL_AGENTS: frozenset[str] = frozenset({"sh", "bash", "zsh", "fish", "pwsh", "dash", "nu", "ksh", "csh", "tcsh"})
 _ACTIVE_RUN_STATUSES: frozenset[str] = frozenset({"starting", "running"})
 _TERMINAL_LEAD_RUN_STATUSES: frozenset[str] = _TERMINAL_RUN_STATUSES | {"launch_stalled"}
 
@@ -39,7 +38,7 @@ def is_live_worker_terminal(run: Mapping[str, Any], index: TerminalIndex) -> boo
         return False
     if matched is None or matched.get("state") != "live":
         return False
-    if str(matched.get("agent") or "").strip().lower() in _SHELL_AGENTS:
+    if str(matched.get("agent") or "").strip().lower() in SHELL_AGENTS:
         return False
     labels = matched.get("labels") or {}
     matched_run_id = str(labels.get("team.run") or "").strip() if isinstance(labels, dict) else ""
@@ -171,16 +170,7 @@ def was_stopped_by_exit_message(store: HubStore, run: Mapping[str, Any], index: 
         return False
 
     bare_term = run_term.split("/", 1)[1] if "/" in run_term else run_term
-    with store.db.lock:
-        rows = store.db.conn.execute(
-            "SELECT id, run_id, from_addr, to_addr, kind, status, last_error, body, created_at, identity_state "
-            "FROM messages "
-            "WHERE kind IN ('note', 'request') "
-            "AND ((? != '' AND run_id = ?) OR (? != '' AND substr(to_addr, instr(to_addr, '/') + 1) = ?)) "
-            "ORDER BY created_at DESC, rowid DESC "
-            "LIMIT 200",
-            (run_id, run_id, bare_term, bare_term),
-        ).fetchall()
+    rows = store.list_exit_candidates(run_id=run_id, bare_term=bare_term, limit=200)
 
     for row in rows:
         if row_identity_state(row) == "unresolved":
@@ -216,7 +206,7 @@ def _is_terminal_shell_or_dead(term: Mapping[str, Any]) -> bool:
     if not isinstance(raw_status, Mapping) and str(raw_status or "").strip().lower() == "exited":
         return True
     agent_prog = str(term.get("agent") or "").strip().lower()
-    if agent_prog in _SHELL_AGENTS:
+    if agent_prog in SHELL_AGENTS:
         return True
     prog_obj = term.get("program")
     return bool(isinstance(prog_obj, Mapping) and prog_obj.get("shell") is True and not prog_obj.get("agent"))
@@ -279,13 +269,7 @@ def _has_only_terminal_lead_runs(
         {"local_machine": str(local_machine or "local").strip() or "local"},
         local_machine_hint=str(local_machine or "").strip(),
     )
-    with store.db.lock:
-        rows = store.db.conn.execute(
-            "SELECT id, machine, terminal, status, identity_state "
-            "FROM runs "
-            "WHERE terminal = ? OR substr(terminal, instr(terminal, '/') + 1) = ?",
-            (addr, bare_id),
-        ).fetchall()
+    rows = store.list_runs_by_terminal_suffix(addr, bare_id)
 
     has_active = False
     has_terminal = False
@@ -444,7 +428,6 @@ def resolve_live_lead_target(
 
 
 __all__ = [
-    "_SHELL_AGENTS",
     "_is_terminal_shell_or_dead",
     "is_lead_target_live",
     "is_live_worker_terminal",

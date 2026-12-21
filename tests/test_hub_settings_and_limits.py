@@ -390,10 +390,11 @@ def test_list_routes_clamp_limit_between_1_and_1000(tmp_path: Path) -> None:
 
     wh, _ = store.create_webhook(slug="lim-hook", name="Lim Hook", agent="coder")
     for idx in range(3):
-        store.create_webhook_event(
+        store.admit_webhook_event(
             webhook_id=wh["id"],
             webhook_slug="lim-hook",
             webhook_name="Lim Hook",
+            replay_key=f"rk-lim-{idx}",
         )
 
     with store._tx() as conn:

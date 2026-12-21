@@ -6,14 +6,14 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from herdr_team.hub._reconciler_exit_and_lead import _SHELL_AGENTS
+from herdr_team.hub._reconciler_watchdog_helpers import LEAD_ROLE_LABEL_VALUES, LEAD_ROLES
 from herdr_team.hub.store_core import HubStore
 from herdr_team.identity import (
     IdentityContext,
     InvalidIdentityError,
     qualify_run_terminal,
 )
-from herdr_team.terminals import TerminalIndex, is_live_terminal
+from herdr_team.terminals import SHELL_AGENTS, TerminalIndex, is_live_terminal
 
 logger = logging.getLogger("herdr_team.hub_server")
 
@@ -35,7 +35,7 @@ def find_matching_live_labeled_terminal(
         else ((index.default_local if r_mach in index.local_aliases else r_mach) if r_mach else "")
     )
     for term in index.live_terminals:
-        if str(term.get("agent") or "").strip().lower() in _SHELL_AGENTS:
+        if str(term.get("agent") or "").strip().lower() in SHELL_AGENTS:
             continue
         labels = term.get("labels")
         if not isinstance(labels, dict) or str(labels.get("team.run") or "").strip() != run_id:
@@ -181,8 +181,15 @@ def enrich_starting_run_labels(
 
 _LEAD_LABEL_QUERIES: tuple[tuple[str, str], ...] = (
     ("team.lead", "1"),
-    ("team.role", "Team Lead"),
+    *((("team.role", val)) for val in LEAD_ROLE_LABEL_VALUES),
 )
+
+
+def _lead_label_matches(label_key: str, label_val: str, raw_val: Any) -> bool:
+    clean = str(raw_val or "").strip()
+    if label_key == "team.role":
+        return clean.lower() in LEAD_ROLES
+    return clean == label_val
 
 
 def enrich_lead_run_labels(
@@ -227,7 +234,7 @@ def enrich_lead_run_labels(
                 continue
             cand_labels = cand.get("labels")
             if isinstance(cand_labels, dict):
-                if str(cand_labels.get(label_key) or "").strip() != label_val:
+                if not _lead_label_matches(label_key, label_val, cand_labels.get(label_key)):
                     continue
                 verified_labels = dict(cand_labels)
             else:
@@ -239,7 +246,9 @@ def enrich_lead_run_labels(
                     logger.debug("Lead-run terminal detail lookup failed for %s: %s", raw_addr, exc)
                     continue
                 d_labels = detail.get("labels") if isinstance(detail, dict) else None
-                if not isinstance(d_labels, dict) or str(d_labels.get(label_key) or "").strip() != label_val:
+                if not isinstance(d_labels, dict) or not _lead_label_matches(
+                    label_key, label_val, d_labels.get(label_key)
+                ):
                     continue
                 verified_labels = dict(d_labels)
             match_key = raw_addr

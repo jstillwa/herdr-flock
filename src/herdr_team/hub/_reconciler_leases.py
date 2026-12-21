@@ -5,7 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 from herdr_team.beads import BeadsError
+from herdr_team.core.stage_labels import FAILED_LABELS
 from herdr_team.core.time import _parse_iso
+from herdr_team.hub._bd_ops import get_issue_brief
 from herdr_team.hub._reconciler_watchdog import (
     ReconcileTick,
     _bead_has_open_children,
@@ -71,14 +73,7 @@ def _free_bead_in_bd(
             current_lease = store.get_bead_lease(bead_id)
             if current_lease is not None and str(current_lease.get("status") or "") == "active":
                 return
-        issue: dict[str, Any] | None = None
-        if callable(getattr(bd_client, "get_issue", None)):
-            try:
-                raw_issue = bd_client.get_issue(bead_id, include_comments=False)
-            except TypeError:
-                raw_issue = bd_client.get_issue(bead_id)
-            if isinstance(raw_issue, dict):
-                issue = raw_issue
+        issue = get_issue_brief(bd_client, bead_id)
         if issue is not None and str(issue.get("status") or "").strip().lower() == "closed":
             return
         issue_assignee = str(issue.get("assignee") or "").strip() if issue is not None else ""
@@ -105,7 +100,7 @@ def _free_bead_in_bd(
             if eff_expected and (labels_present is None or f"agent:{eff_expected}" in labels_present):
                 bd_client.remove_label(bead_id, f"agent:{eff_expected}")
             if clear_reconciler_failed:
-                for lbl in ("stage:failed", "failed"):
+                for lbl in FAILED_LABELS:
                     if labels_present is None or lbl in labels_present:
                         bd_client.remove_label(bead_id, lbl)
         if comment and callable(getattr(bd_client, "add_comment", None)):

@@ -928,26 +928,30 @@ def test_snapshot_includes_all_queued_delivering_messages_and_held_webhooks(tmp_
 
         wh, _ = store.create_webhook(slug="ci-hook", name="CI Hook", agent="coder")
         wh_id = wh["id"]
-        old_held = store.create_webhook_event(
+        _, old_held, _ = store.admit_webhook_event(
             webhook_id=wh_id,
             webhook_slug="ci-hook",
             webhook_name="CI Hook",
+            replay_key="rk-old-held",
             status="held",
             event_type="push",
         )
+        assert old_held is not None
         with store._tx() as conn:
             conn.execute(
                 "UPDATE webhook_events SET received_at = '2025-01-01T00:00:00+00:00' WHERE id = ?",
                 (old_held["id"],),
             )
         for i in range(120):
-            ev = store.create_webhook_event(
+            _, ev, _ = store.admit_webhook_event(
                 webhook_id=wh_id,
                 webhook_slug="ci-hook",
                 webhook_name="CI Hook",
+                replay_key=f"rk-disp-{i}",
                 status="dispatched",
                 event_type="push",
             )
+            assert ev is not None
             with store._tx() as conn:
                 conn.execute(
                     "UPDATE webhook_events SET received_at = ? WHERE id = ?",

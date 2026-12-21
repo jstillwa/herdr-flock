@@ -708,3 +708,74 @@ def delete_message(db: HubDatabase, msg_id: str) -> bool:
         if cur.rowcount > 0 or reclaimed:
             db.advance_revision_locked()
     return cur.rowcount > 0
+
+
+def list_exit_candidates_conn(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    bare_term: str,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Return recent note/request messages that may represent an `/exit` command targeting a run."""
+    eff_limit = max(1, min(1000, int(limit)))
+    rows = conn.execute(
+        "SELECT id, run_id, from_addr, to_addr, kind, status, last_error, body, created_at, identity_state "
+        "FROM messages "
+        "WHERE kind IN ('note', 'request') "
+        "AND ((? != '' AND run_id = ?) OR (? != '' AND substr(to_addr, instr(to_addr, '/') + 1) = ?)) "
+        "ORDER BY created_at DESC, rowid DESC "
+        "LIMIT ?",
+        (run_id, run_id, bare_term, bare_term, eff_limit),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def find_silence_evidence_conn(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    bare_ids: list[str],
+    req_limit: int = 100,
+    reply_limit: int = 100,
+    q_limit: int = 50,
+) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Fetch pending recipients, delivered requests, outbound replies, and questions atomically."""
+    if not bare_ids:
+        return [], [], [], []
+    slots = ", ".join("?" for _ in bare_ids)
+    pending_rows = conn.execute(
+        f"SELECT DISTINCT to_addr FROM messages "  # nosec B608  # slots is '?' placeholders
+        f"WHERE status IN ('queued', 'delivering') AND identity_state != 'unresolved' "
+        f"AND substr(to_addr, instr(to_addr, '/') + 1) IN ({slots})",
+        bare_ids,
+    ).fetchall()
+    req_rows = conn.execute(
+        f"SELECT id, from_addr, to_addr, body, delivered_at, created_at FROM messages "  # nosec B608  # slots is '?' placeholders
+        f"WHERE status = 'delivered' AND kind = 'request' "
+        f"AND delivered_at IS NOT NULL AND delivered_at != '' "
+        f"AND identity_state != 'unresolved' "
+        f"AND substr(to_addr, instr(to_addr, '/') + 1) IN ({slots}) "
+        f"ORDER BY delivered_at DESC, created_at DESC, rowid DESC LIMIT ?",
+        [*bare_ids, max(1, int(req_limit))],
+    ).fetchall()
+    reply_rows = conn.execute(
+        f"SELECT from_addr, kind, body, created_at FROM messages "  # nosec B608  # slots is '?' placeholders
+        f"WHERE identity_state != 'unresolved' "
+        f"AND substr(from_addr, instr(from_addr, '/') + 1) IN ({slots}) "
+        f"ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        [*bare_ids, max(1, int(reply_limit))],
+    ).fetchall()
+    q_rows = conn.execute(
+        f"SELECT terminal, run_id, created_at FROM questions "  # nosec B608  # slots is '?' placeholders
+        f"WHERE identity_state != 'unresolved' "
+        f"AND (run_id = ? OR substr(terminal, instr(terminal, '/') + 1) IN ({slots})) "
+        f"ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        [run_id, *bare_ids, max(1, int(q_limit))],
+    ).fetchall()
+    return (
+        [str(r["to_addr"] or "") for r in pending_rows],
+        [dict(r) for r in req_rows],
+        [dict(r) for r in reply_rows],
+        [dict(r) for r in q_rows],
+    )

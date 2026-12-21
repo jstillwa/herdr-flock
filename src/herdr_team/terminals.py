@@ -53,12 +53,14 @@ from herdr_team.identity import (
 )
 
 SHEPHERD_LABEL = "team.shepherd"
+SHELL_AGENTS: frozenset[str] = frozenset({"sh", "bash", "zsh", "fish", "pwsh", "dash", "nu", "ksh", "csh", "tcsh"})
 
 __all__ = [
     "HUMAN_SENTINEL",
     "IDENTITY_CAPABILITY",
     "IDENTITY_VERSION",
     "SERVICE_SENDERS",
+    "SHELL_AGENTS",
     "SHEPHERD_LABEL",
     "IdentityCache",
     "IdentityContext",

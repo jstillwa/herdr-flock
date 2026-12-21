@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from herdr_team._config_upgrade import DEFAULT_UPGRADE_REPO
 from herdr_team.chains import dispatch_chain_step
-from herdr_team.core.stage_labels import STAGE_NEEDS_HUMAN
+from herdr_team.core.stage_labels import NEEDS_HUMAN_LABELS
 from herdr_team.core.time import _utc_iso
 from herdr_team.hub._reconciler_starting import enrich_reconcile_labels
 from herdr_team.hub._runtime_helpers import (
@@ -283,13 +283,13 @@ class HubSupervisor:
                             try:
                                 ctx.bd_client.update_issue(
                                     bead_id,
-                                    remove_labels=[STAGE_NEEDS_HUMAN, "needs-human"],
+                                    remove_labels=list(NEEDS_HUMAN_LABELS),
                                 )
                                 return
                             except Exception as exc:
                                 logger.debug("Background remove_labels failed for %s: %s", bead_id, exc)
                         if callable(getattr(ctx.bd_client, "remove_label", None)):
-                            for lbl in (STAGE_NEEDS_HUMAN, "needs-human"):
+                            for lbl in NEEDS_HUMAN_LABELS:
                                 try:
                                     ctx.bd_client.remove_label(bead_id, lbl)
                                 except Exception:

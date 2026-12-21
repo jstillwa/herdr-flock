@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from herdr_team._worktree_probe import normalize_worktree_path
 from herdr_team.core.errors import _BadRequest, _clamp_limit, _parse_bool
 from herdr_team.hub.context import HubContext
 from herdr_team.hub.http import _parse_json_object
@@ -36,6 +37,61 @@ def _parse_verify_timeout_sec(raw_timeout: Any) -> float:
     if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or float(raw_timeout) <= 0:
         raise _BadRequest("verify_timeout_sec_must_be_positive_number")
     return float(raw_timeout)
+
+
+def _validate_merge_run_identifiers(
+    run: dict[str, Any] | None,
+    *,
+    run_id: str,
+    bead_id: str,
+    caller_repo: str,
+    caller_branch: str,
+) -> None:
+    if run is None:
+        return
+    r_id = str(run.get("id") or "").strip()
+    r_bead = str(run.get("bead_id") or "").strip()
+    r_repo = str(run.get("repo") or "").strip()
+    r_branch = str(run.get("branch") or "").strip()
+    if run_id and r_id and run_id != r_id:
+        raise _BadRequest(f"merge_identifier_mismatch: run_id '{run_id}' != resolved run '{r_id}'")
+    if bead_id and r_bead and bead_id != r_bead:
+        raise _BadRequest(f"merge_identifier_mismatch: bead_id '{bead_id}' != run bead_id '{r_bead}'")
+    if caller_repo and r_repo and normalize_worktree_path(caller_repo) != normalize_worktree_path(r_repo):
+        raise _BadRequest(f"merge_identifier_mismatch: repo '{caller_repo}' != run repo '{r_repo}'")
+    if caller_branch and r_branch and caller_branch != r_branch:
+        raise _BadRequest(f"merge_identifier_mismatch: branch '{caller_branch}' != run branch '{r_branch}'")
+
+
+def _register_merge_queue_item_actions(router: APIRouter, ctx: HubContext) -> None:
+    @router.post("/merge-queue/{item_id}/retry")
+    async def retry_merge_queue_item_endpoint(item_id: str, request: Request) -> JSONResponse:
+        body = await _parse_json_object(request, allow_empty=True)
+        raw_v = body.get("verify_cmd")
+        if raw_v is not None and not isinstance(raw_v, str):
+            raise _BadRequest("verify_cmd_must_be_string")
+        raw_allow = body.get("allow_unverified")
+        allow_unverified = None if raw_allow is None else _parse_bool(raw_allow, "allow_unverified")
+        auto_process = _parse_bool(body.get("auto_process"), "auto_process", default=True)
+        code, payload = await asyncio.to_thread(
+            ctx.store.retry_merge_queue_item,
+            item_id,
+            verify_cmd=raw_v,
+            allow_unverified=allow_unverified,
+        )
+        if code == 200 and auto_process:
+            ctx.dispatch_merge_queue_async(str(payload.get("repo_key") or ""))
+        return JSONResponse(status_code=code, content=payload)
+
+    @router.post("/merge-queue/{item_id}/cancel")
+    async def cancel_merge_queue_item_endpoint(item_id: str) -> JSONResponse:
+        code, payload = await asyncio.to_thread(ctx.store.cancel_merge_queue_item, item_id)
+        return JSONResponse(status_code=code, content=payload)
+
+    @router.delete("/merge-queue/{item_id}")
+    async def delete_merge_queue_item_endpoint(item_id: str) -> JSONResponse:
+        code, payload = await asyncio.to_thread(ctx.store.cancel_merge_queue_item, item_id)
+        return JSONResponse(status_code=code, content=payload)
 
 
 def build_router(ctx: HubContext) -> APIRouter:
@@ -97,6 +153,14 @@ def build_router(ctx: HubContext) -> APIRouter:
                     "repair_reasons": run.get("repair_reasons", []),
                 },
             )
+
+        _validate_merge_run_identifiers(
+            run,
+            run_id=run_id,
+            bead_id=bead_id,
+            caller_repo=str(body.get("repo") or "").strip(),
+            caller_branch=str(body.get("branch") or "").strip(),
+        )
 
         repo = str(body.get("repo") or (run or {}).get("repo") or "").strip()
         branch = str(body.get("branch") or (run or {}).get("branch") or "").strip()
@@ -188,33 +252,5 @@ def build_router(ctx: HubContext) -> APIRouter:
             return JSONResponse(status_code=200, content={"processed": False, "reason": "empty"})
         return JSONResponse(status_code=200, content={"processed": True, "item": item})
 
-    @router.post("/merge-queue/{item_id}/retry")
-    async def retry_merge_queue_item_endpoint(item_id: str, request: Request) -> JSONResponse:
-        body = await _parse_json_object(request, allow_empty=True)
-        raw_v = body.get("verify_cmd")
-        if raw_v is not None and not isinstance(raw_v, str):
-            raise _BadRequest("verify_cmd_must_be_string")
-        raw_allow = body.get("allow_unverified")
-        allow_unverified = None if raw_allow is None else _parse_bool(raw_allow, "allow_unverified")
-        auto_process = _parse_bool(body.get("auto_process"), "auto_process", default=True)
-        code, payload = await asyncio.to_thread(
-            ctx.store.retry_merge_queue_item,
-            item_id,
-            verify_cmd=raw_v,
-            allow_unverified=allow_unverified,
-        )
-        if code == 200 and auto_process:
-            ctx.dispatch_merge_queue_async(str(payload.get("repo_key") or ""))
-        return JSONResponse(status_code=code, content=payload)
-
-    @router.post("/merge-queue/{item_id}/cancel")
-    async def cancel_merge_queue_item_endpoint(item_id: str) -> JSONResponse:
-        code, payload = await asyncio.to_thread(ctx.store.cancel_merge_queue_item, item_id)
-        return JSONResponse(status_code=code, content=payload)
-
-    @router.delete("/merge-queue/{item_id}")
-    async def delete_merge_queue_item_endpoint(item_id: str) -> JSONResponse:
-        code, payload = await asyncio.to_thread(ctx.store.cancel_merge_queue_item, item_id)
-        return JSONResponse(status_code=code, content=payload)
-
+    _register_merge_queue_item_actions(router, ctx)
     return router

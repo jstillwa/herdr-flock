@@ -200,59 +200,6 @@ class WebhookEventsRepo:
             assert row is not None
             return "created", self._row_to_webhook_event(row), None
 
-    def create_webhook_event(
-        self,
-        *,
-        webhook_id: str,
-        webhook_slug: str,
-        webhook_name: str,
-        status: str = "held",
-        source_ip: str = "",
-        event_type: str = "",
-        headers: dict[str, str] | None = None,
-        payload_preview: str = "",
-        rendered_prompt: str = "",
-    ) -> dict[str, Any]:
-        if status not in _WEBHOOK_EVENT_STATUSES:
-            raise _BadRequest(f"invalid_webhook_event_status: {status}")
-        eid = secrets.token_hex(6)
-        now = _utc_iso()
-        headers_json = json.dumps(dict(headers or {}))
-        with self.db.tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO webhook_events (
-                    id, webhook_id, webhook_slug, webhook_name, status,
-                    source_ip, event_type, headers_json, payload_preview,
-                    rendered_prompt, run_id, terminal, summary, error,
-                    received_at, decided_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', ?, NULL)
-                """,
-                (
-                    eid,
-                    webhook_id,
-                    webhook_slug,
-                    webhook_name,
-                    status,
-                    source_ip,
-                    event_type,
-                    headers_json,
-                    payload_preview,
-                    rendered_prompt,
-                    now,
-                ),
-            )
-            conn.execute(
-                "UPDATE webhooks SET last_triggered_at = ? WHERE id = ?",
-                (now, webhook_id),
-            )
-            row = conn.execute(
-                "SELECT * FROM webhook_events WHERE id = ?",
-                (eid,),
-            ).fetchone()
-            assert row is not None
-            return self._row_to_webhook_event(row)
-
     def list_webhook_events_locked(
         self,
         *,

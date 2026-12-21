@@ -134,55 +134,30 @@ class QuestionsRepo:
         now = _utc_iso()
         opts_json = json.dumps(list(options or []))
         with self.db.tx() as conn:
-            q_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(questions)").fetchall()}
-            if {"answer_source", "asked_turn", "terminal_wait_turn"}.issubset(q_cols):
-                conn.execute(
-                    """
-                    INSERT INTO questions (
-                        id, bead_id, run_id, agent, terminal, lead_addr,
-                        question, options_json, recommended, multi, status,
-                        answer, chosen_json, answer_source, asked_turn, terminal_wait_turn,
-                        created_at, answered_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '', ?, NULL, ?, NULL)
-                    """,
-                    (
-                        qid,
-                        bead_id,
-                        run_id,
-                        agent,
-                        terminal,
-                        lead_addr,
-                        question,
-                        opts_json,
-                        recommended,
-                        1 if multi else 0,
-                        asked_turn,
-                        now,
-                    ),
-                )
-            else:
-                conn.execute(
-                    """
-                    INSERT INTO questions (
-                        id, bead_id, run_id, agent, terminal, lead_addr,
-                        question, options_json, recommended, multi, status,
-                        answer, chosen_json, created_at, answered_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, NULL)
-                    """,
-                    (
-                        qid,
-                        bead_id,
-                        run_id,
-                        agent,
-                        terminal,
-                        lead_addr,
-                        question,
-                        opts_json,
-                        recommended,
-                        1 if multi else 0,
-                        now,
-                    ),
-                )
+            conn.execute(
+                """
+                INSERT INTO questions (
+                    id, bead_id, run_id, agent, terminal, lead_addr,
+                    question, options_json, recommended, multi, status,
+                    answer, chosen_json, answer_source, asked_turn, terminal_wait_turn,
+                    created_at, answered_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '', ?, NULL, ?, NULL)
+                """,
+                (
+                    qid,
+                    bead_id,
+                    run_id,
+                    agent,
+                    terminal,
+                    lead_addr,
+                    question,
+                    opts_json,
+                    recommended,
+                    1 if multi else 0,
+                    asked_turn,
+                    now,
+                ),
+            )
             row = conn.execute("SELECT * FROM questions WHERE id = ?", (qid,)).fetchone()
             assert row is not None
             return self.row_to_question(row)
@@ -358,21 +333,14 @@ class QuestionsRepo:
                             f"(1-based 1..{len(options)}: {opts_desc})"
                         )
 
-            q_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(questions)").fetchall()}
-            if "answer_source" in q_cols:
-                conn.execute(
-                    """
-                    UPDATE questions
-                    SET status = 'answered', answer = ?, chosen_json = ?, answer_source = ?, answered_at = ?
-                    WHERE id = ?
-                    """,
-                    (answer, eff_chosen_json, eff_source, now, qid),
-                )
-            else:
-                conn.execute(
-                    "UPDATE questions SET status = 'answered', answer = ?, chosen_json = ?, answered_at = ? WHERE id = ?",
-                    (answer, eff_chosen_json, now, qid),
-                )
+            conn.execute(
+                """
+                UPDATE questions
+                SET status = 'answered', answer = ?, chosen_json = ?, answer_source = ?, answered_at = ?
+                WHERE id = ?
+                """,
+                (answer, eff_chosen_json, eff_source, now, qid),
+            )
             run_id = str(row["run_id"] or "")
             project = ""
             run_lead = ""

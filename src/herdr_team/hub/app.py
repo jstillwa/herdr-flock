@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse
 
 from herdr_team import __version__ as _FALLBACK_VERSION
 from herdr_team._install_meta import detect_local_cli_install
-from herdr_team.core.errors import _BadRequest, _Conflict
+from herdr_team.core.errors import HubError, _BadRequest, _Conflict
 from herdr_team.core.time import _utc_iso
 from herdr_team.herdr import (
     default_json_hc_runner as _default_hc_runner,
@@ -46,7 +46,6 @@ from herdr_team.hub.runtime import (
     resolve_hub_options_and_deps,
 )
 from herdr_team.hub.store_core import HubStore
-from herdr_team.hub_client import HubError
 from herdr_team.identity import (
     IdentityError,
     discover_identity_context,

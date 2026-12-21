@@ -300,7 +300,7 @@ def _format_request_preview(body: str, limit: int = 120) -> str:
     return text or "(empty)"
 
 
-def _find_silence_candidate_locked(
+def _find_silence_candidate(
     tick: ReconcileTick,
     run: Mapping[str, Any],
     *,
@@ -309,26 +309,12 @@ def _find_silence_candidate_locked(
     lead_addr: str,
     idle_since: str | None,
 ) -> tuple[dict[str, Any], float] | None:
-    conn = tick.store.db.conn
-    slots = ", ".join("?" for _ in bare_ids)
-    pending_rows = conn.execute(
-        f"SELECT DISTINCT to_addr FROM messages "  # nosec B608  # slots is '?' placeholders
-        f"WHERE status IN ('queued', 'delivering') AND identity_state != 'unresolved' "
-        f"AND substr(to_addr, instr(to_addr, '/') + 1) IN ({slots})",
-        bare_ids,
-    ).fetchall()
-    if any(_matches_any_terminal(tick, str(r["to_addr"] or ""), worker_addrs) for r in pending_rows):
+    pending_to_addrs, req_rows, reply_rows, q_rows = tick.store.find_silence_evidence(
+        run_id=str(run.get("id") or "").strip(),
+        bare_ids=bare_ids,
+    )
+    if any(_matches_any_terminal(tick, addr, worker_addrs) for addr in pending_to_addrs):
         return None
-
-    req_rows = conn.execute(
-        f"SELECT id, from_addr, to_addr, body, delivered_at, created_at FROM messages "  # nosec B608  # slots is '?' placeholders
-        f"WHERE status = 'delivered' AND kind = 'request' "
-        f"AND delivered_at IS NOT NULL AND delivered_at != '' "
-        f"AND identity_state != 'unresolved' "
-        f"AND substr(to_addr, instr(to_addr, '/') + 1) IN ({slots}) "
-        f"ORDER BY delivered_at DESC, created_at DESC, rowid DESC LIMIT 100",
-        bare_ids,
-    ).fetchall()
 
     latest_req: dict[str, Any] | None = None
     for row in req_rows:
@@ -363,13 +349,6 @@ def _find_silence_candidate_locked(
     if elapsed < tick.idle_watchdog_sec:
         return None
 
-    reply_rows = conn.execute(
-        f"SELECT from_addr, kind, body, created_at FROM messages "  # nosec B608  # slots is '?' placeholders
-        f"WHERE identity_state != 'unresolved' "
-        f"AND substr(from_addr, instr(from_addr, '/') + 1) IN ({slots}) "
-        f"ORDER BY created_at DESC, rowid DESC LIMIT 100",
-        bare_ids,
-    ).fetchall()
     for row in reply_rows:
         if not _matches_any_terminal(tick, str(row["from_addr"] or ""), worker_addrs):
             continue
@@ -379,13 +358,6 @@ def _find_silence_candidate_locked(
             return None
 
     run_id = str(run.get("id") or "").strip()
-    q_rows = conn.execute(
-        f"SELECT terminal, run_id, created_at FROM questions "  # nosec B608  # slots is '?' placeholders
-        f"WHERE identity_state != 'unresolved' "
-        f"AND (run_id = ? OR substr(terminal, instr(terminal, '/') + 1) IN ({slots})) "
-        f"ORDER BY created_at DESC, rowid DESC LIMIT 50",
-        [run_id, *bare_ids],
-    ).fetchall()
     for row in q_rows:
         q_term = str(row["terminal"] or "").strip()
         q_run = str(row["run_id"] or "").strip()
@@ -439,15 +411,14 @@ def evaluate_unanswered_lead_request_silence(
 
     lead_addr = str(run.get("lead_addr") or "").strip()
     eff_idle_since = idle_since_override if use_idle_since_override else run.get("idle_since")
-    with tick.store.db.lock:
-        found = _find_silence_candidate_locked(
-            tick,
-            run,
-            worker_addrs=worker_addrs,
-            bare_ids=bare_ids,
-            lead_addr=lead_addr,
-            idle_since=str(eff_idle_since) if eff_idle_since else None,
-        )
+    found = _find_silence_candidate(
+        tick,
+        run,
+        worker_addrs=worker_addrs,
+        bare_ids=bare_ids,
+        lead_addr=lead_addr,
+        idle_since=str(eff_idle_since) if eff_idle_since else None,
+    )
     if found is None:
         return None
 

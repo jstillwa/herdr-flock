@@ -178,6 +178,7 @@ _WEBHOOK_PUBLIC_COLS = (
     "require_approval, target_mode, agent, team_slug, project, machine, repo, "
     "bypass_permissions, allow_unscoped, prompt_template, last_triggered_at, created_at, updated_at"
 )
+_WEBHOOK_SELECT_COLS = f"{_WEBHOOK_PUBLIC_COLS}, ci_loop, ci_max_retries, payload_filter_json, identity_state"
 
 
 def _sanitize_webhook_event_label(value: str) -> str:
@@ -278,6 +279,7 @@ __all__ = [
     "_WEBHOOK_EVENT_HEADER_ALLOWLISTS",
     "_WEBHOOK_EVENT_STATUSES",
     "_WEBHOOK_PUBLIC_COLS",
+    "_WEBHOOK_SELECT_COLS",
     "_WEBHOOK_SLUG_RE",
     "_render_webhook_prompt",
     "_resolve_webhook_event_metadata",

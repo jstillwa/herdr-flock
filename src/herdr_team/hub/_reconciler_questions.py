@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
 from herdr_team.core.errors import _Conflict
+from herdr_team.core.stage_labels import FAILED_LABELS, NEEDS_HUMAN_LABELS
 from herdr_team.core.time import _parse_iso
-from herdr_team.hub._reconciler_exit_and_lead import (
-    _SHELL_AGENTS,
-    is_lead_target_live,
+from herdr_team.hub._bd_ops import (
+    filter_removable_bd_labels as _filter_removable_bd_labels,
 )
+from herdr_team.hub._bd_ops import (
+    get_issue_brief as _get_bd_issue_brief,
+)
+from herdr_team.hub._reconciler_exit_and_lead import is_lead_target_live
 from herdr_team.hub._reconciler_exit_and_lead import (
     is_live_worker_terminal as _is_live_worker_terminal,
 )
 from herdr_team.hub._reconciler_watchdog import ReconcileTick
 from herdr_team.identity import InvalidIdentityError
-from herdr_team.terminals import extract_status
+from herdr_team.terminals import SHELL_AGENTS, extract_status
 
 _CHAIN_DISPATCH_SINK: ContextVar[Callable[[str, dict[str, Any]], None] | None] = ContextVar(
     "herdr_chain_dispatch_sink",
@@ -34,35 +38,6 @@ def bind_chain_dispatch_sink(sink: Callable[[str, dict[str, Any]], None] | None)
         yield
     finally:
         _CHAIN_DISPATCH_SINK.reset(token)
-
-
-def _get_bd_issue_brief(bd_client: Any, bead_id: str) -> dict[str, Any] | None:
-    """Fetch a bead issue dict without comments when bd_client supports get_issue."""
-    get_issue = getattr(bd_client, "get_issue", None)
-    if not callable(get_issue):
-        return None
-    try:
-        issue = get_issue(bead_id, include_comments=False)
-    except TypeError:
-        issue = get_issue(bead_id)
-    return issue if isinstance(issue, dict) else None
-
-
-def _filter_removable_bd_labels(
-    bd_client: Any,
-    bead_id: str,
-    candidates: Sequence[str],
-    *,
-    fallback: Sequence[str] | None = None,
-) -> list[str]:
-    """Return labels from `candidates` currently present on an open bead, or [] if closed."""
-    issue = _get_bd_issue_brief(bd_client, bead_id)
-    if issue is None:
-        return list(candidates if fallback is None else fallback)
-    if str(issue.get("status") or "").strip().lower() == "closed":
-        return []
-    present = set(issue.get("labels") or ())
-    return [lbl for lbl in candidates if lbl in present]
 
 
 def _is_delivered_after(delivered_at: str, created_at: str) -> bool:
@@ -105,7 +80,7 @@ def _reconcile_pending_question_terminal_replies(tick: ReconcileTick) -> list[di
         if (
             live_term is None
             or live_term.get("state") != "live"
-            or str(live_term.get("agent") or "").strip().lower() in _SHELL_AGENTS
+            or str(live_term.get("agent") or "").strip().lower() in SHELL_AGENTS
         ):
             continue
         if tick.index._term_machine_id(live_term) not in tick.reconcilable_machines:
@@ -163,7 +138,7 @@ def _reconcile_pending_question_terminal_replies(tick: ReconcileTick) -> list[di
                     labels_to_remove = _filter_removable_bd_labels(
                         tick.bd_client,
                         bead_id,
-                        ("stage:needs-human", "needs-human"),
+                        NEEDS_HUMAN_LABELS,
                     )
                     for lbl in labels_to_remove:
                         tick.bd_client.remove_label(bead_id, lbl)
@@ -196,8 +171,8 @@ def _heal_live_exited_runs(
                     labels_to_remove = _filter_removable_bd_labels(
                         tick.bd_client,
                         run["bead_id"],
-                        ("stage:failed", "failed"),
-                        fallback=("stage:failed",),
+                        FAILED_LABELS,
+                        fallback=(FAILED_LABELS[0],),
                     )
                     for lbl in labels_to_remove:
                         tick.bd_client.remove_label(run["bead_id"], lbl)

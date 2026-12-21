@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from herdr_team.herdr import HcRunner, hc_interrupt, hc_read
+from herdr_team.hub._bd_ops import get_issue_brief, list_issues_filtered
 from herdr_team.hub._reconciler_exit_and_lead import resolve_live_lead_target
 from herdr_team.hub.store_core import HubStore
 from herdr_team.identity import (
@@ -537,52 +538,41 @@ def _bead_has_open_children(
 
     has_open = False
     saw_authoritative = False
-    get_issue = getattr(bd_client, "get_issue", None)
-    if callable(get_issue):
+    if callable(getattr(bd_client, "get_issue", None)):
         try:
-            try:
-                issue = get_issue(
-                    clean_bead,
-                    include_comments=False,
-                    include_dependents=True,
-                    brief_deps=True,
-                )
-            except TypeError:
-                issue = get_issue(clean_bead)
+            issue = get_issue_brief(
+                bd_client,
+                clean_bead,
+                include_comments=False,
+                include_dependents=True,
+                brief_deps=True,
+            )
             if isinstance(issue, dict):
                 has_open, saw_authoritative = _issue_has_open_children(issue, clean_bead)
         except Exception:
             cache[clean_bead] = False
             return False
 
-    if not has_open and not saw_authoritative:
-        list_issues = getattr(bd_client, "list_issues", None)
-        if callable(list_issues):
-            try:
-                try:
-                    items = list_issues(all_issues=False, parent=clean_bead, brief=True)
-                except TypeError:
-                    try:
-                        items = list_issues(all_issues=False, parent=clean_bead)
-                    except TypeError:
-                        items = list_issues(parent=clean_bead)
-                if isinstance(items, list):
-                    prefix = f"{clean_bead}."
-                    for item in items:
-                        if not isinstance(item, dict):
-                            continue
-                        cid = str(item.get("id") or "").strip()
-                        if not cid or cid == clean_bead:
-                            continue
-                        status = str(item.get("status") or "").strip().lower()
-                        if status == "closed":
-                            continue
-                        parent_val = str(item.get("parent_id") or item.get("parent") or "").strip()
-                        if parent_val == clean_bead or cid.startswith(prefix):
-                            has_open = True
-                            break
-            except Exception:
-                has_open = False
+    if not has_open and not saw_authoritative and callable(getattr(bd_client, "list_issues", None)):
+        try:
+            items = list_issues_filtered(bd_client, all_issues=False, parent=clean_bead, brief=True)
+            if isinstance(items, list):
+                prefix = f"{clean_bead}."
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    cid = str(item.get("id") or "").strip()
+                    if not cid or cid == clean_bead:
+                        continue
+                    status = str(item.get("status") or "").strip().lower()
+                    if status == "closed":
+                        continue
+                    parent_val = str(item.get("parent_id") or item.get("parent") or "").strip()
+                    if parent_val == clean_bead or cid.startswith(prefix):
+                        has_open = True
+                        break
+        except Exception:
+            has_open = False
 
     cache[clean_bead] = has_open
     return has_open
@@ -635,7 +625,9 @@ class ReconcileTick:
     errors: list[str] = field(default_factory=list)
 
 
-_LEAD_ROLES: frozenset[str] = frozenset({"team lead", "lead", "orchestrator"})
+LEAD_ROLES: frozenset[str] = frozenset({"team lead", "lead", "orchestrator"})
+LEAD_ROLE_LABEL_VALUES: tuple[str, ...] = ("Team Lead", "team lead", "Lead", "lead", "Orchestrator", "orchestrator")
+_LEAD_ROLES = LEAD_ROLES
 
 
 def _is_truthy_label(val: Any) -> bool:

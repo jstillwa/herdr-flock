@@ -16,7 +16,6 @@ from herdr_team.hub.http import (
     _etag_matches,
     _parse_json_object,
     format_weak_etag,
-    json_response_maybe_gzip,
 )
 from herdr_team.hub.reconciler import reconcile_once
 from herdr_team.hub.roster_loader import _agent_payload
@@ -97,10 +96,12 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
     with ctx.snapshot_lock:
         entries, file_teams = ctx.read_roster_and_sync_revision()
         with ctx.activity_lock:
-            if bd_ok:
-                ctx.sync_bd_snapshot_and_revision(beads, ready_ids, fetch_gen=fetch_gen)
-            elif not ctx._has_bd_snapshot:
-                ctx._bd_sync_meta["served_without_bd"] = True
+            beads, ready_ids = ctx.resolve_bd_snapshot_locked(
+                beads,
+                ready_ids,
+                bd_ok=bd_ok,
+                fetch_gen=fetch_gen,
+            )
             etag = _snapshot_etag(ctx, request)
             if _etag_matches(if_none_match, etag):
                 return Response(
@@ -114,10 +115,6 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
             activity_items = {k: dict(v) for k, v in ctx.activity_cache.items()}
             activity_version = int(ctx.activity_meta.get("version") or 0)
             terminals_list = ctx.cached_terminals_locked()
-            if bd_ok and fetch_gen < int(ctx._bd_sync_meta.get("committed_gen", 0)):
-                cached_beads, cached_ready = ctx._last_bd_snapshot
-                beads = [dict(b) for b in cached_beads]
-                ready_ids = set(cached_ready)
         snap = ctx.store.snapshot_state()
     rev = snap["revision"]
     etag = format_weak_etag(rev)
@@ -181,12 +178,10 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
         "activity": activity_items,
         "updates": ctx.updates_payload(),
     }
-    return json_response_maybe_gzip(
+    return ctx.json_snapshot_response(
         request,
         payload,
         headers={"ETag": etag, "Cache-Control": "no-cache"},
-        gz_cache=ctx._snapshot_gz_cache,
-        gz_cache_lock=ctx._snapshot_gz_lock,
         cache_key=(rev, activity_version),
     )
 

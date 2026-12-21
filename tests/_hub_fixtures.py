@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import sqlite3
 import subprocess
 import threading
 import time
@@ -413,3 +414,105 @@ def _snap_with_terms(terms: list[dict[str, Any]]) -> dict[str, Any]:
         core_name="dev-host-1",
         terminals=terms,
     ).hub_runner(["ls", "--all", "--json"])
+
+
+def seed_legacy_v14_db(db_path: Path) -> dict[str, str]:
+    """Create a schema-v14 SQLite DB seeded via raw SQL (no current HubStore writes)."""
+    from herdr_team.hub import migrations
+
+    legacy_migs = [(v, fn) for v, fn in migrations.MIGRATIONS if v <= 14]
+    orig_migs = migrations.MIGRATIONS
+    migrations.MIGRATIONS = legacy_migs
+    conn = sqlite3.connect(str(db_path))
+    try:
+        migrations.run_migrations(conn)
+        ts1 = "2020-01-01T00:00:01+00:00"
+        ts2 = "2020-01-01T00:00:02+00:00"
+        ts3 = "2020-01-01T00:00:03+00:00"
+        conn.executemany(
+            """
+            INSERT INTO runs (
+                id, bead_id, agent, machine, terminal, lead_addr, status,
+                is_temp, started_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)
+            """,
+            [
+                ("run-canon", "bd-canon", "coder", "core:H", "core:H/t1", "human", 1, ts1, ts1),
+                ("run-legacy", "bd-legacy", "coder", "local", "local/t12", "t0", 0, ts2, ts2),
+                ("run-conflict", "bd-conflict", "coder", "core:A", "core:B/t12", "core:H/t1", 1, ts3, ts3),
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO messages (
+                id, from_addr, to_addr, bead_id, run_id, kind, mode, body, created_at, status
+            ) VALUES (?, ?, ?, '', ?, 'request', 'send', ?, ?, 'queued')
+            """,
+            [
+                ("msg-canon", "human", "core:H/t1", "", "canon msg", ts1),
+                ("msg-legacy", "t0", "t12", "run-legacy", "legacy msg", ts2),
+                ("msg-ambig", "automation", "box/t5", "", "ambig recipient", ts3),
+            ],
+        )
+        conn.execute(
+            """
+            INSERT INTO questions (
+                id, bead_id, run_id, agent, terminal, lead_addr, question, created_at, status
+            ) VALUES ('q-legacy', 'bd-legacy', 'run-legacy', '', 'local/t12', 't0', 'Which branch?', ?, 'pending')
+            """,
+            (ts1,),
+        )
+        conn.executemany(
+            """
+            INSERT INTO automations (
+                id, name, agent, machine, prompt, next_run_at, created_at, updated_at
+            ) VALUES (?, ?, 'coder', ?, 'check', ?, ?, ?)
+            """,
+            [
+                ("auto-wildcard", "wildcard", "", ts1, ts1, ts1),
+                ("auto-legacy", "legacy-target", "local", ts1, ts1, ts1),
+            ],
+        )
+        conn.execute(
+            """
+            INSERT INTO automation_runs (
+                id, automation_id, status, terminal, started_at
+            ) VALUES ('ar-legacy', 'auto-legacy', 'succeeded', 'local/t12', ?)
+            """,
+            (ts1,),
+        )
+        conn.execute(
+            """
+            INSERT INTO webhooks (
+                id, slug, name, enabled, secret_hash, signing_secret,
+                target_mode, agent, machine, created_at, updated_at
+            ) VALUES ('wh-legacy', 'legacy-hook', 'Legacy Hook', 1, 'hash', 'whsec_test', 'persistent', 'coder', 'box', ?, ?)
+            """,
+            (ts1, ts1),
+        )
+        conn.execute(
+            """
+            INSERT INTO webhook_events (
+                id, webhook_id, webhook_slug, webhook_name, status, terminal, received_at
+            ) VALUES ('ev-legacy', 'wh-legacy', 'legacy-hook', 'Legacy Hook', 'held', 'box/t9', ?)
+            """,
+            (ts1,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+        migrations.MIGRATIONS = orig_migs
+    return {
+        "r_canon": "run-canon",
+        "r_legacy": "run-legacy",
+        "r_conflict": "run-conflict",
+        "m_canon": "msg-canon",
+        "m_legacy": "msg-legacy",
+        "m_ambig": "msg-ambig",
+        "q_legacy": "q-legacy",
+        "a_wildcard": "auto-wildcard",
+        "a_legacy": "auto-legacy",
+        "ar_legacy": "ar-legacy",
+        "w_legacy": "wh-legacy",
+        "ev_legacy": "ev-legacy",
+    }

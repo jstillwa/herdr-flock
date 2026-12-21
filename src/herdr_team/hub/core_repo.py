@@ -51,10 +51,10 @@ class CoreRepo:
             return default
         return str(row["value"])
 
-    def set_setting(self, key: str, value: Any) -> dict[str, Any]:
+    def set_setting(self, key: str, value: Any, *, bump_revision: bool = True) -> dict[str, Any]:
         now = _utc_iso()
         str_val = str(value)
-        with self.db.tx() as conn:
+        with self.db.tx(bump_revision=bump_revision) as conn:
             conn.execute(
                 """
                 INSERT INTO hub_settings (key, value, updated_at)

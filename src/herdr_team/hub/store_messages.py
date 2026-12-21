@@ -20,6 +20,8 @@ from herdr_team.hub.store_messages_delivery import (
     check_claim_fence_and_fifo_conn,
     delete_message,
     expand_terminal_variants,
+    find_silence_evidence_conn,
+    list_exit_candidates_conn,
     reclaim_expired_leases_locked,
     resolve_replacement_run_id_conn,
     resolve_retarget_destination,
@@ -124,6 +126,18 @@ class MessagesRepo:
                 (clean_run_id,),
             ).fetchall()
         return {str(r["bead_id"]) for r in rows}
+
+    def list_exit_candidates(self, *, run_id: str, bare_term: str, limit: int = 200) -> list[dict[str, Any]]:
+        """Return recent note/request messages that may be an `/exit` command targeting a run."""
+        with self.db.lock:
+            return list_exit_candidates_conn(self.db.conn, run_id=run_id, bare_term=bare_term, limit=limit)
+
+    def find_silence_evidence(
+        self, *, run_id: str, bare_ids: Iterable[str]
+    ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Atomically fetch pending recipients, delivered requests, replies, and questions."""
+        with self.db.lock:
+            return find_silence_evidence_conn(self.db.conn, run_id=run_id, bare_ids=list(bare_ids))
 
     def list_queued_messages(self, limit: int = 200) -> list[dict[str, Any]]:
         with self.db.lock:

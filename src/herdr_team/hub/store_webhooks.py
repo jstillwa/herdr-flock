@@ -15,7 +15,7 @@ from herdr_team.core.time import _utc_iso
 from herdr_team.dispatch import validate_dispatch_target
 from herdr_team.hub.db import HubDatabase
 from herdr_team.hub.identity_repairs import attach_repair_metadata
-from herdr_team.hub.webhook_catalog import _WEBHOOK_PUBLIC_COLS, _WEBHOOK_SLUG_RE
+from herdr_team.hub.webhook_catalog import _WEBHOOK_SELECT_COLS, _WEBHOOK_SLUG_RE
 from herdr_team.identity import (
     IdentityUnresolvedError,
     validate_durable_machine,
@@ -27,16 +27,6 @@ class WebhooksRepo:
 
     def __init__(self, db: HubDatabase) -> None:
         self.db = db
-
-    @staticmethod
-    def _webhook_cols(conn: sqlite3.Connection) -> str:
-        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(webhooks)").fetchall()}
-        select_cols = _WEBHOOK_PUBLIC_COLS
-        if "ci_loop" in cols:
-            select_cols += ", ci_loop, ci_max_retries, payload_filter_json"
-        if "identity_state" in cols:
-            select_cols += ", identity_state"
-        return select_cols
 
     @staticmethod
     def _serialize_webhook(
@@ -91,9 +81,8 @@ class WebhooksRepo:
         return {str(r["webhook_id"]): int(r["cnt"]) for r in rows}
 
     def list_webhooks_locked(self) -> list[dict[str, Any]]:
-        cols = self._webhook_cols(self.db.conn)
         rows = self.db.conn.execute(
-            f"SELECT {cols} FROM webhooks ORDER BY created_at DESC"  # nosec B608  # cols from constant _WEBHOOK_PUBLIC_COLS
+            f"SELECT {_WEBHOOK_SELECT_COLS} FROM webhooks ORDER BY created_at DESC"  # nosec B608  # constant column list
         ).fetchall()
         counts = self._held_counts_by_webhook_locked()
         return attach_repair_metadata(
@@ -108,9 +97,8 @@ class WebhooksRepo:
 
     def get_webhook(self, wid: str) -> dict[str, Any] | None:
         with self.db.lock:
-            cols = self._webhook_cols(self.db.conn)
             row = self.db.conn.execute(
-                f"SELECT {cols} FROM webhooks WHERE id = ?",  # nosec B608  # cols from constant _WEBHOOK_PUBLIC_COLS
+                f"SELECT {_WEBHOOK_SELECT_COLS} FROM webhooks WHERE id = ?",  # nosec B608  # constant column list
                 (wid,),
             ).fetchone()
             if row is None:
@@ -135,17 +123,15 @@ class WebhooksRepo:
         raw_body: bytes = b"",
     ) -> tuple[str, dict[str, Any] | None, str]:
         with self.db.lock:
-            cols = {str(r[1]) for r in self.db.conn.execute("PRAGMA table_info(webhooks)").fetchall()}
-            id_col = ", identity_state" if "identity_state" in cols else ""
             row = self.db.conn.execute(
-                f"""
+                """
                 SELECT id, slug, name, enabled, secret_hash, signing_secret,
                        require_approval, target_mode, agent, team_slug, project,
                        machine, repo, bypass_permissions, allow_unscoped,
                        ci_loop, ci_max_retries, payload_filter_json, prompt_template,
-                       last_triggered_at, created_at, updated_at{id_col}
+                       last_triggered_at, created_at, updated_at, identity_state
                 FROM webhooks WHERE slug = ?
-                """,  # nosec B608  # id_col is constant or empty
+                """,
                 (slug,),
             ).fetchone()
         if row is None:
@@ -236,7 +222,6 @@ class WebhooksRepo:
         now = _utc_iso()
 
         with self.db.tx() as conn:
-            tbl_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(webhooks)").fetchall()}
             row_data: dict[str, Any] = {
                 "id": wid,
                 "slug": clean_slug,
@@ -253,19 +238,14 @@ class WebhooksRepo:
                 "repo": (repo or "").strip(),
                 "bypass_permissions": 1 if eff_bypass else 0,
                 "allow_unscoped": 1 if eff_allow_unscoped else 0,
+                "ci_loop": 1 if eff_ci_loop else 0,
+                "ci_max_retries": eff_ci_max_retries,
+                "payload_filter_json": json.dumps(norm_filter, allow_nan=False),
                 "prompt_template": str(prompt_template or ""),
                 "last_triggered_at": None,
                 "created_at": now,
                 "updated_at": now,
             }
-            if "ci_loop" in tbl_cols:
-                row_data.update(
-                    {
-                        "ci_loop": 1 if eff_ci_loop else 0,
-                        "ci_max_retries": eff_ci_max_retries,
-                        "payload_filter_json": json.dumps(norm_filter, allow_nan=False),
-                    }
-                )
             cols_sql = ", ".join(row_data)
             qs_sql = ", ".join("?" for _ in row_data)
             try:
@@ -275,9 +255,8 @@ class WebhooksRepo:
                 )
             except sqlite3.IntegrityError as exc:
                 raise _Conflict("duplicate_webhook_slug") from exc
-            cols = self._webhook_cols(conn)
             row = conn.execute(
-                f"SELECT {cols} FROM webhooks WHERE id = ?",  # nosec B608  # cols from constant _WEBHOOK_PUBLIC_COLS
+                f"SELECT {_WEBHOOK_SELECT_COLS} FROM webhooks WHERE id = ?",  # nosec B608  # constant column list
                 (wid,),
             ).fetchone()
             assert row is not None
@@ -337,9 +316,8 @@ class WebhooksRepo:
 
         now = _utc_iso()
         with self.db.tx() as conn:
-            cols = self._webhook_cols(conn)
             existing = conn.execute(
-                f"SELECT {cols} FROM webhooks WHERE id = ?",  # nosec B608  # cols from constant _WEBHOOK_PUBLIC_COLS
+                f"SELECT {_WEBHOOK_SELECT_COLS} FROM webhooks WHERE id = ?",  # nosec B608  # constant column list
                 (wid,),
             ).fetchone()
             if existing is None:
@@ -387,7 +365,7 @@ class WebhooksRepo:
                 list(updates.values()) + [wid],
             )
             updated = conn.execute(
-                f"SELECT {cols} FROM webhooks WHERE id = ?",  # nosec B608  # cols from constant _WEBHOOK_PUBLIC_COLS
+                f"SELECT {_WEBHOOK_SELECT_COLS} FROM webhooks WHERE id = ?",  # nosec B608  # constant column list
                 (wid,),
             ).fetchone()
             cnt_row = conn.execute(
@@ -403,7 +381,6 @@ class WebhooksRepo:
         secret_hash = hashlib.sha256(raw_secret.encode("utf-8")).hexdigest()
         now = _utc_iso()
         with self.db.tx() as conn:
-            cols = self._webhook_cols(conn)
             cur = conn.execute(
                 "UPDATE webhooks SET secret_hash = ?, signing_secret = ?, updated_at = ? WHERE id = ?",
                 (secret_hash, raw_secret, now, wid),
@@ -412,7 +389,7 @@ class WebhooksRepo:
                 conn.execute("ROLLBACK")
                 return None
             updated = conn.execute(
-                f"SELECT {cols} FROM webhooks WHERE id = ?",  # nosec B608  # cols from constant _WEBHOOK_PUBLIC_COLS
+                f"SELECT {_WEBHOOK_SELECT_COLS} FROM webhooks WHERE id = ?",  # nosec B608  # constant column list
                 (wid,),
             ).fetchone()
             cnt_row = conn.execute(

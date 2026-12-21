@@ -22,15 +22,22 @@ from herdr_team.herdr import (
     default_hc_runner,
 )
 from herdr_team.hub._bd_snapshot import (
+    build_terminal_index_from_cache as _build_terminal_index_from_cache,
+)
+from herdr_team.hub._bd_snapshot import (
     compute_bd_digest,
 )
 from herdr_team.hub._bd_snapshot import (
     fetch_bd_snapshot_raw as _fetch_bd_snapshot_raw,
 )
 from herdr_team.hub._bd_snapshot import (
+    resolve_bd_snapshot_locked as _resolve_bd_snapshot_locked,
+)
+from herdr_team.hub._bd_snapshot import (
     sync_bd_snapshot_and_revision as _sync_bd_snapshot_and_revision,
 )
 from herdr_team.hub._roster_watch import RosterWatcher
+from herdr_team.hub.http import json_response_maybe_gzip
 from herdr_team.hub.roster_loader import (
     _AgentEntry,
     _FileCache,
@@ -159,7 +166,9 @@ class HubContext:
     _last_runbooks: dict[str, dict[str, Any]] | None = field(default=None, init=False, repr=False)
     _roster_watcher: RosterWatcher | None = field(default=None, init=False, repr=False)
     close_hooks: list[Callable[[], None]] = field(default_factory=list)
-    wave_seen_state: dict[str, dict[str, tuple[str, str, str]]] = field(default_factory=dict, init=False, repr=False)
+    wave_seen_state: dict[str, dict[str, tuple[str, str, str, bool, str]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     supervisor: HubSupervisor | None = field(default=None, repr=False)
 
     def notify_wave_event(self) -> None:
@@ -434,6 +443,39 @@ class HubContext:
             for entry in by_addr.values():
                 out.append(dict(entry))
         return out
+
+    def cached_terminal_index(self) -> TerminalIndex | None:
+        """Build a TerminalIndex from cached terminal snapshots, or None if unavailable."""
+        return _build_terminal_index_from_cache(self)
+
+    def resolve_bd_snapshot_locked(
+        self,
+        beads: list[dict[str, Any]],
+        ready_ids: set[str],
+        *,
+        bd_ok: bool,
+        fetch_gen: int,
+    ) -> tuple[list[dict[str, Any]], set[str]]:
+        """Commit or fall back BD snapshot state under activity_lock and return effective data."""
+        return _resolve_bd_snapshot_locked(self, beads, ready_ids, bd_ok=bd_ok, fetch_gen=fetch_gen)
+
+    def json_snapshot_response(
+        self,
+        request: Any,
+        payload: dict[str, Any],
+        *,
+        headers: dict[str, str],
+        cache_key: Any,
+    ) -> Any:
+        """Serialize a snapshot payload using the hub's shared gzip response cache."""
+        return json_response_maybe_gzip(
+            request,
+            payload,
+            headers=headers,
+            gz_cache=self._snapshot_gz_cache,
+            gz_cache_lock=self._snapshot_gz_lock,
+            cache_key=cache_key,
+        )
 
     def enrich_runs_effective_permissions(
         self,
