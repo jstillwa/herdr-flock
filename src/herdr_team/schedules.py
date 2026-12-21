@@ -275,6 +275,7 @@ def compute_next_run_at(
         else:
             allowed_weekdays, hh, mm, _ = _parse_weekly_spec(norm_spec)
 
+        # Widen search window only for cron below; daily/weekdays/weekly repeat within 7 days.
         for day_offset in range(367):
             d = start_date + timedelta(days=day_offset)
             if d.weekday() not in allowed_weekdays:
@@ -294,7 +295,8 @@ def compute_next_run_at(
     sorted_hours = sorted(hours)
     sorted_minutes = sorted(minutes)
 
-    for day_offset in range(367):
+    # Widen search window to cover worst-case Gregorian leap-day gaps (e.g. 2096 -> 2104).
+    for day_offset in range(366 * 8 + 1):
         d = start_date + timedelta(days=day_offset)
         if not _cron_day_matches(d, doms, dom_wild, months, dows, dow_wild):
             continue
@@ -324,7 +326,7 @@ def compute_next_run_at(
         if earliest is not None:
             return earliest.isoformat()
 
-    raise ValueError("No matching cron run time found within 366 days")
+    raise ValueError("No matching cron run time found within 8 years")
 
 
 def describe_schedule(

@@ -221,6 +221,8 @@ class WebhooksRepo:
         eff_enabled = _parse_bool(enabled, "enabled", default=True)
         eff_approval = _parse_bool(require_approval, "require_approval", default=True)
         eff_bypass = _parse_bool(bypass_permissions, "bypass_permissions", default=False)
+        if eff_bypass and not eff_approval:
+            raise _BadRequest("bypass_permissions_requires_approval")
         eff_allow_unscoped = _parse_bool(allow_unscoped, "allow_unscoped", default=False)
         eff_ci_loop = _parse_bool(ci_loop, "ci_loop", default=False)
         eff_ci_max_retries = _parse_int(ci_max_retries, "ci_max_retries", default=3, minimum=0)
@@ -261,7 +263,7 @@ class WebhooksRepo:
                     {
                         "ci_loop": 1 if eff_ci_loop else 0,
                         "ci_max_retries": eff_ci_max_retries,
-                        "payload_filter_json": json.dumps(norm_filter),
+                        "payload_filter_json": json.dumps(norm_filter, allow_nan=False),
                     }
                 )
             cols_sql = ", ".join(row_data)
@@ -311,7 +313,7 @@ class WebhooksRepo:
                     raise _BadRequest("ci_max_retries_must_be_lte_100")
                 raw_updates[k] = val
             elif k == "payload_filter":
-                raw_updates["payload_filter_json"] = json.dumps(normalize_payload_filter(v))
+                raw_updates["payload_filter_json"] = json.dumps(normalize_payload_filter(v), allow_nan=False)
             elif k == "prompt_template":
                 if v is None:
                     raw_updates[k] = ""
@@ -352,6 +354,11 @@ class WebhooksRepo:
             merged_name = str(raw_updates.get("name", ex["name"])).strip()
             if not merged_name:
                 raise _BadRequest("name must be non-empty")
+            merged_bypass = bool(raw_updates.get("bypass_permissions", ex.get("bypass_permissions", 0)))
+            merged_approval = bool(raw_updates.get("require_approval", ex.get("require_approval", 1)))
+            if merged_bypass and not merged_approval:
+                conn.execute("ROLLBACK")
+                raise _BadRequest("bypass_permissions_requires_approval")
 
             clean_mode, clean_agent, clean_team, clean_project = validate_dispatch_target(
                 raw_updates["target_mode"] if "target_mode" in raw_updates else ex["target_mode"],
@@ -479,22 +486,33 @@ class WebhooksRepo:
         *,
         webhook_id: str,
         match_keys: tuple[str, ...],
+        branch: str = "",
         check_name: str = "",
     ) -> None:
-        keys = [k for k in match_keys if k]
-        if not keys:
+        keys = list(dict.fromkeys(k for k in match_keys if k))
+        clean_branch = (branch or "").strip().removeprefix("refs/heads/")
+        if not keys and not clean_branch:
             return
         now = _utc_iso()
         with self.db.tx() as conn:
-            for key in keys:
-                conn.execute(
-                    """
-                    UPDATE webhook_ci_state
-                    SET retries = 0, escalated = 0, last_check_name = ?, last_conclusion = 'success', updated_at = ?
-                    WHERE webhook_id = ? AND match_key = ?
-                    """,
-                    (check_name, now, webhook_id, key),
-                )
+            clauses: list[str] = []
+            params: list[Any] = [check_name, now, webhook_id]
+            if keys:
+                placeholders = ", ".join("?" for _ in keys)
+                clauses.append(f"match_key IN ({placeholders})")
+                params.extend(keys)
+            if clean_branch:
+                clauses.append("branch = ?")
+                params.append(clean_branch)
+            where_match = " OR ".join(clauses)
+            conn.execute(
+                f"""
+                UPDATE webhook_ci_state
+                SET retries = 0, escalated = 0, last_check_name = ?, last_conclusion = 'success', updated_at = ?
+                WHERE webhook_id = ? AND ({where_match})
+                """,  # nosec B608  # where_match built from constant predicates and '?' placeholders
+                params,
+            )
 
     def get_webhook_ci_state(self, webhook_id: str, match_key: str) -> dict[str, Any] | None:
         with self.db.lock:

@@ -512,6 +512,7 @@ _REPO_FACADE_SPECS: tuple[tuple[str, type[Any], tuple[str | tuple[str, str], ...
             "list_due_automations",
             "list_enabled_wave_automations",
             "claim_automation_run",
+            "renew_automation_claim",
             "finish_automation_run",
             "record_automation_run",
             "update_automation_run",

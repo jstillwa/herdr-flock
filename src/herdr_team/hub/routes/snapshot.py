@@ -9,6 +9,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
 from herdr_team.assignments import build_assignment_rows, build_stalled_queued_attention_items
+from herdr_team.hub._reconciler_questions import bind_chain_dispatch_sink
 from herdr_team.hub._reconciler_starting import enrich_reconcile_labels
 from herdr_team.hub.context import HUB_API_VERSION, HubContext
 from herdr_team.hub.http import (
@@ -28,6 +29,7 @@ def _execute_reconcile(
     *,
     has_body: bool,
     id_ctx: Any,
+    pending_chains: list[tuple[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     if not has_body:
         eff_snapshot = enrich_reconcile_labels(
@@ -39,22 +41,24 @@ def _execute_reconcile(
     ctx.refresh_activity_cache(eff_snapshot)
     if ctx.record_terminal_snapshot(eff_snapshot, identity_ctx=id_ctx):
         ctx.store.bump_revision()
-    return reconcile_once(
-        ctx.store,
-        eff_snapshot,
-        bd_client=ctx.bd_client,
-        hc_reader=ctx.hc_reader,
-        hc_interrupter=ctx.hc_interrupter,
-        hc_runner=ctx.hc_adapter(),
-        cmd_runner=ctx.cmd_runner,
-        hub_machine=ctx.hub_machine,
-        identity_ctx=id_ctx,
-        strict_identity=ctx.strict_identity,
-        activity_cache=ctx.activity_snapshot(),
-        agent_roles=ctx.agent_roles_map(),
-        post_merge_interval_sec=0.0,
-        now_ts=ctx.now_ts,
-    )
+    sink = (lambda cid, sctx: pending_chains.append((cid, sctx))) if pending_chains is not None else None
+    with bind_chain_dispatch_sink(sink):
+        return reconcile_once(
+            ctx.store,
+            eff_snapshot,
+            bd_client=ctx.bd_client,
+            hc_reader=ctx.hc_reader,
+            hc_interrupter=ctx.hc_interrupter,
+            hc_runner=ctx.hc_adapter(),
+            cmd_runner=ctx.cmd_runner,
+            hub_machine=ctx.hub_machine,
+            identity_ctx=id_ctx,
+            strict_identity=ctx.strict_identity,
+            activity_cache=ctx.activity_snapshot(),
+            agent_roles=ctx.agent_roles_map(),
+            post_merge_interval_sec=0.0,
+            now_ts=ctx.now_ts,
+        )
 
 
 def _snapshot_etag(ctx: HubContext, request: Request) -> str:
@@ -89,30 +93,32 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
                 )
 
     beads, ready_ids, bd_ok, fetch_gen = ctx.fetch_bd_snapshot_raw()
-    if entries is None or file_teams is None:
-        with ctx.snapshot_lock:
-            entries, file_teams = ctx.read_roster_and_sync_revision()
-    with ctx.activity_lock:
-        if bd_ok:
-            ctx.sync_bd_snapshot_and_revision(beads, ready_ids, fetch_gen=fetch_gen)
-        etag = _snapshot_etag(ctx, request)
-        if _etag_matches(if_none_match, etag):
-            return Response(
-                status_code=304,
-                headers={
-                    "ETag": etag,
-                    "Cache-Control": "no-cache",
-                    "Vary": "Accept-Encoding",
-                },
-            )
-        activity_items = {k: dict(v) for k, v in ctx.activity_cache.items()}
-        activity_version = int(ctx.activity_meta.get("version") or 0)
-        terminals_list = ctx.cached_terminals_locked()
-        if bd_ok and fetch_gen < int(ctx._bd_sync_meta.get("committed_gen", 0)):
-            cached_beads, cached_ready = ctx._last_bd_snapshot
-            beads = [dict(b) for b in cached_beads]
-            ready_ids = set(cached_ready)
-    snap = ctx.store.snapshot_state()
+    # Hold snapshot_lock -> activity_lock -> db.lock across roster and DB snapshot read.
+    with ctx.snapshot_lock:
+        entries, file_teams = ctx.read_roster_and_sync_revision()
+        with ctx.activity_lock:
+            if bd_ok:
+                ctx.sync_bd_snapshot_and_revision(beads, ready_ids, fetch_gen=fetch_gen)
+            elif not ctx._has_bd_snapshot:
+                ctx._bd_sync_meta["served_without_bd"] = True
+            etag = _snapshot_etag(ctx, request)
+            if _etag_matches(if_none_match, etag):
+                return Response(
+                    status_code=304,
+                    headers={
+                        "ETag": etag,
+                        "Cache-Control": "no-cache",
+                        "Vary": "Accept-Encoding",
+                    },
+                )
+            activity_items = {k: dict(v) for k, v in ctx.activity_cache.items()}
+            activity_version = int(ctx.activity_meta.get("version") or 0)
+            terminals_list = ctx.cached_terminals_locked()
+            if bd_ok and fetch_gen < int(ctx._bd_sync_meta.get("committed_gen", 0)):
+                cached_beads, cached_ready = ctx._last_bd_snapshot
+                beads = [dict(b) for b in cached_beads]
+                ready_ids = set(cached_ready)
+        snap = ctx.store.snapshot_state()
     rev = snap["revision"]
     etag = format_weak_etag(rev)
     teams = ctx.merged_teams_list(db_teams=snap["teams"], file_teams=file_teams)
@@ -254,13 +260,17 @@ def build_router(ctx: HubContext) -> APIRouter:
         if not isinstance(snapshot.get("terminals"), list):
             return JSONResponse(status_code=400, content={"detail": "terminals_must_be_list"})
 
+        pending_chains: list[tuple[str, dict[str, Any]]] = []
         result = await asyncio.to_thread(
             _execute_reconcile,
             ctx,
             snapshot,
             has_body=has_body,
             id_ctx=id_ctx,
+            pending_chains=pending_chains,
         )
+        for d_cr_id, d_step_ctx in pending_chains:
+            ctx.dispatch_chain_async(d_cr_id, d_step_ctx)
         return JSONResponse(status_code=200, content=result)
 
     return router

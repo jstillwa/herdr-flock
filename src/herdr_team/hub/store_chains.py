@@ -580,7 +580,15 @@ class ChainsRepo:
                 "prev_step_id": cur_step_id,
             }
 
-    def update_chain_run(self, cr_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+    def update_chain_run(
+        self,
+        cr_id: str,
+        fields: dict[str, Any],
+        *,
+        expected_step_id: str | None = None,
+        expected_hops: int | None = None,
+        expected_status: str | None = None,
+    ) -> dict[str, Any] | None:
         allowed = {"status", "current_step_id", "current_run_id", "error", "ended_at"}
         updates: dict[str, Any] = {}
         for k, v in fields.items():
@@ -595,11 +603,23 @@ class ChainsRepo:
         if not updates:
             return self.get_chain_run(cr_id)
         updates["updated_at"] = _utc_iso()
+        where_clauses = ["id = ?"]
+        where_params: list[Any] = [cr_id]
+        if expected_status is not None:
+            where_clauses.append("status = ?")
+            where_params.append(expected_status)
+        if expected_step_id is not None:
+            where_clauses.append("current_step_id = ?")
+            where_params.append(expected_step_id)
+        if expected_hops is not None:
+            where_clauses.append("hops = ?")
+            where_params.append(int(expected_hops))
+        where_sql = " AND ".join(where_clauses)
         with self.db.tx(bump_revision=False) as conn:
             assignments = ", ".join(f"{k} = ?" for k in updates)
             cur = conn.execute(
-                f"UPDATE chain_runs SET {assignments} WHERE id = ?",  # nosec B608  # assignments keys from allowlist
-                list(updates.values()) + [cr_id],
+                f"UPDATE chain_runs SET {assignments} WHERE {where_sql}",  # nosec B608  # assignments and where_sql use allowlist/constants
+                list(updates.values()) + where_params,
             )
             if cur.rowcount > 0:
                 self.db.advance_revision_locked()

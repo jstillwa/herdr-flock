@@ -36,6 +36,17 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes | None:
     return b"".join(chunks)
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise _BadRequest(f"non_finite_json_number: {token}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise _BadRequest(f"non_finite_json_number: {token}")
+    return val
+
+
 async def _parse_json_object(request: Request, *, allow_empty: bool = False) -> dict[str, Any]:
     raw = await request.body()
     if not raw or not raw.strip():
@@ -43,7 +54,11 @@ async def _parse_json_object(request: Request, *, allow_empty: bool = False) -> 
             return {}
         raise _BadRequest("empty_json_body")
     try:
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed = json.loads(
+            raw.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_json_float,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise _BadRequest(f"invalid_json: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -229,9 +244,11 @@ def json_response_maybe_gzip(
 __all__ = [
     "_accepts_gzip",
     "_etag_matches",
+    "_parse_finite_json_float",
     "_parse_json_object",
     "_parse_lease_sec",
     "_read_bounded_body",
+    "_reject_json_constant",
     "format_weak_etag",
     "json_response_maybe_gzip",
     "merge_vary_header",

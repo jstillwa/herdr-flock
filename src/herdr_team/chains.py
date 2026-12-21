@@ -329,6 +329,8 @@ def dispatch_chain_step(
     outcome: str = "",
     prev_step: str = "",
     verdict: str = "",
+    expected_step_id: str | None = None,
+    expected_hops: int | None = None,
     hc_runner: Callable[[list[str]], Any] | None = None,
     hc_sender: Callable[[str, str], Any] | None = None,
     team_cli_runner: Callable[[list[str]], Any] | None = None,
@@ -338,6 +340,12 @@ def dispatch_chain_step(
 ) -> dict[str, Any]:
     """Dispatch the current step of a chain run and update `current_run_id` (or escalate on failure)."""
     cr_id = str(chain_run["id"])
+    fence_step = expected_step_id if expected_step_id is not None else str(chain_run.get("current_step_id") or "")
+    fence_hops = (
+        expected_hops
+        if expected_hops is not None
+        else (int(chain_run["hops"]) if chain_run.get("hops") is not None else None)
+    )
     bead_id = str(chain_run.get("bead_id") or "").strip()
     branch = str(chain_run.get("branch") or "").strip()
     repo = str(chain_run.get("repo") or chain.get("repo") or "").strip()
@@ -377,16 +385,24 @@ def dispatch_chain_step(
             source_label="chain",
         )
         run_id = str(res.get("run_id") or "").strip()
-        updated = store.update_chain_run(cr_id, {"current_run_id": run_id, "error": ""})
-        return updated or dict(chain_run)
+        updated = store.update_chain_run(
+            cr_id,
+            {"current_run_id": run_id, "error": ""},
+            expected_step_id=fence_step or None,
+            expected_hops=fence_hops,
+            expected_status="running",
+        )
+        if updated is None:
+            logger.warning(
+                "Skipped stale chain dispatch update for %s (expected step=%s hops=%s)",
+                cr_id,
+                fence_step,
+                fence_hops,
+            )
+            return dict(chain_run)
+        return updated
     except Exception as exc:
         err_msg = f"step '{step.get('id')}' dispatch failed: {exc}"
-        _escalate_chain_bead(
-            bd_client,
-            bead_id=bead_id,
-            chain_name=str(chain.get("name") or chain["id"]),
-            reason=err_msg,
-        )
         updated = store.update_chain_run(
             cr_id,
             {
@@ -394,8 +410,26 @@ def dispatch_chain_step(
                 "error": err_msg,
                 "ended_at": _utc_iso(),
             },
+            expected_step_id=fence_step or None,
+            expected_hops=fence_hops,
+            expected_status="running",
         )
-        return updated or dict(chain_run)
+        if updated is None:
+            logger.warning(
+                "Skipped stale chain failure update for %s (expected step=%s hops=%s): %s",
+                cr_id,
+                fence_step,
+                fence_hops,
+                err_msg,
+            )
+            return dict(chain_run)
+        _escalate_chain_bead(
+            bd_client,
+            bead_id=bead_id,
+            chain_name=str(chain.get("name") or chain["id"]),
+            reason=err_msg,
+        )
+        return updated
 
 
 def advance_chain_run(
@@ -449,6 +483,8 @@ def advance_chain_run(
         "outcome": outcome,
         "prev_step": str(payload.get("prev_step_id") or ""),
         "verdict": clean_verdict,
+        "expected_step_id": str(updated_cr.get("current_step_id") or ""),
+        "expected_hops": int(updated_cr.get("hops") or 0),
     }
     if async_dispatcher is not None:
         async_dispatcher(cr_id, step_ctx)
@@ -461,6 +497,8 @@ def advance_chain_run(
         outcome=outcome,
         prev_step=step_ctx["prev_step"],
         verdict=clean_verdict,
+        expected_step_id=step_ctx["expected_step_id"],
+        expected_hops=step_ctx["expected_hops"],
         hc_runner=hc_runner,
         hc_sender=hc_sender,
         team_cli_runner=team_cli_runner,
@@ -567,6 +605,8 @@ def handle_handoff_chains(
             "outcome": outcome,
             "prev_step": "(trigger)",
             "verdict": verdict,
+            "expected_step_id": str(cr.get("current_step_id") or ""),
+            "expected_hops": int(cr.get("hops") or 0),
         }
         if async_dispatcher is not None:
             async_dispatcher(str(cr["id"]), step_ctx)
@@ -581,6 +621,8 @@ def handle_handoff_chains(
                     outcome=outcome,
                     prev_step="(trigger)",
                     verdict=verdict,
+                    expected_step_id=step_ctx["expected_step_id"],
+                    expected_hops=step_ctx["expected_hops"],
                     hc_runner=hc_runner,
                     hc_sender=hc_sender,
                     team_cli_runner=team_cli_runner,

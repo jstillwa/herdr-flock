@@ -75,11 +75,11 @@ def dispatch_webhook_event(
     if webhook.get("identity_state") == "unresolved":
         return fail_event("identity_unresolved: webhook target requires identity repair")
 
-    eff_identity_ctx = identity_resolver() if identity_resolver is not None else identity_ctx
-    if bool(webhook.get("ci_loop")) and not bool(event.get("escalated")):
-        from herdr_team.ci_loop import process_ci_webhook_event
+    try:
+        eff_identity_ctx = identity_resolver() if identity_resolver is not None else identity_ctx
+        if bool(webhook.get("ci_loop")) and not bool(event.get("escalated")):
+            from herdr_team.ci_loop import process_ci_webhook_event
 
-        try:
             return process_ci_webhook_event(
                 store,
                 webhook,
@@ -90,24 +90,19 @@ def dispatch_webhook_event(
                 identity_ctx=eff_identity_ctx,
                 bd_client=bd_client,
             )
-        except subprocess.TimeoutExpired as exc:
-            return fail_event(format_timeout_error(exc))
-        except Exception as exc:
-            return fail_event(str(exc))
 
-    target_spec = {
-        "target_mode": webhook["target_mode"],
-        "agent": webhook["agent"],
-        "team_slug": webhook["team_slug"],
-        "bead_id": str(event.get("bead_id") or ""),
-        "prompt": str(event.get("rendered_prompt") or ""),
-        "machine": webhook["machine"],
-        "repo": webhook["repo"],
-        "project": webhook["project"],
-        "bypass_permissions": webhook["bypass_permissions"],
-        "allow_unscoped": bool(webhook.get("allow_unscoped", False)),
-    }
-    try:
+        target_spec = {
+            "target_mode": webhook["target_mode"],
+            "agent": webhook["agent"],
+            "team_slug": webhook["team_slug"],
+            "bead_id": str(event.get("bead_id") or ""),
+            "prompt": str(event.get("rendered_prompt") or ""),
+            "machine": webhook["machine"],
+            "repo": webhook["repo"],
+            "project": webhook["project"],
+            "bypass_permissions": webhook["bypass_permissions"],
+            "allow_unscoped": bool(webhook.get("allow_unscoped", False)),
+        }
         res = dispatch_target_with_bead(
             store,
             target_spec,

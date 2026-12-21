@@ -34,9 +34,54 @@ class WebhookEventsRepo:
         d["headers"] = headers
         d["bead_id"] = str(d.get("bead_id") or "")
         d["branch"] = str(d.get("branch") or "")
+        d["ci_info_json"] = str(d.get("ci_info_json") or "")
         d["retry_count"] = int(d.get("retry_count") or 0)
         d["escalated"] = bool(d.get("escalated", 0))
         return d
+
+    def _check_admission_rate_limit_locked(
+        self,
+        conn: sqlite3.Connection,
+        webhook_id: str,
+        ref_dt: datetime,
+    ) -> int | None:
+        if self.db.webhook_admission_limit <= 0 or self.db.webhook_admission_window_sec <= 0:
+            return None
+        window_start = ref_dt - timedelta(seconds=self.db.webhook_admission_window_sec)
+        recent_rows = conn.execute(
+            "SELECT received_at FROM webhook_events WHERE webhook_id = ? ORDER BY received_at DESC LIMIT ?",
+            (webhook_id, self.db.webhook_admission_limit),
+        ).fetchall()
+        in_window: list[datetime] = []
+        for r in recent_rows:
+            try:
+                ts = _parse_iso(str(r["received_at"]))
+            except ValueError:
+                continue
+            if ts > window_start:
+                in_window.append(ts)
+        if len(in_window) < self.db.webhook_admission_limit:
+            return None
+        oldest = min(in_window)
+        return max(
+            1,
+            math.ceil((oldest + timedelta(seconds=self.db.webhook_admission_window_sec) - ref_dt).total_seconds()),
+        )
+
+    def _lookup_replay_duplicate_locked(
+        self,
+        conn: sqlite3.Connection,
+        webhook_id: str,
+        replay_key: str,
+    ) -> dict[str, Any] | None:
+        dup_row = conn.execute(
+            "SELECT event_id FROM webhook_replay_keys WHERE webhook_id = ? AND replay_key = ?",
+            (webhook_id, replay_key),
+        ).fetchone()
+        if dup_row is None:
+            return None
+        existing_row = conn.execute("SELECT * FROM webhook_events WHERE id = ?", (dup_row["event_id"],)).fetchone()
+        return self._row_to_webhook_event(existing_row) if existing_row is not None else None
 
     def admit_webhook_event(
         self,
@@ -54,6 +99,8 @@ class WebhookEventsRepo:
         bead_id: str = "",
         branch: str = "",
         summary: str = "",
+        ci_info_json: str = "",
+        expected_updated_at: str | None = None,
         now_ts: datetime | None = None,
     ) -> tuple[str, dict[str, Any] | None, Any]:
         if status not in _WEBHOOK_EVENT_STATUSES:
@@ -65,70 +112,47 @@ class WebhookEventsRepo:
         ref_dt = (now_ts or _utc_now()).astimezone(UTC)
         now_iso = _utc_iso(ref_dt)
         now_key_iso = ref_dt.isoformat(timespec="microseconds")
-        replay_ttl = self.db.webhook_replay_ttl_sec
-        expires_key_iso = (ref_dt + timedelta(seconds=replay_ttl)).isoformat(timespec="microseconds")
-
+        expires_key_iso = (ref_dt + timedelta(seconds=self.db.webhook_replay_ttl_sec)).isoformat(
+            timespec="microseconds"
+        )
         eid = secrets.token_hex(6)
         headers_json = json.dumps(dict(headers or {}))
 
         with self.db.tx() as conn:
-            wh_exists = conn.execute(
-                "SELECT 1 FROM webhooks WHERE id = ?",
+            wh_row = conn.execute(
+                "SELECT enabled, require_approval, updated_at FROM webhooks WHERE id = ?",
                 (webhook_id,),
             ).fetchone()
-            if wh_exists is None:
+            if wh_row is None:
                 conn.execute("ROLLBACK")
                 return "not_found", None, None
-
-            conn.execute(
-                "DELETE FROM webhook_replay_keys WHERE expires_at <= ?",
-                (now_key_iso,),
-            )
-
-            dup_row = conn.execute(
-                "SELECT event_id FROM webhook_replay_keys WHERE webhook_id = ? AND replay_key = ?",
-                (webhook_id, clean_replay_key),
-            ).fetchone()
-            if dup_row is not None:
-                existing_row = conn.execute(
-                    "SELECT * FROM webhook_events WHERE id = ?",
-                    (dup_row["event_id"],),
-                ).fetchone()
+            if not bool(wh_row["enabled"]):
                 conn.execute("ROLLBACK")
-                if existing_row is not None:
-                    return "duplicate", self._row_to_webhook_event(existing_row), None
+                return "disabled", None, None
 
-            if self.db.webhook_admission_limit > 0 and self.db.webhook_admission_window_sec > 0:
-                window_start = ref_dt - timedelta(seconds=self.db.webhook_admission_window_sec)
-                recent_rows = conn.execute(
-                    """
-                    SELECT received_at FROM webhook_events
-                    WHERE webhook_id = ?
-                    ORDER BY received_at DESC
-                    LIMIT ?
-                    """,
-                    (webhook_id, self.db.webhook_admission_limit),
-                ).fetchall()
-                in_window: list[datetime] = []
-                for r in recent_rows:
-                    try:
-                        ts = _parse_iso(str(r["received_at"]))
-                    except ValueError:
-                        continue
-                    if ts > window_start:
-                        in_window.append(ts)
-                if len(in_window) >= self.db.webhook_admission_limit:
-                    oldest_in_window = min(in_window)
-                    retry_after = max(
-                        1,
-                        math.ceil(
-                            (
-                                oldest_in_window + timedelta(seconds=self.db.webhook_admission_window_sec) - ref_dt
-                            ).total_seconds()
-                        ),
-                    )
-                    conn.execute("ROLLBACK")
-                    return "rate_limited", None, retry_after
+            eff_status = status
+            eff_summary = summary
+            if eff_status == "approved":
+                policy_changed = (
+                    expected_updated_at is not None and str(wh_row["updated_at"] or "") != expected_updated_at
+                )
+                if bool(wh_row["require_approval"]):
+                    eff_status = "held"
+                    eff_summary = eff_summary or "Held: webhook requires approval"
+                elif policy_changed:
+                    eff_status = "held"
+                    eff_summary = eff_summary or "Held: webhook policy changed during admission"
+
+            conn.execute("DELETE FROM webhook_replay_keys WHERE expires_at <= ?", (now_key_iso,))
+            dup_ev = self._lookup_replay_duplicate_locked(conn, webhook_id, clean_replay_key)
+            if dup_ev is not None:
+                conn.execute("ROLLBACK")
+                return "duplicate", dup_ev, None
+
+            retry_after = self._check_admission_rate_limit_locked(conn, webhook_id, ref_dt)
+            if retry_after is not None:
+                conn.execute("ROLLBACK")
+                return "rate_limited", None, retry_after
 
             try:
                 conn.execute(
@@ -137,64 +161,42 @@ class WebhookEventsRepo:
                         id, webhook_id, webhook_slug, webhook_name, status,
                         source_ip, event_type, headers_json, payload_preview,
                         rendered_prompt, run_id, terminal, summary, error,
-                        bead_id, branch, retry_count, escalated,
+                        bead_id, branch, retry_count, escalated, ci_info_json,
                         received_at, decided_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '', ?, ?, 0, 0, ?, NULL)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, '', ?, ?, 0, 0, ?, ?, NULL)
                     """,
                     (
                         eid,
                         webhook_id,
                         webhook_slug,
                         webhook_name,
-                        status,
+                        eff_status,
                         source_ip,
                         event_type,
                         headers_json,
                         payload_preview,
                         rendered_prompt,
-                        summary,
+                        eff_summary,
                         bead_id,
                         branch,
+                        ci_info_json,
                         now_iso,
                     ),
                 )
                 conn.execute(
-                    """
-                    INSERT INTO webhook_replay_keys (
-                        webhook_id, replay_key, event_id, created_at, expires_at
-                    ) VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        webhook_id,
-                        clean_replay_key,
-                        eid,
-                        now_key_iso,
-                        expires_key_iso,
-                    ),
+                    "INSERT INTO webhook_replay_keys (webhook_id, replay_key, event_id, created_at, expires_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (webhook_id, clean_replay_key, eid, now_key_iso, expires_key_iso),
                 )
             except sqlite3.IntegrityError:
                 conn.execute("ROLLBACK")
-                dup_row = conn.execute(
-                    "SELECT event_id FROM webhook_replay_keys WHERE webhook_id = ? AND replay_key = ?",
-                    (webhook_id, clean_replay_key),
-                ).fetchone()
-                if dup_row is not None:
-                    existing_row = conn.execute(
-                        "SELECT * FROM webhook_events WHERE id = ?",
-                        (dup_row["event_id"],),
-                    ).fetchone()
-                    if existing_row is not None:
-                        return "duplicate", self._row_to_webhook_event(existing_row), None
+                dup_ev = self._lookup_replay_duplicate_locked(conn, webhook_id, clean_replay_key)
+                if dup_ev is not None:
+                    return "duplicate", dup_ev, None
                 raise
 
-            conn.execute(
-                "UPDATE webhooks SET last_triggered_at = ? WHERE id = ?",
-                (now_iso, webhook_id),
-            )
-            row = conn.execute(
-                "SELECT * FROM webhook_events WHERE id = ?",
-                (eid,),
-            ).fetchone()
+            conn.execute("UPDATE webhooks SET last_triggered_at = ? WHERE id = ?", (now_iso, webhook_id))
+            row = conn.execute("SELECT * FROM webhook_events WHERE id = ?", (eid,)).fetchone()
             assert row is not None
             return "created", self._row_to_webhook_event(row), None
 

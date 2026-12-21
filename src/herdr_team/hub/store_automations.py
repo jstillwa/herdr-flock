@@ -357,6 +357,8 @@ class AutomationsRepo:
             updates = dict(raw_updates)
             if "name" in updates:
                 updates["name"] = str(merged_name).strip()
+            if "kind" in updates:
+                updates["kind"] = merged_kind
             if "prompt" in updates:
                 updates["prompt"] = str(merged_prompt).strip()
             if "target_mode" in updates:
@@ -593,6 +595,29 @@ class AutomationsRepo:
                 "automation_run": dict(ar_row),
                 "claim_token": claim_token,
             }
+
+    def renew_automation_claim(
+        self,
+        aid: str,
+        claim_token: str,
+        *,
+        now_dt: datetime | None = None,
+        lease_sec: float = 300.0,
+    ) -> bool:
+        """Extend claim_expires_at while the claiming worker is still executing."""
+        if not aid or not claim_token:
+            return False
+        ref_dt = (now_dt or _utc_now()).astimezone(UTC)
+        lease_until = _utc_iso(ref_dt + timedelta(seconds=max(1.0, float(lease_sec))))
+        with self.db.tx(bump_revision=False) as conn:
+            cur = conn.execute(
+                "UPDATE automations SET claim_expires_at = ? WHERE id = ? AND claim_token = ?",
+                (lease_until, aid, claim_token),
+            )
+            if cur.rowcount == 0:
+                conn.execute("ROLLBACK")
+                return False
+            return True
 
     def finish_automation_run(
         self,

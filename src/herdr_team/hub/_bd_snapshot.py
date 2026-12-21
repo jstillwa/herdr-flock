@@ -106,7 +106,10 @@ def sync_bd_snapshot_and_revision(
         ctx._bd_sync_meta["committed_gen"] = fetch_gen
     prev = ctx._last_bd_digest
     ctx._last_bd_digest = digest
-    if prev is not None and digest != prev:
+    served_without_bd = bool(ctx._bd_sync_meta.pop("served_without_bd", False))
+    if (prev is not None and digest != prev) or (
+        prev is None and (bool(beads) or bool(ready_ids) or served_without_bd)
+    ):
         ctx.store.bump_revision()
         ctx.notify_wave_event()
         return True

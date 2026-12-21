@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +15,13 @@ from herdr_team.chains import dispatch_chain_step
 from herdr_team.core.stage_labels import STAGE_NEEDS_HUMAN
 from herdr_team.core.time import _utc_iso
 from herdr_team.hub._reconciler_starting import enrich_reconcile_labels
+from herdr_team.hub._runtime_helpers import (
+    _emit_reconcile_errors,
+    _invoke_reconcile_with_sink,
+    _log_background_task_error,
+    _log_scheduler_error,
+    _renew_claim_loop,
+)
 from herdr_team.hub.delivery import (
     deliver_queued_messages_once,
     flush_pending_message_acks,
@@ -117,11 +123,8 @@ def resolve_hub_options_and_deps(
     return eff_options, eff_deps
 
 
-def _log_background_task_error(label: str, item_id: str, exc: Exception) -> None:
-    """Log background task errors while swallowing expected closed-DB shutdown races."""
-    if isinstance(exc, sqlite3.ProgrammingError) and "closed database" in str(exc).lower():
-        return
-    logger.exception("Background %s %s failed", label, item_id)
+_AUTOMATION_CLAIM_LEASE_SEC = 300.0
+_AUTOMATION_CLAIM_HEARTBEAT_SEC = 60.0
 
 
 class HubSupervisor:
@@ -215,6 +218,12 @@ class HubSupervisor:
                 cr = await asyncio.to_thread(ctx.store.get_chain_run, cr_id)
                 if cr is None or cr.get("status") != "running":
                     return
+                exp_step = step_ctx.get("expected_step_id")
+                exp_hops = step_ctx.get("expected_hops")
+                if exp_step is not None and str(cr.get("current_step_id") or "") != str(exp_step):
+                    return
+                if exp_hops is not None and int(cr.get("hops") or 0) != int(exp_hops):
+                    return
                 id_ctx = (
                     await asyncio.to_thread(ctx.refresh_identity_bindings)
                     if ctx.strict_identity
@@ -229,6 +238,8 @@ class HubSupervisor:
                     outcome=str(step_ctx.get("outcome") or ""),
                     prev_step=str(step_ctx.get("prev_step") or ""),
                     verdict=str(step_ctx.get("verdict") or ""),
+                    expected_step_id=(None if exp_step is None else str(exp_step)),
+                    expected_hops=(None if exp_hops is None else int(exp_hops)),
                     hc_runner=ctx.hc_runner,
                     hc_sender=ctx.hc_sender,
                     team_cli_runner=ctx.team_cli_runner,
@@ -375,6 +386,15 @@ class HubSupervisor:
         eff_ctx = id_ctx if id_ctx is not None else ctx.identity_context
 
         async def _run_one() -> None:
+            hb_task = asyncio.create_task(
+                _renew_claim_loop(
+                    ctx.store,
+                    str(auto["id"]),
+                    claim_token,
+                    interval_sec=_AUTOMATION_CLAIM_HEARTBEAT_SEC,
+                    lease_sec=_AUTOMATION_CLAIM_LEASE_SEC,
+                )
+            )
             try:
                 await asyncio.to_thread(
                     run_claimed_automation,
@@ -393,9 +413,14 @@ class HubSupervisor:
                     merge_runner=ctx.merge_runner,
                     wave_seen_state=ctx.wave_seen_state,
                 )
-            except Exception:
-                logger.exception("Background automation %s failed", auto.get("id"))
+            except Exception as exc:
+                _log_background_task_error("automation", str(auto.get("id") or ""), exc)
             finally:
+                hb_task.cancel()
+                try:
+                    await hb_task
+                except (asyncio.CancelledError, Exception):
+                    pass
                 if (
                     auto.get("kind") == "wave"
                     and self._wave_recheck_pending
@@ -452,71 +477,67 @@ class HubSupervisor:
                             )
                             await asyncio.to_thread(ctx.store.reclaim_expired_message_leases)
                             need_delivery = await asyncio.to_thread(ctx.store.has_queued_delivery_targets)
-                    except Exception:
-                        logger.exception("Scheduler delivery precheck failed")
+                    except Exception as exc:
+                        _log_scheduler_error(
+                            "scheduler_delivery_precheck_error", "delivery", "Scheduler delivery precheck failed", exc
+                        )
 
                 snapshot: dict[str, Any] | None = None
                 id_ctx: IdentityContext | None = None
                 if reconcile_due or need_delivery:
                     try:
                         snapshot, id_ctx = await asyncio.to_thread(ctx.poll_terminal_snapshot)
-                    except Exception:
-                        logger.exception("Scheduler terminal snapshot poll failed")
+                    except Exception as exc:
+                        _log_scheduler_error(
+                            "scheduler_snapshot_poll_error", "hc", "Scheduler terminal snapshot poll failed", exc
+                        )
 
                 if reconcile_due and snapshot is not None:
                     try:
                         await asyncio.to_thread(ctx.refresh_activity_cache, snapshot)
                         activity_snap = ctx.activity_snapshot()
                         enriched = await asyncio.to_thread(
-                            enrich_reconcile_labels,
-                            ctx.store,
-                            snapshot,
-                            ctx.hc_runner,
-                            identity_ctx=id_ctx,
+                            enrich_reconcile_labels, ctx.store, snapshot, ctx.hc_runner, identity_ctx=id_ctx
                         )
-                        term_changed = await asyncio.to_thread(
-                            ctx.record_terminal_snapshot,
-                            enriched,
-                            identity_ctx=id_ctx,
-                        )
-                        if term_changed:
+                        if await asyncio.to_thread(ctx.record_terminal_snapshot, enriched, identity_ctx=id_ctx):
                             await asyncio.to_thread(ctx.store.bump_revision)
                         agent_roles = await asyncio.to_thread(ctx.agent_roles_map)
+                        pending_chains: list[tuple[str, dict[str, Any]]] = []
                         rec_res = await asyncio.to_thread(
+                            _invoke_reconcile_with_sink,
                             reconcile_fn,
-                            ctx.store,
+                            ctx,
                             enriched,
-                            bd_client=ctx.bd_client,
-                            hc_reader=ctx.hc_reader,
-                            hc_interrupter=ctx.hc_interrupter,
-                            hc_runner=ctx.hc_adapter(),
-                            cmd_runner=ctx.cmd_runner,
-                            hub_machine=ctx.hub_machine,
-                            identity_ctx=id_ctx,
-                            strict_identity=ctx.strict_identity,
-                            activity_cache=activity_snap,
+                            id_ctx=id_ctx,
+                            activity_snap=activity_snap,
                             agent_roles=agent_roles,
-                            now_ts=ctx.now_ts,
+                            pending_chains=pending_chains,
                         )
-                        if (
+                        if isinstance(rec_res, Mapping):
+                            _emit_reconcile_errors(rec_res.get("errors") or ())
+                        for d_cr_id, d_step_ctx in pending_chains:
+                            self.spawn_chain(d_cr_id, d_step_ctx)
+                        if isinstance(rec_res, Mapping) and (
                             rec_res.get("exited_unreported")
                             or rec_res.get("healed_runs")
                             or rec_res.get("leases_released")
                         ):
                             ctx.notify_wave_event()
-                    except Exception:
-                        logger.exception("Scheduler reconcile loop failed")
+                    except Exception as exc:
+                        _log_scheduler_error(
+                            "scheduler_reconcile_error", "reconciler", "Scheduler reconcile loop failed", exc
+                        )
                 elif need_delivery and snapshot is not None:
                     try:
-                        term_changed = await asyncio.to_thread(
-                            ctx.record_terminal_snapshot,
-                            snapshot,
-                            identity_ctx=id_ctx,
-                        )
-                        if term_changed:
+                        if await asyncio.to_thread(ctx.record_terminal_snapshot, snapshot, identity_ctx=id_ctx):
                             await asyncio.to_thread(ctx.store.bump_revision)
-                    except Exception:
-                        logger.exception("Scheduler terminal snapshot cache update failed")
+                    except Exception as exc:
+                        _log_scheduler_error(
+                            "scheduler_snapshot_cache_error",
+                            "snapshot",
+                            "Scheduler terminal snapshot cache update failed",
+                            exc,
+                        )
 
                 if need_delivery and snapshot is not None:
                     try:
@@ -530,15 +551,19 @@ class HubSupervisor:
                             strict_identity=ctx.strict_identity,
                             now_ts=ctx.now_ts,
                         )
-                    except Exception:
-                        logger.exception("Scheduler delivery loop failed")
+                    except Exception as exc:
+                        _log_scheduler_error(
+                            "scheduler_delivery_error", "delivery", "Scheduler delivery loop failed", exc
+                        )
 
                 if self._scheduler_active:
                     try:
                         for rk in await asyncio.to_thread(ctx.store.list_ready_merge_repo_keys):
                             self.spawn_merge_queue(rk)
-                    except Exception:
-                        logger.exception("Scheduler merge queue check failed")
+                    except Exception as exc:
+                        _log_scheduler_error(
+                            "scheduler_merge_queue_error", "merge_queue", "Scheduler merge queue check failed", exc
+                        )
             finally:
                 done_now = loop.time()
                 if reconcile_due:
@@ -606,13 +631,17 @@ class HubSupervisor:
                             seen_ids.add(aid)
                             candidates.append((wave_auto, "wave"))
                             continue
-                        has_work = await asyncio.to_thread(
-                            wave_has_pending_work,
-                            ctx.store,
-                            wave_auto,
-                            bd_client=ctx.bd_client,
-                            seen_state=ctx.wave_seen_state,
-                        )
+                        try:
+                            has_work = await asyncio.to_thread(
+                                wave_has_pending_work,
+                                ctx.store,
+                                wave_auto,
+                                bd_client=ctx.bd_client,
+                                seen_state=ctx.wave_seen_state,
+                            )
+                        except Exception as exc:
+                            _log_scheduler_error("wave_precheck_error", aid, f"Wave precheck {aid} failed", exc)
+                            continue
                         if has_work:
                             seen_ids.add(aid)
                             candidates.append((wave_auto, "wave"))
@@ -625,18 +654,23 @@ class HubSupervisor:
                         break
                     try:
                         status, payload = await asyncio.to_thread(
-                            ctx.store.claim_automation_run,
-                            str(auto["id"]),
-                            trigger_source=trig_source,
+                            ctx.store.claim_automation_run, str(auto["id"]), trigger_source=trig_source
                         )
-                    except Exception:
-                        logger.exception("Scheduler claim failed for automation %s", auto.get("id"))
+                    except Exception as exc:
+                        _log_scheduler_error(
+                            "scheduler_automation_claim_error",
+                            str(auto.get("id") or ""),
+                            f"Scheduler claim failed for automation {auto.get('id')}",
+                            exc,
+                        )
                         continue
                     if status == "ok" and payload is not None:
                         self.spawn_automation(payload, id_ctx=tick_id_ctx)
                         available -= 1
-            except Exception:
-                logger.exception("Scheduler automation loop failed")
+            except Exception as exc:
+                _log_scheduler_error(
+                    "scheduler_automation_loop_error", "automation", "Scheduler automation loop failed", exc
+                )
 
     async def _updates_loop(self) -> None:
         stop_event = self.stop_event
@@ -653,8 +687,8 @@ class HubSupervisor:
                 break
             try:
                 await asyncio.to_thread(self.ctx.refresh_updates, force=False)
-            except Exception:
-                logger.exception("Scheduler updates check failed")
+            except Exception as exc:
+                _log_scheduler_error("scheduler_updates_error", "updates", "Scheduler updates check failed", exc)
             delay_sec = period_sec
 
     async def startup(self) -> None:

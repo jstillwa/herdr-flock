@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from herdr_team.core.errors import _Conflict
@@ -17,6 +19,21 @@ from herdr_team.hub._reconciler_exit_and_lead import (
 from herdr_team.hub._reconciler_watchdog import ReconcileTick
 from herdr_team.identity import InvalidIdentityError
 from herdr_team.terminals import extract_status
+
+_CHAIN_DISPATCH_SINK: ContextVar[Callable[[str, dict[str, Any]], None] | None] = ContextVar(
+    "herdr_chain_dispatch_sink",
+    default=None,
+)
+
+
+@contextmanager
+def bind_chain_dispatch_sink(sink: Callable[[str, dict[str, Any]], None] | None):
+    """Temporarily bind an async chain recovery dispatcher for the current reconciler tick."""
+    token = _CHAIN_DISPATCH_SINK.set(sink)
+    try:
+        yield
+    finally:
+        _CHAIN_DISPATCH_SINK.reset(token)
 
 
 def _get_bd_issue_brief(bd_client: Any, bead_id: str) -> dict[str, Any] | None:
@@ -231,6 +248,7 @@ def _process_exited_and_escalated_side_effects(
             continue
         from herdr_team.chains import advance_chain_run
 
+        sink = _CHAIN_DISPATCH_SINK.get()
         for cr in active_chains:
             if str(cr.get("current_run_id") or "").strip() != ex_rid:
                 continue
@@ -242,10 +260,12 @@ def _process_exited_and_escalated_side_effects(
                     outcome="exited_unreported",
                     run_id=ex_rid,
                     note="Worker exited without calling team complete",
-                    dispatch_next=False,
+                    dispatch_next=True,
+                    hc_runner=tick.hc_runner,
                     hub_machine=tick.hub_machine,
                     identity_ctx=tick.identity_ctx,
                     bd_client=tick.bd_client,
+                    async_dispatcher=sink,
                 )
             except Exception as exc:
                 tick.errors.append(f"chain:{cr.get('id')}: {exc}")
@@ -265,4 +285,5 @@ __all__ = [
     "_is_delivered_after",
     "_process_exited_and_escalated_side_effects",
     "_reconcile_pending_question_terminal_replies",
+    "bind_chain_dispatch_sink",
 ]
