@@ -76,6 +76,8 @@ def build_router(ctx: HubContext) -> APIRouter:
             )
         except (ValueError, yaml.YAMLError) as exc:
             raise _BadRequest(str(exc)) from exc
+        for profile in profiles:
+            _validate_nonreserved_agent_slug(profile.slug)
 
         def _import_profiles() -> tuple[list[str], list[dict[str, Any]]]:
             assert ctx.agents_dir is not None

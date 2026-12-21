@@ -497,7 +497,14 @@ def test_post_merge_scan_throttle_persists_across_store_reopen(tmp_path: Path) -
 
 
 def test_api_contracts_merge_mismatch_bool_multi_reserved_slug_and_repair_conflicts(tmp_path: Path) -> None:
-    app = create_app(db_path=tmp_path / "contracts.db", hub_token=HUB_TOKEN, start_scheduler=False)
+    agents_dir = tmp_path / "agents"
+    agents_dir.mkdir()
+    app = create_app(
+        db_path=tmp_path / "contracts.db",
+        hub_token=HUB_TOKEN,
+        agents_dir=agents_dir,
+        start_scheduler=False,
+    )
     store: HubStore = app.state.store
     with _asgi_client(app) as client:
         # C-014: conflicting run_id + bead_id returns 400
@@ -532,7 +539,7 @@ def test_api_contracts_merge_mismatch_bool_multi_reserved_slug_and_repair_confli
         assert r_q_ok.status_code == 201
         assert r_q_ok.json()["multi"] is False
 
-        # C-020: static route slug is reserved on PUT/DELETE while GET still works
+        # C-020: static route slug is reserved on PUT/DELETE/import-roomodes while GET still works
         assert client.get("/agents/export-roomodes", headers=_auth_headers()).status_code == 200
         r_put = client.put(
             "/agents/export-roomodes",
@@ -542,6 +549,26 @@ def test_api_contracts_merge_mismatch_bool_multi_reserved_slug_and_repair_confli
         assert r_put.status_code == 400
         assert "reserved_agent_slug" in r_put.json()["detail"]
         assert client.delete("/agents/export-roomodes", headers=_auth_headers()).status_code == 400
+        roomodes_yaml = (
+            "customModes:\n"
+            "  - slug: valid-peer\n"
+            "    name: Valid Peer\n"
+            "    roleDefinition: Helper\n"
+            "    groups: [read]\n"
+            "  - slug: export-roomodes\n"
+            "    name: Shadow\n"
+            "    roleDefinition: Shadow\n"
+            "    groups: [read]\n"
+        )
+        r_imp = client.post(
+            "/agents/import-roomodes",
+            json={"yaml": roomodes_yaml},
+            headers=_auth_headers(),
+        )
+        assert r_imp.status_code == 400
+        assert "reserved_agent_slug" in r_imp.json()["detail"]
+        assert not (agents_dir / "export-roomodes.md").exists()
+        assert not (agents_dir / "valid-peer.md").exists()
 
         # C-052: duplicate conflicting repair mappings fail preflight and raise 409 on apply
         conflicting_mappings = [
