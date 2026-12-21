@@ -344,10 +344,19 @@ class HubDatabase:
         if not self._has_run_events_table:
             return 0
         eff_ts = ts or _utc_iso()
-        eff_payload = json.dumps(payload if payload is not None else {}, sort_keys=True)
+        clean_run_id = str(run_id or "")
+        payload_dict = dict(payload) if payload is not None else {}
+        if clean_run_id and "bead_id" not in payload_dict:
+            run_row = conn.execute(
+                "SELECT bead_id FROM runs WHERE id = ?",
+                (clean_run_id,),
+            ).fetchone()
+            if run_row is not None:
+                payload_dict["bead_id"] = str(run_row["bead_id"] or "")
+        eff_payload = json.dumps(payload_dict, sort_keys=True)
         cur = conn.execute(
             "INSERT INTO run_events (run_id, ts, kind, payload) VALUES (?, ?, ?, ?)",
-            (str(run_id or ""), eff_ts, str(kind), eff_payload),
+            (clean_run_id, eff_ts, str(kind), eff_payload),
         )
         return int(cur.lastrowid or 0)
 

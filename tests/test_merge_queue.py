@@ -188,6 +188,70 @@ def test_migration_24_and_per_repo_serialization_store(tmp_path: Path) -> None:
         store.close()
 
 
+def test_retry_merge_queue_item_rejects_active_branch_or_bead_duplicate(tmp_path: Path) -> None:
+    store = HubStore(tmp_path / "mq_retry_dup.db", strict_identity=False)
+    try:
+        # Case 1: cancelled item collides on (repo_key, branch) with newer active item.
+        c_a, item_a = store.enqueue_merge_queue_item(
+            repo="/tmp/repo-retry",
+            branch="bead/shared-branch",
+            bead_id="b-retry-1a",
+        )
+        assert c_a == 201
+        c_cancel, _ = store.cancel_merge_queue_item(item_a["id"])
+        assert c_cancel == 200
+
+        c_b, item_b = store.enqueue_merge_queue_item(
+            repo="/tmp/repo-retry/",
+            branch="bead/shared-branch",
+            bead_id="b-retry-1b",
+        )
+        assert c_b == 201
+
+        c_dup_branch, payload_branch = store.retry_merge_queue_item(item_a["id"])
+        assert c_dup_branch == 409
+        assert payload_branch["detail"] == "merge_already_queued"
+        assert payload_branch["existing"]["id"] == item_b["id"]
+        assert store.get_merge_queue_item(item_a["id"])["status"] == "cancelled"
+
+        # Case 2: bounced item collides on bead_id with newer active item on a different branch.
+        c_c, item_c = store.enqueue_merge_queue_item(
+            repo="/tmp/repo-retry",
+            branch="bead/old-c",
+            bead_id="b-retry-2",
+        )
+        assert c_c == 201
+        st_c, claimed_c = store.claim_specific_merge_queue_item(item_c["id"])
+        assert st_c == "ok" and claimed_c is not None
+        bounced_c = store.finish_merge_queue_item(
+            item_c["id"],
+            claim_token=claimed_c["_claim_token"],
+            fields={"status": "bounced", "phase": "bounced", "error_code": "verification_failed"},
+        )
+        assert bounced_c is not None and bounced_c["status"] == "bounced"
+
+        c_d, item_d = store.enqueue_merge_queue_item(
+            repo="/tmp/repo-retry",
+            branch="bead/new-d",
+            bead_id="b-retry-2",
+        )
+        assert c_d == 201
+
+        c_dup_bead, payload_bead = store.retry_merge_queue_item(item_c["id"])
+        assert c_dup_bead == 409
+        assert payload_bead["detail"] == "merge_already_queued"
+        assert payload_bead["existing"]["id"] == item_d["id"]
+        assert store.get_merge_queue_item(item_c["id"])["status"] == "bounced"
+
+        # Once active duplicate D is cancelled, retrying C succeeds cleanly.
+        assert store.cancel_merge_queue_item(item_d["id"])[0] == 200
+        c_ok, retried_c = store.retry_merge_queue_item(item_c["id"])
+        assert c_ok == 200
+        assert retried_c["status"] == "queued"
+    finally:
+        store.close()
+
+
 def test_merge_queue_rebase_verify_fast_forward_and_close(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "repo")
     base0 = _git(repo, "rev-parse", "HEAD")

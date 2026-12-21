@@ -45,7 +45,7 @@ async def _handle_create_handoff(ctx: HubContext, request: Request) -> JSONRespo
     bead_id = body.get("bead_id")
     if not isinstance(bead_id, str) or not bead_id.strip():
         raise _BadRequest("bead_id is required")
-    for opt_str in ("run_id", "agent", "project", "outcome", "next"):
+    for opt_str in ("run_id", "agent", "project", "outcome", "requested_outcome", "next"):
         val = body.get(opt_str)
         if val is not None and not isinstance(val, str):
             raise _BadRequest(f"{opt_str} must be a string")
@@ -56,6 +56,7 @@ async def _handle_create_handoff(ctx: HubContext, request: Request) -> JSONRespo
         agent=str(body.get("agent") or ""),
         project=str(body.get("project") or ""),
         outcome=str(body.get("outcome") or "review"),
+        requested_outcome=body.get("requested_outcome"),
         artifacts=body.get("artifacts"),
         files=body.get("files"),
         verification=body.get("verification"),

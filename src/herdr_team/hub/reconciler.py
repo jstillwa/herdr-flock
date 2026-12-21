@@ -211,26 +211,27 @@ def _handle_crashed_active_run(
 def _reconcile_active_run(tick: ReconcileTick, run: dict[str, Any]) -> int:
     run_id = run["id"]
     if run["status"] == "starting":
-        if try_adopt_starting_run(
+        handled, adopted_row = try_adopt_starting_run(
             tick.store,
             run,
             tick.index,
             now_iso=tick.now_iso,
             adopted_runs=tick.adopted_runs,
             errors=tick.errors,
-        ):
-            adopted_row = tick.adopted_runs[-1] if tick.adopted_runs else run
-            try:
-                adopted_term = tick.index.find_for_run(adopted_row, live_only=True)
-            except InvalidIdentityError:
-                adopted_term = None
-            if adopted_term is not None:
-                _record_live_observation(
-                    tick,
-                    adopted_row,
-                    adopted_term,
-                    term_display=str(adopted_row.get("terminal") or adopted_term.get("address") or ""),
-                )
+        )
+        if handled:
+            if adopted_row is not None:
+                try:
+                    adopted_term = tick.index.find_for_run(adopted_row, live_only=True)
+                except InvalidIdentityError:
+                    adopted_term = None
+                if adopted_term is not None:
+                    _record_live_observation(
+                        tick,
+                        adopted_row,
+                        adopted_term,
+                        term_display=str(adopted_row.get("terminal") or adopted_term.get("address") or ""),
+                    )
             return 1
         if (tick.now_dt - _parse_iso(run["started_at"])).total_seconds() <= tick.starting_timeout_sec:
             return 0
@@ -270,7 +271,7 @@ def _reconcile_active_run(tick: ReconcileTick, run: dict[str, Any]) -> int:
 
     if not exited:
         if run["status"] == "starting" and live_term is not None:
-            adopt_starting_run_with_terminal(
+            adopted_row = adopt_starting_run_with_terminal(
                 tick.store,
                 run,
                 live_term,
@@ -279,13 +280,14 @@ def _reconcile_active_run(tick: ReconcileTick, run: dict[str, Any]) -> int:
                 adopted_runs=tick.adopted_runs,
                 errors=tick.errors,
             )
-            _record_live_observation(
-                tick,
-                tick.adopted_runs[-1] if tick.adopted_runs else run,
-                live_term,
-                term_display=term_display,
-                prev_turn=int(run.get("last_turn") or 0),
-            )
+            if adopted_row is not None:
+                _record_live_observation(
+                    tick,
+                    adopted_row,
+                    live_term,
+                    term_display=term_display,
+                    prev_turn=int(run.get("last_turn") or 0),
+                )
             return 1
         if live_term is not None and run["status"] == "running":
             _record_live_observation(tick, run, live_term, term_display=term_display)

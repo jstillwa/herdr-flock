@@ -60,7 +60,7 @@ def adopt_starting_run_with_terminal(
     now_iso: str,
     adopted_runs: list[dict[str, Any]],
     errors: list[str],
-) -> None:
+) -> dict[str, Any] | None:
     """Adopt a starting run to running using the observed live terminal's address."""
     run_id = str(run["id"])
     try:
@@ -68,8 +68,10 @@ def adopt_starting_run_with_terminal(
         adopted = store.adopt_starting_run(run_id, terminal=term_addr, updated_at=now_iso)
         if adopted is not None:
             adopted_runs.append(adopted)
+        return adopted
     except Exception as exc:
         errors.append(f"starting:{run_id}: {exc}")
+        return None
 
 
 def try_adopt_starting_run(
@@ -80,17 +82,17 @@ def try_adopt_starting_run(
     now_iso: str,
     adopted_runs: list[dict[str, Any]],
     errors: list[str],
-) -> bool:
-    """Adopt `run` if `index` holds a matching live labeled terminal; return True if handled."""
+) -> tuple[bool, dict[str, Any] | None]:
+    """Adopt `run` if `index` holds a matching live labeled terminal; return (handled, adopted_row)."""
     run_id = str(run["id"])
     try:
         matched_live = find_matching_live_labeled_terminal(run, index)
     except (InvalidIdentityError, ValueError) as exc:
         errors.append(f"starting:{run_id}: {exc}")
-        return True
+        return True, None
     if matched_live is None:
-        return False
-    adopt_starting_run_with_terminal(
+        return False, None
+    adopted = adopt_starting_run_with_terminal(
         store,
         run,
         matched_live,
@@ -99,7 +101,7 @@ def try_adopt_starting_run(
         adopted_runs=adopted_runs,
         errors=errors,
     )
-    return True
+    return True, adopted
 
 
 def enrich_starting_run_labels(

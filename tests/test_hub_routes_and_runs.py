@@ -765,3 +765,196 @@ def test_patch_run_lead_addr_updates_active_idempotent_and_rejects_terminal_or_i
         p_done = client.patch(f"/runs/{done_id}", json={"lead_addr": new_lead}, headers=_auth_headers())
         assert p_done.status_code == 409
         assert client.get(f"/runs/{done_id}", headers=_auth_headers()).json()["lead_addr"] == f"{core_a}/t1"
+
+
+def test_run_events_payload_first_attribution_for_reused_persistent_run(tmp_path: Path) -> None:
+    app = create_app(
+        db_path=tmp_path / "run_events_attr.db",
+        hub_token=HUB_TOKEN,
+        start_scheduler=False,
+    )
+    store = app.state.store
+    try:
+        code, run = store.create_run_intent(
+            bead_id="bd-A",
+            agent="coder",
+            machine="dev-host-1",
+            terminal="dev-host-1/t1",
+            is_temp=False,
+        )
+        assert code == 201
+        run_id = run["id"]
+        assert store.update_run(run_id, {"status": "running"}) is not None
+
+        # Emit run.osc_status while bound to bd-A (caller payload omits bead_id).
+        assert (
+            store.update_run_activity(
+                run_id,
+                last_turn=1,
+                last_osc_status="working",
+                idle_since=None,
+            )
+            is not None
+        )
+        # Emit an implicit event without bead_id while still bound to bd-A.
+        with store.db.tx() as conn:
+            ev_a_id = store.db.append_run_event_locked(
+                conn,
+                run_id=run_id,
+                kind="custom.phase_a",
+                payload={"step": "a"},
+            )
+
+        # Unbind persistent worker to empty bead_id and record both implicit and explicit "".
+        assert store.update_run(run_id, {"bead_id": ""}) is not None
+        with store.db.tx() as conn:
+            ev_empty_implicit_id = store.db.append_run_event_locked(
+                conn,
+                run_id=run_id,
+                kind="custom.unassigned_implicit",
+                payload={"step": "empty-implicit"},
+            )
+            ev_empty_explicit_id = store.db.append_run_event_locked(
+                conn,
+                run_id=run_id,
+                kind="custom.unassigned_explicit",
+                payload={"bead_id": "", "step": "empty-explicit"},
+            )
+            # Legacy row with no bead_id key in payload at all (must fall back to r.bead_id).
+            cur = conn.execute(
+                "INSERT INTO run_events (run_id, ts, kind, payload) VALUES (?, ?, ?, ?)",
+                (run_id, "2026-01-01T00:00:00Z", "custom.legacy", "{}"),
+            )
+            ev_legacy_id = int(cur.lastrowid or 0)
+
+        # Rebind persistent worker to bd-B and record a bd-B event.
+        assert store.update_run(run_id, {"bead_id": "bd-B"}) is not None
+        with store.db.tx() as conn:
+            ev_b_id = store.db.append_run_event_locked(
+                conn,
+                run_id=run_id,
+                kind="custom.phase_b",
+                payload={"step": "b"},
+            )
+
+        events_a = store.list_run_events(bead_id="bd-A", limit=100)
+        kinds_a = {ev["kind"] for ev in events_a}
+        assert "run.osc_status" in kinds_a
+        assert "custom.phase_a" in kinds_a
+        assert "custom.phase_b" not in kinds_a
+        assert "custom.unassigned_implicit" not in kinds_a
+        assert "custom.unassigned_explicit" not in kinds_a
+        assert "custom.legacy" not in kinds_a
+        assert all(ev["bead_id"] == "bd-A" for ev in events_a)
+        osc_ev = next(ev for ev in events_a if ev["kind"] == "run.osc_status")
+        assert osc_ev["payload_data"]["bead_id"] == "bd-A"
+
+        events_b = store.list_run_events(bead_id="bd-B", limit=100)
+        ids_b = {ev["id"] for ev in events_b}
+        assert ev_b_id in ids_b
+        assert ev_legacy_id in ids_b
+        assert ev_a_id not in ids_b
+        assert ev_empty_implicit_id not in ids_b
+        assert ev_empty_explicit_id not in ids_b
+        assert all(ev["bead_id"] == "bd-B" for ev in events_b)
+
+        by_id = {ev["id"]: ev for ev in store.list_run_events(run_id=run_id, limit=100)}
+        assert by_id[ev_a_id]["bead_id"] == "bd-A"
+        assert by_id[ev_empty_implicit_id]["bead_id"] == ""
+        assert by_id[ev_empty_implicit_id]["payload_data"]["bead_id"] == ""
+        assert by_id[ev_empty_explicit_id]["bead_id"] == ""
+        assert by_id[ev_legacy_id]["bead_id"] == "bd-B"
+        assert by_id[ev_b_id]["bead_id"] == "bd-B"
+    finally:
+        store.close()
+
+
+def test_create_handoff_requested_outcome_audit_field(tmp_path: Path) -> None:
+    app = create_app(
+        db_path=tmp_path / "handoff_req_outcome.db",
+        hub_token=HUB_TOKEN,
+        start_scheduler=False,
+    )
+    with _asgi_client(app) as client:
+        r_run = client.post(
+            "/runs/intent",
+            json={"bead_id": "bd-ho", "agent": "coder", "machine": "dev-host-1"},
+            headers=_auth_headers(),
+        )
+        assert r_run.status_code == 201
+        run_id = r_run.json()["id"]
+
+        # Effective outcome="review" stays "review" even with passing verification when requested_outcome="done".
+        r_forced = client.post(
+            "/handoffs",
+            json={
+                "bead_id": "bd-ho",
+                "run_id": run_id,
+                "agent": "coder",
+                "project": "alpha",
+                "outcome": "review",
+                "requested_outcome": "done",
+                "verification": {"cmd": "pytest", "exit_code": 0},
+                "next": "Wait for merge check",
+            },
+            headers=_auth_headers(),
+        )
+        assert r_forced.status_code == 201
+        forced = r_forced.json()
+        assert forced["outcome"] == "review"
+        assert forced["requested_outcome"] == "done"
+        assert forced["verification_gate"]["downgraded"] is False
+
+        listed = client.get("/handoffs?bead_id=bd-ho", headers=_auth_headers()).json()["items"]
+        assert listed[0]["outcome"] == "review"
+        assert listed[0]["requested_outcome"] == "done"
+
+        events = app.state.store.list_run_events(run_id=run_id, kind="handoff.created")
+        assert len(events) == 1
+        assert events[0]["payload_data"]["outcome"] == "review"
+        assert events[0]["payload_data"]["requested_outcome"] == "done"
+
+        # Omitted requested_outcome keeps backward-compatible verification-gate downgrade behavior.
+        r_compat = client.post(
+            "/handoffs",
+            json={
+                "bead_id": "bd-ho",
+                "run_id": run_id,
+                "outcome": "done",
+                "verification": {"cmd": "pytest", "exit_code": 1},
+            },
+            headers=_auth_headers(),
+        )
+        assert r_compat.status_code == 201
+        compat = r_compat.json()
+        assert compat["outcome"] == "review"
+        assert compat["requested_outcome"] == "done"
+        assert compat["verification_gate"]["downgraded"] is True
+
+        # Empty requested_outcome falls back to effective outcome.
+        r_empty = client.post(
+            "/handoffs",
+            json={"bead_id": "bd-ho", "run_id": run_id, "outcome": "review", "requested_outcome": ""},
+            headers=_auth_headers(),
+        )
+        assert r_empty.status_code == 201
+        assert r_empty.json()["outcome"] == "review"
+        assert r_empty.json()["requested_outcome"] == "review"
+
+        # Invalid type or value rejected with 400.
+        assert (
+            client.post(
+                "/handoffs",
+                json={"bead_id": "bd-ho", "outcome": "review", "requested_outcome": 123},
+                headers=_auth_headers(),
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/handoffs",
+                json={"bead_id": "bd-ho", "outcome": "review", "requested_outcome": "bogus"},
+                headers=_auth_headers(),
+            ).status_code
+            == 400
+        )

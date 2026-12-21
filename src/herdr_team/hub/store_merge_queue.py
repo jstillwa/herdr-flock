@@ -81,6 +81,30 @@ class MergeQueueRepo:
             "completed_at": d.get("completed_at"),
         }
 
+    @staticmethod
+    def _find_active_duplicate_locked(
+        conn: sqlite3.Connection,
+        *,
+        repo_key: str,
+        branch: str,
+        bead_id: str,
+        exclude_id: str = "",
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            """
+            SELECT * FROM merge_queue
+            WHERE status IN ('queued', 'processing')
+              AND (? = '' OR id != ?)
+              AND (
+                (repo_key = ? AND branch = ?)
+                OR (? != '' AND bead_id = ?)
+              )
+            ORDER BY created_at ASC, rowid ASC
+            LIMIT 1
+            """,
+            (exclude_id, exclude_id, repo_key, branch, bead_id, bead_id),
+        ).fetchone()
+
     def enqueue_merge_queue_item(
         self,
         *,
@@ -129,19 +153,12 @@ class MergeQueueRepo:
         now = _utc_iso()
         item_id = secrets.token_hex(6)
         with self.db.tx(bump_revision=False) as conn:
-            dup_row = conn.execute(
-                """
-                SELECT * FROM merge_queue
-                WHERE status IN ('queued', 'processing')
-                  AND (
-                    (repo_key = ? AND branch = ?)
-                    OR (? != '' AND bead_id = ?)
-                  )
-                ORDER BY created_at ASC, rowid ASC
-                LIMIT 1
-                """,
-                (repo_key, clean_branch, clean_bead_id, clean_bead_id),
-            ).fetchone()
+            dup_row = self._find_active_duplicate_locked(
+                conn,
+                repo_key=repo_key,
+                branch=clean_branch,
+                bead_id=clean_bead_id,
+            )
             if dup_row is not None:
                 return 409, {
                     "detail": "merge_already_queued",
@@ -495,6 +512,18 @@ class MergeQueueRepo:
                 return 409, {
                     "detail": f"cannot_retry_status:{cur_status}",
                     "item": self._row_to_merge_queue_item(row),
+                }
+            dup_row = self._find_active_duplicate_locked(
+                conn,
+                repo_key=str(row["repo_key"]),
+                branch=str(row["branch"]),
+                bead_id=str(row["bead_id"] or ""),
+                exclude_id=item_id,
+            )
+            if dup_row is not None:
+                return 409, {
+                    "detail": "merge_already_queued",
+                    "existing": self._row_to_merge_queue_item(dup_row),
                 }
             eff_verify = row["verify_cmd"] if verify_cmd is None else str(verify_cmd).strip()
             eff_allow = row["allow_unverified"] if allow_unverified is None else (1 if allow_unverified else 0)

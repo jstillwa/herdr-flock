@@ -13,7 +13,7 @@ from typing import Any
 from herdr_team.config import RuntimeSettings, shepherd_from_dict, shepherd_to_dict
 from herdr_team.core.errors import _BadRequest, _clamp_limit
 from herdr_team.core.time import _parse_iso, _utc_iso, _utc_now
-from herdr_team.handoffs import build_handoff_contract, enforce_verification_gate
+from herdr_team.handoffs import VALID_HANDOFF_OUTCOMES, build_handoff_contract, enforce_verification_gate
 from herdr_team.hub.db import HubDatabase
 from herdr_team.hub.identity_repairs import (
     apply_repair_plan,
@@ -371,8 +371,14 @@ class CoreRepo:
             params.append(str(run_id))
         if bead_id is not None and str(bead_id).strip():
             clean_bead = str(bead_id).strip()
-            clauses.append("(r.bead_id = ? OR json_extract(e.payload, '$.bead_id') = ?)")
-            params.extend([clean_bead, clean_bead])
+            clauses.append(
+                "CASE "
+                "WHEN json_valid(e.payload) AND json_type(e.payload, '$.bead_id') IS NOT NULL "
+                "THEN TRIM(COALESCE(CAST(json_extract(e.payload, '$.bead_id') AS TEXT), '')) "
+                "ELSE TRIM(COALESCE(r.bead_id, '')) "
+                "END = ?"
+            )
+            params.append(clean_bead)
         if kind:
             clauses.append("e.kind = ?")
             params.append(str(kind))
@@ -403,6 +409,10 @@ class CoreRepo:
                 payload_data = parsed if isinstance(parsed, dict) else {}
             except (ValueError, TypeError):
                 payload_data = {}
+            if "bead_id" in payload_data:
+                eff_bead_id = str(payload_data["bead_id"] or "").strip()
+            else:
+                eff_bead_id = str(raw_row.get("run_bead_id") or "").strip()
             out.append(
                 {
                     "id": int(raw_row["id"]),
@@ -411,7 +421,7 @@ class CoreRepo:
                     "kind": str(raw_row.get("kind") or ""),
                     "payload": str(raw_row.get("payload") or "{}"),
                     "payload_data": payload_data,
-                    "bead_id": str(raw_row.get("run_bead_id") or payload_data.get("bead_id") or "").strip(),
+                    "bead_id": eff_bead_id,
                     "agent": str(raw_row.get("run_agent") or payload_data.get("agent") or "").strip(),
                     "terminal": str(raw_row.get("run_terminal") or payload_data.get("terminal") or "").strip(),
                     "lead_addr": str(raw_row.get("run_lead_addr") or payload_data.get("lead_addr") or "").strip(),
@@ -484,6 +494,7 @@ class CoreRepo:
         agent: str = "",
         project: str = "",
         outcome: str = "review",
+        requested_outcome: str | None = None,
         artifacts: list[str] | None = None,
         files: list[str] | None = None,
         verification: dict[str, Any] | None = None,
@@ -505,6 +516,18 @@ class CoreRepo:
                 requested_outcome=draft["outcome"],
                 verification=draft["verification"],
             )
+            if requested_outcome is None:
+                audit_requested_outcome = draft["outcome"]
+            else:
+                if not isinstance(requested_outcome, str):
+                    raise TypeError("requested_outcome must be a string")
+                clean_req_outcome = requested_outcome.strip()
+                if not clean_req_outcome:
+                    audit_requested_outcome = draft["outcome"]
+                elif clean_req_outcome not in VALID_HANDOFF_OUTCOMES:
+                    raise ValueError(f"Invalid requested_outcome '{requested_outcome}'")
+                else:
+                    audit_requested_outcome = clean_req_outcome
         except (ValueError, TypeError) as exc:
             raise _BadRequest(str(exc)) from exc
 
@@ -529,7 +552,7 @@ class CoreRepo:
                     clean_agent,
                     clean_project,
                     eff_outcome,
-                    draft["outcome"],
+                    audit_requested_outcome,
                     json.dumps(draft["artifacts"]),
                     json.dumps(draft["files"]),
                     ver["cmd"],
@@ -548,7 +571,7 @@ class CoreRepo:
                     "agent": clean_agent,
                     "project": clean_project,
                     "outcome": eff_outcome,
-                    "requested_outcome": draft["outcome"],
+                    "requested_outcome": audit_requested_outcome,
                     "files": draft["files"],
                     "verification_cmd": ver["cmd"],
                     "verification_exit_code": ver["exit_code"],
