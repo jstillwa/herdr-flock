@@ -1745,3 +1745,38 @@ test("close() cancels active current job ID before global --stop and still stops
   await view.close();
   assert.deepEqual(stopCalls, [["--stop"]]);
 });
+
+test("floating banner pins right controls (Voices and close X) outside flex-1 left cluster", async () => {
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    props: { overlay: "ov-voice-1" },
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    execImpl: async (_cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+  view.lastReply = { terminal: "t1", text: "Long reply", summarized: true };
+  view.current = { id: "j1", terminal: "t1", sentences: ["Alpha. Hi"], index: 0, summary: true };
+
+  const tree = view.render();
+  const left = findById(tree, "banner-left-controls");
+  const right = findById(tree, "banner-right-controls");
+  assert.ok(left, "banner-left-controls should exist");
+  assert.ok(right, "banner-right-controls should exist");
+  assert.ok(findById(right, "voices"), "Voices chip must live in pinned right controls");
+  const closeBtn = findById(right, "close");
+  assert.ok(closeBtn, "close X button must live in pinned right controls when floating");
+  closeBtn._handlers.click({}, env.createCx());
+  assert.equal(env.closeOverlayCalls.length, 1);
+  assert.equal(env.closeOverlayCalls[0].id, "ov-voice-1");
+});

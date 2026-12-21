@@ -75,8 +75,8 @@ export function renderTargetPopup(view, { t, list, targetAddr, pinnedTarget, res
   const flashActive = Number(view.targetFlashUntil || 0) > Date.now();
   const spec = describeTargetChip({ targetAddr, pinnedTarget, code, who, flashActive });
 
-  const triggerEl = h_flex().id("target-btn").flex_shrink_0().gap(6).items_center()
-    .px(9).h(22).max_w(160).rounded(11).border(1).cursor_pointer().tooltip(spec.tip)
+  const triggerEl = h_flex().id("target-btn").flex_shrink_0().gap(4).items_center()
+    .px(7).h(22).max_w(115).rounded(11).border(1).cursor_pointer().tooltip(spec.tip)
     .border_color(spec.on ? t.accent : t.border)
     .bg(spec.on ? t.accent : t.surface)
     .text_color(spec.on ? t.accent_foreground : t.muted)
@@ -200,8 +200,8 @@ export function renderBannerStatus(view, { t, muted, sc, list, fAddr, enabled, w
 }
 
 export function renderBanner(view, { t, muted, select, sc, list, fAddr, enabled, who, waiting, resolvedTags, targetAddr, pinnedTarget, summaries }) {
-  const chip = (id, on, icon, label, tip, click, color, trailingIcon, maxW) => h_flex().id(id).flex_shrink_0().gap(6).items_center()
-    .px(9).h(22).rounded(11).border(1).cursor_pointer().tooltip(tip)
+  const chip = (id, on, icon, label, tip, click, color, trailingIcon, maxW) => h_flex().id(id).flex_shrink_0().gap(4).items_center()
+    .px(7).h(22).rounded(11).border(1).cursor_pointer().tooltip(tip)
     .when(Boolean(maxW), (el) => el.max_w(maxW))
     .border_color(on ? (color ?? t.accent) : t.border)
     .bg(on ? (color ?? t.accent) : t.surface)
@@ -226,7 +226,7 @@ export function renderBanner(view, { t, muted, select, sc, list, fAddr, enabled,
   const floating = Boolean(props()?.overlay);
   const readLastTarget = view.readTarget();
 
-  const controls = h_flex().gap(8).items_center()
+  const leftControls = h_flex().id("banner-left-controls").flex_1().min_w(0).gap(5).items_center()
     .child(chip("mute", !muted, muted ? "speaker-off" : "speaker", muted ? "Muted" : "Speech",
       muted ? "Turn speech back on" : "Mute all speech", (cx) => view.toggleMute(cx)))
     .child(chip("talk", micActive, "mic", recording ? "Send" : (micStarting ? "Starting\u2026" : "Talk"),
@@ -246,29 +246,35 @@ export function renderBanner(view, { t, muted, select, sc, list, fAddr, enabled,
       `Read ${who(view.lastReply.terminal)}'s whole reply instead of the summary`, (cx) => view.readAll(cx))))
     .child(div().w(1).h(16).flex_shrink_0().bg(t.border))
     .child(chip("agents-btn", agentsOn, agentsOn ? "speaker" : "speaker-off", agentsLabel, agentsTip,
-      () => view.openAgents(), null, "chevron-down", 210))
-    .child(chip("follow-focused", sc === "focused", "voice", "Follow focused",
+      () => view.openAgents(), null, "chevron-down", 130))
+    .child(chip("follow-focused", sc === "focused", "voice", "Focused",
       sc === "focused" ? "Following whichever agent is focused. Click to return to Selected mode" : "Speak whichever agent terminal is focused",
-      (cx) => view.toggleFollowFocused(cx)))
-    .child(div().flex_1())
+      (cx) => view.toggleFollowFocused(cx)));
+
+  const rightControls = h_flex().id("banner-right-controls").flex_shrink_0().gap(5).items_center()
     .child(div().w(1).h(16).flex_shrink_0().bg(t.border))
-    .child(chip("select", select, "select", "Read selection",
+    .child(chip("select", select, "select", "Selection",
       select ? "Stop reading highlighted text" : "Read terminal text aloud when you highlight or copy it in Herdr", (cx) => view.toggleSelect(cx)))
-    .when(select && !view.clipOk, (el) => el.child(div().flex_shrink_0().text_color(t.blocked).child("can't read the selection")))
-    .child(chip("mode", summaries, "summary", summaries ? "Summaries" : "Full replies",
+    .when(select && !view.clipOk, (el) => el.child(div().flex_shrink_0().text_color(t.blocked).child("can't read")))
+    .child(chip("mode", summaries, "summary", summaries ? "Summaries" : "Full",
       summaries ? "Long replies are summarized before reading. Click to read them in full" : "Replies are read in full. Click to summarize long ones",
       (cx) => view.toggleMode(cx)))
     .child(chip("voices", false, "voice", "Voices", "Pick Google Gemini TTS model, voices, speed, and wake word",
       () => openOverlay({ mod: "voice-agent-voices", kind: "dialog", width: 640, height: 0.78 })))
-    .when(floating, (el) => el.child(div().id("close").flex_shrink_0().px(4).text_color(t.dim).cursor_pointer()
-      .tooltip("Close (reopen: herdr-app do mod.open --name voice-agent)")
-      .hover((s) => s.text_color(t.foreground))
+    .when(floating, (el) => el.child(h_flex().id("close").flex_shrink_0().px(6).h(22).rounded(6).items_center().justify_center()
+      .text_color(t.muted).cursor_pointer()
+      .tooltip("Close Voice Agent (reopen: herdr-app do mod.open --name voice-agent)")
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(() => closeOverlay(props().overlay))
       .child("\u2715")));
 
+  const controls = h_flex().w_full().gap(6).items_center()
+    .child(leftControls)
+    .child(rightControls);
+
   const active = Boolean(cur || micActive || view.wake.state === "capturing");
-  return v_flex().id("root").size_full().px(12).py(7).gap(6).justify_center().text_size(12)
+  return v_flex().id("root").size_full().px(10).py(7).gap(6).justify_center().text_size(12)
     .bg(active ? t.selected : t.chrome)
     .when(!floating, (el) => el.border_t(1).border_color(t.border))
     .child(controls)
