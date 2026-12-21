@@ -32,6 +32,7 @@ from herdr_team._herdr_harness import (
     strip_pi_thinking_suffix,
     validate_capability_enforcement,
 )
+from herdr_team._herdr_runners import adapt_hc_runner_for_raw_exec, run_target_shell_command
 from herdr_team.core.diag_log import log_subprocess_timeout
 from herdr_team.core.errors import HubError
 from herdr_team.identity import (
@@ -755,6 +756,7 @@ __all__ = [
     "_has_flag",
     "_has_pi_model_thinking_suffix",
     "_toml_basic_str",
+    "adapt_hc_runner_for_raw_exec",
     "build_harness_argv",
     "build_shell_command_argv",
     "clear_windows_target_cache",
@@ -782,6 +784,7 @@ __all__ = [
     "hc_server_status",
     "is_windows_path",
     "is_windows_target",
+    "run_target_shell_command",
     "sanitize_terminal_name",
     "strip_pi_thinking_suffix",
     "timeout_for_command",

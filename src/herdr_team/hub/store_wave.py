@@ -41,6 +41,7 @@ def apply_wave_row_fields(d: dict[str, Any]) -> None:
     d["kind"] = kind
     d["epic_id"] = str(d.get("epic_id") or "").strip()
     d["auto_merge"] = bool(d.get("auto_merge", 0))
+    d["no_worktree"] = bool(d.get("no_worktree", 0))
     d["merge_into"] = str(d.get("merge_into") or "").strip()
     raw_mcr = d.get("max_concurrent_runs")
     d["max_concurrent_runs"] = None if raw_mcr is None else int(raw_mcr)

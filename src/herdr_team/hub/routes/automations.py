@@ -82,7 +82,6 @@ def build_router(ctx: HubContext) -> APIRouter:
         interval_sec = _parse_int(body.get("interval_sec"), "interval_sec", default=3600, minimum=1)
         enabled = _parse_bool(body.get("enabled"), "enabled", default=True)
         bypass_permissions = _parse_bool(body.get("bypass_permissions"), "bypass_permissions", default=False)
-        allow_unscoped = _parse_bool(body.get("allow_unscoped"), "allow_unscoped", default=False)
         raw_auto_merge = body.get("auto_merge")
         auto_merge = None if raw_auto_merge is None else _parse_bool(raw_auto_merge, "auto_merge")
         max_concurrent_runs = validate_wave_max_concurrent_runs(body.get("max_concurrent_runs"))
@@ -112,7 +111,8 @@ def build_router(ctx: HubContext) -> APIRouter:
             team_slug=team_slug,
             project=project,
             bypass_permissions=bypass_permissions,
-            allow_unscoped=allow_unscoped,
+            allow_unscoped=_parse_bool(body.get("allow_unscoped"), "allow_unscoped", default=False),
+            no_worktree=_parse_bool(body.get("no_worktree"), "no_worktree", default=False),
             kind=kind,
             epic_id=epic_id,
             merge_into=merge_into,

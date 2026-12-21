@@ -458,6 +458,60 @@ def _resolve_hub_machine_for_wave(
     return "" if clean == "local" else clean
 
 
+def _create_wave_automation(
+    *,
+    store: Any,
+    hub_client: Any,
+    runbook: Any,
+    epic_id: str,
+    fallback_agent: str,
+    hub_mach: str,
+    eff_repo: str,
+    eff_project: str,
+    eff_merge_into: str,
+    eff_auto_merge: bool,
+    eff_mcr: int | None,
+    bypass_permissions: bool,
+    no_worktree: bool,
+) -> dict[str, Any] | None:
+    auto_name = f"Runbook {runbook.slug}: {epic_id}"
+    if store is not None:
+        return store.create_automation(
+            name=auto_name,
+            agent=fallback_agent,
+            prompt="",
+            machine=hub_mach,
+            repo=eff_repo,
+            enabled=True,
+            target_mode="temp",
+            project=eff_project,
+            bypass_permissions=bypass_permissions,
+            no_worktree=no_worktree,
+            kind="wave",
+            epic_id=epic_id,
+            merge_into=eff_merge_into,
+            auto_merge=eff_auto_merge,
+            max_concurrent_runs=eff_mcr,
+        )
+    if hub_client is not None:
+        return hub_client.create_wave_automation(
+            auto_name,
+            epic_id=epic_id,
+            merge_into=eff_merge_into,
+            agent=fallback_agent,
+            machine=hub_mach,
+            repo=eff_repo,
+            enabled=True,
+            target_mode="temp",
+            project=eff_project,
+            bypass_permissions=bypass_permissions,
+            no_worktree=no_worktree,
+            auto_merge=eff_auto_merge,
+            max_concurrent_runs=eff_mcr,
+        )
+    return None
+
+
 def launch_runbook(
     runbook: RunbookTemplate,
     *,
@@ -601,39 +655,21 @@ def launch_runbook(
                 hc_runner=hc_runner,
                 strict_identity=strict,
             )
-            auto_name = f"Runbook {runbook.slug}: {epic_id}"
-            if store is not None:
-                automation_res = store.create_automation(
-                    name=auto_name,
-                    agent=fallback_agent,
-                    prompt="",
-                    machine=hub_mach,
-                    repo=eff_repo,
-                    enabled=True,
-                    target_mode="temp",
-                    project=eff_project,
-                    bypass_permissions=bypass_permissions,
-                    kind="wave",
-                    epic_id=epic_id,
-                    merge_into=eff_merge_into,
-                    auto_merge=eff_auto_merge,
-                    max_concurrent_runs=eff_mcr,
-                )
-            elif hub_client is not None:
-                automation_res = hub_client.create_wave_automation(
-                    auto_name,
-                    epic_id=epic_id,
-                    merge_into=eff_merge_into,
-                    agent=fallback_agent,
-                    machine=hub_mach,
-                    repo=eff_repo,
-                    enabled=True,
-                    target_mode="temp",
-                    project=eff_project,
-                    bypass_permissions=bypass_permissions,
-                    auto_merge=eff_auto_merge,
-                    max_concurrent_runs=eff_mcr,
-                )
+            automation_res = _create_wave_automation(
+                store=store,
+                hub_client=hub_client,
+                runbook=runbook,
+                epic_id=epic_id,
+                fallback_agent=fallback_agent,
+                hub_mach=hub_mach,
+                eff_repo=eff_repo,
+                eff_project=eff_project,
+                eff_merge_into=eff_merge_into,
+                eff_auto_merge=eff_auto_merge,
+                eff_mcr=eff_mcr,
+                bypass_permissions=bypass_permissions,
+                no_worktree=no_worktree,
+            )
         else:
             if team_launcher is None:
                 from herdr_team.commands.teams import launch_team

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from herdr_team._dispatch_cmds import build_temp_spawn_cmd
 from herdr_team._worktree_merge import (
     execute_git_merge,
     inspect_repo_merge_state,
@@ -12,6 +13,7 @@ from herdr_team._worktree_merge import (
 )
 from herdr_team._worktree_probe import WorktreeError
 from herdr_team._worktree_removal import _parse_porcelain_path
+from herdr_team.core.identifiers import validate_bead_id
 from herdr_team.core.stage_labels import is_reserved_stage_label
 from herdr_team.core.stage_labels import (
     strip_stage_labels as _strip_stage_labels,
@@ -38,22 +40,21 @@ def build_wave_child_spawn_cmd(
     machine: str = "",
     repo: str = "",
     project: str = "",
+    no_worktree: bool = False,
     bypass_permissions: bool = False,
 ) -> list[str]:
     """Build `team spawn` argv for dispatching a wave child bead."""
-    cli_args = ["spawn", agent, "--bead", bead_id]
-    if prompt:
-        cli_args.extend(["--task", prompt])
-    if machine:
-        cli_args.extend(["--on", machine])
-    if repo:
-        cli_args.extend(["--repo", repo])
-    if project:
-        cli_args.extend(["--project", project])
-    if bypass_permissions:
-        cli_args.append("--bypass-permissions")
-    cli_args.append("--json")
-    return cli_args
+    clean_bead = validate_bead_id(bead_id)
+    return build_temp_spawn_cmd(
+        agent,
+        prompt,
+        bead_id=clean_bead,
+        machine=machine,
+        repo=repo,
+        project=project,
+        no_worktree=no_worktree,
+        bypass_permissions=bypass_permissions,
+    )
 
 
 def dispatch_wave_child(
@@ -78,6 +79,7 @@ def dispatch_wave_child(
     repo = str(target_spec.get("repo") or "").strip()
     eff_project = (project or "").strip() or str(target_spec.get("project") or "").strip()
     bypass = bool(target_spec.get("bypass_permissions", False))
+    no_worktree = bool(target_spec.get("no_worktree", False))
 
     cli_args = build_wave_child_spawn_cmd(
         agent,
@@ -86,6 +88,7 @@ def dispatch_wave_child(
         machine=machine,
         repo=repo,
         project=eff_project,
+        no_worktree=no_worktree,
         bypass_permissions=bypass,
     )
     res = team_cli_runner(cli_args)

@@ -336,6 +336,7 @@ class HubSupervisor:
                         repo_key=clean_key,
                         hc_runner=ctx.hc_runner,
                         hc_sender=ctx.hc_sender,
+                        cmd_runner=ctx.cmd_runner,
                         hub_machine=ctx.hub_machine,
                         identity_ctx=id_ctx,
                         bd_client=ctx.bd_client,

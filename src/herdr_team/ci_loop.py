@@ -9,13 +9,14 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from herdr_team.core.errors import _BadRequest
+from herdr_team.core.identifiers import clean_bead_id
 from herdr_team.core.time import _utc_iso
 from herdr_team.identity import HUMAN_SENTINEL, IdentityContext, is_canonical_terminal
 from herdr_team.terminals import TerminalIndex, extract_status
 
 logger = logging.getLogger(__name__)
 
-_BEAD_BRANCH_RE = re.compile(r"^bead/([A-Za-z0-9._-]+?)(?:--[a-f0-9]+)?$")
+_BEAD_BRANCH_RE = re.compile(r"^bead/([A-Za-z0-9][A-Za-z0-9._-]{0,63}?)(?:--[a-f0-9]+)?$")
 _BEAD_ID_TOKEN_RE = re.compile(r"([A-Za-z0-9]+-[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 _FAILURE_CONCLUSIONS = frozenset({"failure", "timed_out", "action_required", "startup_failure", "stale"})
@@ -125,14 +126,14 @@ def infer_bead_id_from_branch(branch: str) -> str:
         return ""
     m = _BEAD_BRANCH_RE.fullmatch(clean)
     if m:
-        return m.group(1)
+        return clean_bead_id(m.group(1))
     if "/" in clean:
         tail = clean.split("/", 1)[1]
         if "--" in tail:
             tail = tail.split("--", 1)[0]
         m_id = _BEAD_ID_TOKEN_RE.fullmatch(tail)
         if m_id:
-            return m_id.group(1)
+            return clean_bead_id(m_id.group(1))
     return ""
 
 
@@ -179,7 +180,7 @@ def extract_check_run_info(
         branch = str(payload_obj.get("branch") or payload_obj.get("ref") or "").strip()
     branch = branch.removeprefix("refs/heads/")
 
-    raw_bead = str(payload_obj.get("bead_id") or "").strip()
+    raw_bead = clean_bead_id(payload_obj.get("bead_id"), strip=True)
     bead_id = raw_bead or infer_bead_id_from_branch(branch)
 
     return {

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
+from herdr_team.core.identifiers import validate_bead_id
 from herdr_team.handoffs import format_bead_current_state
 
 _BUSY_SEND_KINDS = frozenset(
@@ -50,34 +51,45 @@ def classify_send_error(detail: Any) -> str:
     return "error"
 
 
+class SendResult(NamedTuple):
+    """Typed `(ok, error_message, error_kind)` result whose truthiness reflects `ok`."""
+
+    ok: bool
+    error_message: str
+    error_kind: str
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
 def invoke_hc_sender_result(
     sender: Callable[[str, str], Any],
     target_addr: str,
     body: str,
-) -> tuple[bool, str, str]:
-    """Normalize an `hc_sender` result into `(ok, error_message, error_kind)`."""
+) -> SendResult:
+    """Normalize an `hc_sender` result into `SendResult(ok, error_message, error_kind)`."""
     res = sender(target_addr, body)
     if isinstance(res, tuple) and len(res) == 2:
         ok, detail = res
         if ok:
-            return True, "", ""
+            return SendResult(True, "", "")
         if isinstance(detail, dict):
             msg = str(detail.get("message") or detail.get("kind") or detail)
-            return False, msg, classify_send_error(detail)
+            return SendResult(False, msg, classify_send_error(detail))
         msg = str(detail or "hc send failed")
-        return False, msg, classify_send_error(msg)
+        return SendResult(False, msg, classify_send_error(msg))
     if isinstance(res, dict):
         if res.get("ok") is False or res.get("error"):
             err_obj = res.get("error")
             if isinstance(err_obj, dict):
                 msg = str(err_obj.get("message") or err_obj.get("kind") or err_obj)
-                return False, msg, classify_send_error(err_obj)
+                return SendResult(False, msg, classify_send_error(err_obj))
             msg = str(res.get("message") or res.get("error") or "hc send failed")
-            return False, msg, classify_send_error(res)
-        return True, "", ""
+            return SendResult(False, msg, classify_send_error(res))
+        return SendResult(True, "", "")
     if res:
-        return True, "", ""
-    return False, "hc send failed", "error"
+        return SendResult(True, "", "")
+    return SendResult(False, "hc send failed", "error")
 
 
 def invoke_hc_sender(
@@ -90,49 +102,86 @@ def invoke_hc_sender(
     return ok, msg
 
 
+def _append_opt(cli_args: list[str], flag: str, value: str) -> None:
+    if value.startswith("-"):
+        cli_args.append(f"{flag}={value}")
+    else:
+        cli_args.extend([flag, value])
+
+
+def _validate_target_positional(value: str, label: str) -> str:
+    clean = str(value or "").strip()
+    if not clean or clean.startswith("-"):
+        raise ValueError(f"invalid {label}: {value!r}")
+    return clean
+
+
 def build_temp_spawn_cmd(
     agent: str,
-    prompt: str,
+    prompt: str = "",
     *,
+    bead_id: str = "",
     machine: str = "",
     repo: str = "",
     project: str = "",
+    no_worktree: bool = False,
     bypass_permissions: bool = False,
 ) -> list[str]:
-    """Build `team spawn` argv for dispatching an ephemeral worker."""
-    cli_args = ["spawn", agent, "--task", prompt]
+    """Build `team spawn` argv with flags before `--` and validated positionals after `--`."""
+    clean_agent = _validate_target_positional(agent, "agent")
+    clean_bead = validate_bead_id(bead_id) if bead_id else ""
+    cli_args = ["spawn"]
+    if prompt:
+        _append_opt(cli_args, "--task", prompt)
     if machine:
-        cli_args.extend(["--on", machine])
+        _append_opt(cli_args, "--on", machine)
     if repo:
-        cli_args.extend(["--repo", repo])
+        _append_opt(cli_args, "--repo", repo)
     if project:
-        cli_args.extend(["--project", project])
+        _append_opt(cli_args, "--project", project)
+    if no_worktree:
+        cli_args.append("--no-worktree")
     if bypass_permissions:
         cli_args.append("--bypass-permissions")
-    cli_args.append("--json")
+    cli_args.extend(["--json", "--", clean_agent])
+    if clean_bead:
+        cli_args.append(clean_bead)
     return cli_args
 
 
 def build_team_launch_cmd(
     team_slug: str,
-    prompt: str,
+    prompt: str = "",
     *,
+    bead_id: str = "",
     machine: str = "",
     repo: str = "",
     project: str = "",
+    mode: str = "",
+    no_worktree: bool = False,
     bypass_permissions: bool = False,
 ) -> list[str]:
-    """Build `team teams launch` argv for dispatching a team preset."""
-    cli_args = ["teams", "launch", team_slug, "--task", prompt]
+    """Build `team teams launch` argv with flags before `--` and validated positionals after `--`."""
+    clean_slug = _validate_target_positional(team_slug, "team_slug")
+    clean_bead = validate_bead_id(bead_id) if bead_id else ""
+    cli_args = ["teams", "launch"]
+    if prompt:
+        _append_opt(cli_args, "--task", prompt)
     if machine:
-        cli_args.extend(["--on", machine])
+        _append_opt(cli_args, "--on", machine)
     if repo:
-        cli_args.extend(["--repo", repo])
+        _append_opt(cli_args, "--repo", repo)
     if project:
-        cli_args.extend(["--project", project])
+        _append_opt(cli_args, "--project", project)
+    if mode:
+        _append_opt(cli_args, "--mode", mode)
+    if no_worktree:
+        cli_args.append("--no-worktree")
     if bypass_permissions:
         cli_args.append("--bypass-permissions")
-    cli_args.append("--json")
+    cli_args.extend(["--json", "--", clean_slug])
+    if clean_bead:
+        cli_args.append(clean_bead)
     return cli_args
 
 

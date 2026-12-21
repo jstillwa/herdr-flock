@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from herdr_team.core.errors import _BadRequest, _parse_bool
+from herdr_team.core.identifiers import validate_bead_id
 from herdr_team.core.time import _utc_iso
 from herdr_team.dispatch import (
     _resolve_dispatch_cli_machine,
@@ -254,6 +255,7 @@ def dispatch_target_with_bead(
             source_label=source_label,
         )
 
+    bead_id = validate_bead_id(bead_id)
     strict = bool(getattr(store, "strict_identity", False))
     machine = _resolve_dispatch_cli_machine(
         str(spec.get("machine") or ""),
@@ -270,12 +272,12 @@ def dispatch_target_with_bead(
         cli_args = build_team_launch_cmd(
             team_slug,
             prompt,
+            bead_id=bead_id,
             machine=machine,
             repo=repo,
             project=project,
             bypass_permissions=bypass,
         )
-        cli_args.insert(3, bead_id)
         res = team_cli_runner(cli_args)
         runs = res.get("runs") or []
         reused = res.get("reused") or []
@@ -303,12 +305,12 @@ def dispatch_target_with_bead(
     cli_args = build_temp_spawn_cmd(
         agent,
         prompt,
+        bead_id=bead_id,
         machine=machine,
         repo=repo,
         project=project,
         bypass_permissions=bypass,
     )
-    cli_args.insert(2, bead_id)
     res = team_cli_runner(cli_args)
     run_obj = res.get("run") or {}
     run_id = str(run_obj.get("id") or res.get("run_id") or "")

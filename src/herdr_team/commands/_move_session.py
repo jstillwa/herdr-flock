@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
+import shlex
 import time
 from collections.abc import Sequence
 from typing import Any
 
 from herdr_team.commands._common import CliError
 from herdr_team.commands._move_preflight import PreparedMove, ResolvedTarget
-from herdr_team.herdr import HcRunner, HerdrError, hc_get, hc_label, hc_ls
+from herdr_team.herdr import HcRunner, HerdrError, hc_get, hc_label, hc_ls, is_windows_path
 from herdr_team.hub_client import HubClient, HubError
 from herdr_team.identity import IdentityContext, IdentityError, InvalidIdentityError
 from herdr_team.session_conv import safe_id
@@ -452,6 +453,18 @@ def retarget_member_delivery(
         raise
 
 
+def _quote_recovery_cmd(cmd_parts: Sequence[str], *, is_windows: bool) -> str:
+    if is_windows:
+        quoted: list[str] = []
+        for part in cmd_parts:
+            if not part or any(ch.isspace() or ch in "'\"`$&|;<>{}()[]" for ch in part):
+                quoted.append("'" + part.replace("'", "''") + "'")
+            else:
+                quoted.append(part)
+        return " ".join(quoted)
+    return shlex.join(cmd_parts)
+
+
 def build_move_recovery_error(
     exc: Exception,
     prep: PreparedMove,
@@ -482,7 +495,7 @@ def build_move_recovery_error(
     cmd_parts.extend(["--override-harness", prep.target_harness, "--override-model", prep.target_model])
     if context_path:
         cmd_parts.extend(["--task", f"Continue from migrated session context file: {context_path}"])
-    recovery_cmd = " ".join(cmd_parts)
+    recovery_cmd = _quote_recovery_cmd(cmd_parts, is_windows=is_windows_path(prep.dest_repo))
 
     if context_path:
         artifact_desc = f"context_path={context_path}"

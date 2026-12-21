@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import copy
-import json
 import logging
-import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -18,7 +16,11 @@ from herdr_team.activity import probe_terminals_activity
 from herdr_team.config import RUNTIME_SETTINGS_SCHEMA, BoolSettingSpec, JsonObjectSettingSpec
 from herdr_team.core import HUB_API_VERSION
 from herdr_team.core.time import _utc_iso
-from herdr_team.herdr import compute_effective_permissions_for_run, default_hc_runner, default_json_hc_runner
+from herdr_team.herdr import (
+    adapt_hc_runner_for_raw_exec,
+    compute_effective_permissions_for_run,
+    default_hc_runner,
+)
 from herdr_team.hub._bd_snapshot import (
     compute_bd_digest,
 )
@@ -57,18 +59,8 @@ if TYPE_CHECKING:
 
 
 def adapt_hc_runner(hc_runner: Callable[[list[str]], Any]) -> Callable[..., Any]:
-    """Adapt hub-style hc_runner(args) to herdr.HcRunner; plain-text `hc read` bypasses the JSON default."""
-
-    def _run(argv: list[str], **kwargs: Any) -> Any:
-        args = argv[1:] if argv and argv[0] == "hc" else list(argv)
-        if hc_runner is default_json_hc_runner and args[:1] == ["read"]:
-            return default_hc_runner(["hc", *args], timeout=kwargs.get("timeout"))
-        res = hc_runner(args)
-        if isinstance(res, dict):
-            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(res), stderr="")
-        return res
-
-    return _run
+    """Adapt hub-style hc_runner(args) to herdr.HcRunner; raw `hc read`/`hc exec` bypass JSON default."""
+    return adapt_hc_runner_for_raw_exec(hc_runner, raw_runner=default_hc_runner)
 
 
 DEFAULT_HUB_FEATURES: tuple[str, ...] = (

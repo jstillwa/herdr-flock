@@ -47,24 +47,49 @@ _SNIPPET_ATOMIC_WRITE = "\n\n".join(
     ]
 )
 
+_SNIPPET_LOCK_IMPORTS = (
+    "try:\n"
+    "    import fcntl\n"
+    "except ImportError:\n"
+    "    fcntl = None\n"
+    "try:\n"
+    "    import msvcrt\n"
+    "except ImportError:\n"
+    "    msvcrt = None"
+)
+
 _SNIPPET_FILE_LOCK = """
 @contextlib.contextmanager
 def _locked_target(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.parent / f".{path.name.lstrip('.')}.lock"
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
     try:
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        elif msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            locked = True
         yield lock_path
     finally:
         try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+            if locked:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         finally:
             os.close(fd)
 """.strip()
@@ -84,7 +109,8 @@ def _read_json_object(path):
 
 _TRUST_PY_SNIPPET = "\n\n".join(
     [
-        "from __future__ import annotations\n\nimport contextlib, json, os, sys, tempfile\nfrom pathlib import Path\ntry:\n    import fcntl\nexcept ImportError:\n    fcntl = None",
+        "from __future__ import annotations\n\nimport contextlib, json, os, sys, tempfile\nfrom pathlib import Path\n"
+        + _SNIPPET_LOCK_IMPORTS,
         _SNIPPET_NORMALIZE_PATHS,
         _SNIPPET_ATOMIC_WRITE,
         _SNIPPET_FILE_LOCK,
@@ -124,7 +150,8 @@ with _locked_target(claude_path):
 
 _CODEX_TRUST_PY_SNIPPET = "\n\n".join(
     [
-        "from __future__ import annotations\n\nimport contextlib, json, os, re, sys, tempfile, tomllib\nfrom pathlib import Path\ntry:\n    import fcntl\nexcept ImportError:\n    fcntl = None",
+        "from __future__ import annotations\n\nimport contextlib, json, os, re, sys, tempfile, tomllib\nfrom pathlib import Path\n"
+        + _SNIPPET_LOCK_IMPORTS,
         _SNIPPET_NORMALIZE_PATHS,
         _SNIPPET_ATOMIC_WRITE,
         _SNIPPET_FILE_LOCK,
@@ -233,7 +260,8 @@ with _locked_target(codex_path):
 
 _AGY_TRUST_PY_SNIPPET = "\n\n".join(
     [
-        "from __future__ import annotations\n\nimport contextlib, json, os, sys, tempfile\nfrom pathlib import Path\ntry:\n    import fcntl\nexcept ImportError:\n    fcntl = None",
+        "from __future__ import annotations\n\nimport contextlib, json, os, sys, tempfile\nfrom pathlib import Path\n"
+        + _SNIPPET_LOCK_IMPORTS,
         _SNIPPET_NORMALIZE_PATHS,
         _SNIPPET_ATOMIC_WRITE,
         _SNIPPET_FILE_LOCK,
@@ -286,7 +314,8 @@ with _locked_target(settings_path), _locked_target(folders_path):
 
 _PI_TRUST_PY_SNIPPET = "\n\n".join(
     [
-        "from __future__ import annotations\n\nimport contextlib, json, os, sys, tempfile\nfrom pathlib import Path\ntry:\n    import fcntl\nexcept ImportError:\n    fcntl = None",
+        "from __future__ import annotations\n\nimport contextlib, json, os, sys, tempfile\nfrom pathlib import Path\n"
+        + _SNIPPET_LOCK_IMPORTS,
         _SNIPPET_NORMALIZE_PATHS,
         _SNIPPET_ATOMIC_WRITE,
         _SNIPPET_FILE_LOCK,

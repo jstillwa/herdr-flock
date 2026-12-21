@@ -31,6 +31,33 @@ from herdr_team.schedules import (
 )
 
 _COPILOT_SCHEDULE_MODES = frozenset({"shepherd_digest", "shepherd_memory_upkeep"})
+_AUTOMATION_UPDATE_FIELDS = frozenset(
+    {
+        "name",
+        "agent",
+        "machine",
+        "repo",
+        "prompt",
+        "interval_sec",
+        "enabled",
+        "next_run_at",
+        "last_run_at",
+        "schedule_kind",
+        "schedule_spec",
+        "timezone",
+        "target_mode",
+        "team_slug",
+        "project",
+        "bypass_permissions",
+        "allow_unscoped",
+        "no_worktree",
+        "kind",
+        "epic_id",
+        "auto_merge",
+        "merge_into",
+        "max_concurrent_runs",
+    }
+)
 
 
 def _normalize_utc_iso(value: Any, field_name: str = "next_run_at") -> str:
@@ -60,6 +87,7 @@ class AutomationsRepo:
         d["enabled"] = bool(d["enabled"])
         d["bypass_permissions"] = bool(d.get("bypass_permissions", 0))
         d["allow_unscoped"] = bool(d.get("allow_unscoped", 0))
+        d["no_worktree"] = bool(d.get("no_worktree", 0))
         d.setdefault("schedule_kind", "interval")
         d.setdefault("schedule_spec", "")
         d.setdefault("timezone", "UTC")
@@ -118,6 +146,7 @@ class AutomationsRepo:
         project: str = "",
         bypass_permissions: bool = False,
         allow_unscoped: bool = False,
+        no_worktree: bool = False,
         kind: str = "schedule",
         epic_id: str = "",
         merge_into: str = "",
@@ -153,6 +182,7 @@ class AutomationsRepo:
             clean_machine = validate_durable_machine(clean_machine, field_name="automations.machine")
         eff_bypass = _parse_bool(bypass_permissions, "bypass_permissions", default=False)
         eff_allow_unscoped = _parse_bool(allow_unscoped, "allow_unscoped", default=False)
+        eff_no_worktree = _parse_bool(no_worktree, "no_worktree", default=False)
         try:
             norm_kind, norm_spec, norm_interval, norm_tz = validate_schedule(
                 schedule_kind,
@@ -190,8 +220,8 @@ class AutomationsRepo:
                     enabled, next_run_at, last_run_at, created_at, updated_at,
                     schedule_kind, schedule_spec, timezone, target_mode,
                     team_slug, project, bypass_permissions, allow_unscoped,
-                    kind, epic_id, auto_merge, merge_into, max_concurrent_runs
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    kind, epic_id, auto_merge, merge_into, max_concurrent_runs, no_worktree
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     aid,
@@ -218,6 +248,7 @@ class AutomationsRepo:
                     1 if eff_auto_merge else 0,
                     clean_merge_into,
                     eff_max_runs,
+                    1 if eff_no_worktree else 0,
                 ),
             )
             row = conn.execute("SELECT * FROM automations WHERE id = ?", (aid,)).fetchone()
@@ -225,39 +256,15 @@ class AutomationsRepo:
             return self._row_to_automation(row)
 
     def update_automation(self, aid: str, fields: dict[str, Any]) -> dict[str, Any] | None:
-        allowed = {
-            "name",
-            "agent",
-            "machine",
-            "repo",
-            "prompt",
-            "interval_sec",
-            "enabled",
-            "next_run_at",
-            "last_run_at",
-            "schedule_kind",
-            "schedule_spec",
-            "timezone",
-            "target_mode",
-            "team_slug",
-            "project",
-            "bypass_permissions",
-            "allow_unscoped",
-            "kind",
-            "epic_id",
-            "auto_merge",
-            "merge_into",
-            "max_concurrent_runs",
-        }
         now_dt = _utc_now()
         now = _utc_iso(now_dt)
         raw_updates: dict[str, Any] = {}
         for k, v in fields.items():
-            if k not in allowed:
+            if k not in _AUTOMATION_UPDATE_FIELDS:
                 continue
             if k == "enabled":
                 raw_updates[k] = 1 if _parse_bool(v, "enabled") else 0
-            elif k in ("bypass_permissions", "allow_unscoped", "auto_merge"):
+            elif k in ("bypass_permissions", "allow_unscoped", "auto_merge", "no_worktree"):
                 raw_updates[k] = 1 if _parse_bool(v, k) else 0
             elif k == "interval_sec":
                 raw_updates[k] = _parse_int(v, "interval_sec", minimum=1)

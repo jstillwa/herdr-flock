@@ -386,7 +386,8 @@ def test_conditional_chain_review_lint_verifier_and_limits(tmp_path: Path) -> No
         assert cr_cur is not None
         assert cr_cur["current_step_id"] == "review"
         assert cr_cur["current_run_id"] == "chain-step-run-1"
-        assert spawn_calls[0][:3] == ["spawn", "reviewer", "herdr-50"]
+        assert spawn_calls[0][0] == "spawn"
+        assert spawn_calls[0][-3:] == ["--", "reviewer", "herdr-50"]
 
         # Reviewer passes -> advances to 'lint'
         h1 = raw.post(

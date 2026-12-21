@@ -468,7 +468,8 @@ def test_hold_for_approval_and_auto_dispatch_flows(tmp_path: Path) -> None:
             assert temp_ev["status"] == "dispatched"
             assert temp_ev["run_id"] == "run-wh-temp-1"
             assert temp_ev["terminal"] == "dev-host-1/t-temp"
-            assert cli_calls[-1][:4] == ["spawn", "coder", "--task", temp_ev["rendered_prompt"]]
+            assert cli_calls[-1][:3] == ["spawn", "--task", temp_ev["rendered_prompt"]]
+            assert cli_calls[-1][-2:] == ["--", "coder"]
 
 
 def test_cli_team_webhooks_roundtrip(

@@ -132,8 +132,10 @@ def _deliver_bounce_message(
                     term_st, _, _ = extract_status(term)
                     if term_st in ("", "idle", "done", "ready"):
                         send_addr = idx.local_send_addr(term, hub_machine=hub_machine)
-                        if send_addr and invoke_hc_sender_result(hc_sender, send_addr, bounce_body):
-                            delivered_now = True
+                        if send_addr:
+                            ok, _, _ = invoke_hc_sender_result(hc_sender, send_addr, bounce_body)
+                            if ok:
+                                delivered_now = True
         except Exception as exc:
             logger.debug("Immediate bounce delivery skipped for %s: %s", target_addr, exc)
 

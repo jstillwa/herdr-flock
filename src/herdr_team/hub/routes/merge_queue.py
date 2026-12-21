@@ -30,6 +30,14 @@ def _resolve_target_run_for_queue(ctx: HubContext, target_id: str) -> dict[str, 
     return runs[0] if runs else None
 
 
+def _parse_verify_timeout_sec(raw_timeout: Any) -> float:
+    if raw_timeout is None:
+        return 300.0
+    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or float(raw_timeout) <= 0:
+        raise _BadRequest("verify_timeout_sec_must_be_positive_number")
+    return float(raw_timeout)
+
+
 def build_router(ctx: HubContext) -> APIRouter:
     router = APIRouter()
 
@@ -150,12 +158,7 @@ def build_router(ctx: HubContext) -> APIRouter:
         raw_repo = str(body.get("repo") or "").strip()
         raw_machine = str(body.get("machine") or "").strip()
         repo_key = compute_merge_repo_key(raw_repo, raw_machine) if raw_repo else None
-        raw_timeout = body.get("verify_timeout_sec")
-        verify_timeout_sec = 300.0
-        if raw_timeout is not None:
-            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or float(raw_timeout) <= 0:
-                raise _BadRequest("verify_timeout_sec_must_be_positive_number")
-            verify_timeout_sec = float(raw_timeout)
+        verify_timeout_sec = _parse_verify_timeout_sec(body.get("verify_timeout_sec"))
 
         id_ctx = await asyncio.to_thread(ctx.refresh_identity_bindings) if ctx.strict_identity else ctx.identity_context
         status, item = await asyncio.to_thread(
@@ -165,6 +168,7 @@ def build_router(ctx: HubContext) -> APIRouter:
             item_id=item_id,
             hc_runner=ctx.hc_runner,
             hc_sender=ctx.hc_sender,
+            cmd_runner=ctx.cmd_runner,
             hub_machine=ctx.hub_machine,
             identity_ctx=id_ctx,
             bd_client=ctx.bd_client,

@@ -332,7 +332,6 @@ def test_visible_machines_resolve_message_target_and_dispatch_helpers() -> None:
         bypass_permissions=True,
     ) == [
         "spawn",
-        "coder",
         "--task",
         "Audit tests",
         "--on",
@@ -343,6 +342,8 @@ def test_visible_machines_resolve_message_target_and_dispatch_helpers() -> None:
         "alpha",
         "--bypass-permissions",
         "--json",
+        "--",
+        "coder",
     ]
     assert build_team_launch_cmd(
         "core",
@@ -352,7 +353,6 @@ def test_visible_machines_resolve_message_target_and_dispatch_helpers() -> None:
     ) == [
         "teams",
         "launch",
-        "core",
         "--task",
         "Ship release",
         "--on",
@@ -360,6 +360,8 @@ def test_visible_machines_resolve_message_target_and_dispatch_helpers() -> None:
         "--project",
         "alpha",
         "--json",
+        "--",
+        "core",
     ]
     brief = build_assign_brief("bd-9", {"title": "Fix bug", "description": "Details"}, note="Urgent")
     assert "Assigned bead bd-9: Fix bug" in brief
