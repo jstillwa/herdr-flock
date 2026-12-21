@@ -1543,3 +1543,286 @@ def test_wake_terminate_waits_after_kill_and_skips_exit_log_on_manual_talk(
     wake.stopping.clear()
     wake._daemon_loop(_FakeKws(), object(), ["ok herdr"], False, {}, lambda *_a, **_kw: None, lambda: "listening")
     assert "ffmpeg_exit" not in log_events
+
+
+def _make_stub_system_player(stub_dir: Path, log_path: Path, sleep_secs: float) -> dict[str, str]:
+    import os
+    import stat
+
+    stub_dir.mkdir(parents=True, exist_ok=True)
+    script = (
+        f"#!{sys.executable}\n"
+        "import fcntl, json, os, signal, sys, time\n"
+        "if sys.argv[1:] == ['-C']:\n"
+        "    sys.exit(0)\n"
+        "log_path = os.environ['STUB_AUDIO_LOG']\n"
+        "dur = float(os.environ.get('STUB_AUDIO_SLEEP', '0.25'))\n"
+        "label = sys.argv[-1]\n"
+        "start = time.monotonic()\n"
+        "pid_file = os.environ.get('STUB_AUDIO_PID_FILE')\n"
+        "if pid_file:\n"
+        "    with open(pid_file, 'a', encoding='utf-8') as pf:\n"
+        "        pf.write(f'{label}:{os.getpid()}\\n')\n"
+        "def _record(kind):\n"
+        "    end = time.monotonic()\n"
+        "    with open(log_path, 'a+', encoding='utf-8') as f:\n"
+        "        fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
+        "        f.write(json.dumps({'id': label, 'start': start, 'end': end, 'pid': os.getpid(), 'kind': kind}) + '\\n')\n"
+        "        f.flush()\n"
+        "        fcntl.flock(f.fileno(), fcntl.LOCK_UN)\n"
+        "def _on_term(*_):\n"
+        "    _record('terminated')\n"
+        "    sys.exit(143)\n"
+        "signal.signal(signal.SIGTERM, _on_term)\n"
+        "time.sleep(dur)\n"
+        "_record('done')\n"
+    )
+    names = ("say",) if sys.platform == "darwin" else ("spd-say",)
+    for name in names:
+        p = stub_dir / name
+        p.write_text(script, encoding="utf-8")
+        os.chmod(p, stat.S_IRWXU)
+    return {
+        **os.environ,
+        "PATH": f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "STUB_AUDIO_LOG": str(log_path),
+        "STUB_AUDIO_SLEEP": str(sleep_secs),
+    }
+
+
+def test_say_concurrent_jobs_serialize_strictly_without_overlap(tmp_path: Path) -> None:
+    import subprocess
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX stub say/spd-say subprocess test")
+
+    vh = tmp_path / "vh"
+    state_dir = vh / "state"
+    log_path = tmp_path / "audio.jsonl"
+    env = _make_stub_system_player(tmp_path / "stubs", log_path, 0.25)
+    env["HERDR_VOICE_HOME"] = str(vh)
+
+    say_script = str(BIN_DIR / "say.py")
+    job_a = json.dumps({"job": "job-a", "sentences": ["job-a"], "voice": "system:Samantha", "speed": 1.0})
+    job_b = json.dumps({"job": "job-b", "sentences": ["job-b"], "voice": "system:Samantha", "speed": 1.0})
+
+    p_a = subprocess.Popen([sys.executable, say_script, "--job", job_a], env=env)
+    p_b = subprocess.Popen([sys.executable, say_script, "--job", job_b], env=env)
+    assert p_a.wait(timeout=10.0) == 0
+    assert p_b.wait(timeout=10.0) == 0
+
+    events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(events) == 2
+    events.sort(key=lambda e: e["start"])
+    assert {e["id"] for e in events} == {"job-a", "job-b"}
+    assert events[1]["start"] >= events[0]["end"], f"overlapping playback detected: {events}"
+
+    now_data = json.loads((state_dir / "now.json").read_text(encoding="utf-8"))
+    assert now_data["done"] is True
+    assert now_data["pid"] is None
+    assert list(state_dir.glob("job-*.pid")) == []
+
+
+def test_say_claims_now_json_before_synthesis_and_honors_pre_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import stat
+
+    say = _load_mod("say")
+    wake = _load_mod("wake")
+
+    state_dir = tmp_path / "state"
+    now_path = state_dir / "now.json"
+    monkeypatch.setattr(say, "STATE", str(state_dir))
+    monkeypatch.setattr(say, "NOW", str(now_path))
+    monkeypatch.setattr(wake.say_mod, "NOW", str(now_path))
+    say.stopping.clear()
+
+    # 1. now.json reflects active PID and done=False BEFORE gemini_tts finishes
+    seen_during_synth: list[dict] = []
+
+    def _fake_gemini(_text: str, voice: str = "Kore", model: str | None = None):
+        snap = json.loads(now_path.read_text(encoding="utf-8"))
+        seen_during_synth.append({"snap": snap, "playing": wake.is_tts_playing()})
+        return b"RIFF" + b"\x00" * 64, "wav"
+
+    class _FakeProc:
+        def wait(self) -> int:
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+    monkeypatch.setattr(say.bifrost_common, "gemini_tts", _fake_gemini)
+    monkeypatch.setattr(say, "play_command", lambda path, _speed=1.0: ["true", path])
+    monkeypatch.setattr(say.subprocess, "Popen", lambda *_a, **_kw: _FakeProc())
+
+    say.speak({"job": "synth-claim", "sentences": ["hello"], "voice": "gemini:Kore", "speed": 1.0})
+    assert len(seen_during_synth) == 1
+    assert seen_during_synth[0]["snap"]["job"] == "synth-claim"
+    assert seen_during_synth[0]["snap"]["index"] == 0
+    assert seen_during_synth[0]["snap"]["pid"] == os.getpid()
+    assert seen_during_synth[0]["snap"]["done"] is False
+    assert seen_during_synth[0]["playing"] is True
+
+    final_now = json.loads(now_path.read_text(encoding="utf-8"))
+    assert final_now["done"] is True
+    assert final_now["pid"] is None
+    assert not (state_dir / "job-synth-claim.pid").exists()
+
+    # 2. Pre-PID-file cancel skips synthesis & player and preserves existing now.json
+    sentinel = {"job": "other-active", "index": 1, "pid": 999999, "done": False}
+    now_path.write_text(json.dumps(sentinel), encoding="utf-8")
+    gem_called = False
+    popen_called = False
+
+    def _must_not_synth(*_a, **_kw):
+        nonlocal gem_called
+        gem_called = True
+        return b"", "wav"
+
+    def _must_not_popen(*_a, **_kw):
+        nonlocal popen_called
+        popen_called = True
+        return _FakeProc()
+
+    monkeypatch.setattr(say.bifrost_common, "gemini_tts", _must_not_synth)
+    monkeypatch.setattr(say.subprocess, "Popen", _must_not_popen)
+
+    say.stop("pre-cancel-job")
+    say.speak({"job": "pre-cancel-job", "sentences": ["nope"], "voice": "gemini:Kore", "speed": 1.0})
+    assert gem_called is False
+    assert popen_called is False
+    assert not (state_dir / "job-pre-cancel-job.pid").exists()
+    assert json.loads(now_path.read_text(encoding="utf-8")) == sentinel
+
+    canceled_path = state_dir / "say-canceled.json"
+    assert "pre-cancel-job" in json.loads(canceled_path.read_text(encoding="utf-8"))
+    if sys.platform != "win32":
+        assert stat.S_IMODE(os.stat(canceled_path).st_mode) == 0o600
+
+    # Canceled-job history stays bounded to the last 64 IDs
+    for idx in range(70):
+        say._mark_job_canceled(f"j-{idx}")
+    bounded = json.loads(canceled_path.read_text(encoding="utf-8"))
+    assert len(bounded) == 64
+    assert bounded[0] == "j-6"
+    assert bounded[-1] == "j-69"
+
+
+def test_say_stop_waits_for_all_jobs_cleans_player_and_preview_preempts(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import time
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX stub say/spd-say subprocess test")
+
+    say = _load_mod("say")
+    vh = tmp_path / "vh"
+    state_dir = vh / "state"
+    log_path = tmp_path / "audio.jsonl"
+    pid_log = tmp_path / "stub-pids.txt"
+    env = _make_stub_system_player(tmp_path / "stubs", log_path, 5.0)
+    env["HERDR_VOICE_HOME"] = str(vh)
+    env["STUB_AUDIO_PID_FILE"] = str(pid_log)
+    say_script = str(BIN_DIR / "say.py")
+
+    def _wait_until(pred, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if pred():
+                return
+            time.sleep(0.02)
+        raise AssertionError("timed out waiting for condition")
+
+    # 1. stop() (job_id=None) terminates active + queued say.py processes and leaves no orphan player
+    j1 = json.dumps({"job": "active-1", "sentences": ["active-1"], "voice": "system:Samantha", "speed": 1.0})
+    j2 = json.dumps({"job": "queued-2", "sentences": ["queued-2"], "voice": "system:Samantha", "speed": 1.0})
+    p1 = subprocess.Popen([sys.executable, say_script, "--job", j1], env=env)
+    _wait_until(
+        lambda: (
+            (state_dir / "now.json").is_file()
+            and json.loads((state_dir / "now.json").read_text(encoding="utf-8")).get("pid") == p1.pid
+        )
+    )
+    _wait_until(lambda: pid_log.is_file() and "active-1:" in pid_log.read_text(encoding="utf-8"))
+    p2 = subprocess.Popen([sys.executable, say_script, "--job", j2], env=env)
+    _wait_until(lambda: (state_dir / "job-queued-2.pid").is_file())
+
+    # Add a stale pid file to verify stop() cleans dead job-*.pid entries
+    (state_dir / "job-stale.pid").write_text("999999", encoding="utf-8")
+
+    stop_res = subprocess.run([sys.executable, say_script, "--stop"], env=env, check=False, timeout=10.0)
+    assert stop_res.returncode == 0
+    assert p1.wait(timeout=1.0) is not None
+    assert p2.wait(timeout=1.0) is not None
+    assert not (state_dir / "job-stale.pid").exists()
+    assert not (state_dir / "job-queued-2.pid").exists()
+    child_pid = int(pid_log.read_text(encoding="utf-8").splitlines()[0].split(":")[1])
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+    # 2. --preview stops active job and acquires playback lock with zero overlap
+    preview_log = tmp_path / "preview.jsonl"
+    preview_pid_log = tmp_path / "preview-pids.txt"
+    prev_env = {
+        **env,
+        "STUB_AUDIO_LOG": str(preview_log),
+        "STUB_AUDIO_PID_FILE": str(preview_pid_log),
+        "STUB_AUDIO_SLEEP": "0.35",
+    }
+    p_bg = subprocess.Popen(
+        [
+            sys.executable,
+            say_script,
+            "--job",
+            json.dumps({"job": "bg-job", "sentences": ["bg-job"], "voice": "system:Samantha", "speed": 1.0}),
+        ],
+        env={**prev_env, "STUB_AUDIO_SLEEP": "5.0"},
+    )
+    _wait_until(
+        lambda: (
+            (state_dir / "now.json").is_file()
+            and json.loads((state_dir / "now.json").read_text(encoding="utf-8")).get("pid") == p_bg.pid
+        )
+    )
+    _wait_until(lambda: preview_pid_log.is_file() and "bg-job:" in preview_pid_log.read_text(encoding="utf-8"))
+    p_prev = subprocess.run(
+        [sys.executable, say_script, "--preview", "system:Samantha", "preview-text"],
+        env=prev_env,
+        check=False,
+        timeout=10.0,
+    )
+    assert p_prev.returncode == 0
+    assert p_bg.wait(timeout=1.0) is not None
+
+    prev_events = [json.loads(line) for line in preview_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(prev_events) == 2
+    by_id = {e["id"]: e for e in prev_events}
+    assert by_id["bg-job"]["kind"] == "terminated"
+    assert by_id["preview-text"]["kind"] == "done"
+    assert by_id["preview-text"]["start"] >= by_id["bg-job"]["end"]
+
+    # 3. _terminate_player escalates terminate -> wait(0.5) -> kill -> wait(0.5)
+    calls: list[str] = []
+
+    class _StubbornPlayer:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            calls.append("terminate")
+
+        def wait(self, timeout=None):
+            calls.append(f"wait:{timeout}")
+            if calls.count("kill") == 0:
+                raise subprocess.TimeoutExpired(cmd="afplay", timeout=timeout or 0.5)
+            return -9
+
+        def kill(self):
+            calls.append("kill")
+
+    say._terminate_player(_StubbornPlayer())
+    assert calls == ["terminate", "wait:0.5", "kill", "wait:0.5"]

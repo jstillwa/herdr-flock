@@ -29,6 +29,7 @@ export default class VoiceAgent extends View {
     this.py = window()?.platform === "windows" ? "python" : "python3";
     this.jobs = [];       // { terminal, sentences, summary } waiting
     this.current = null;  // { id, terminal, sentences, index, summary } being read
+    this.stopGate = Promise.resolve(); // serializes say.py --stop before next detach(--job)
     this.held = {};       // terminal -> sentences paused by global mute
     this.seen = {};       // terminal -> last spool event handled
     this.packs = [];      // optional local Piper voice names
@@ -125,7 +126,10 @@ export default class VoiceAgent extends View {
   async close() {
     await removeFile(this.py, `${DATA}/spool/.heartbeat`);
     await this.wake.shutdown();
-    if (this.current) await exec(this.py, [`${BIN}/say.py`, "--stop"]).catch(() => {});
+    const hadCurrent = Boolean(this.current);
+    this.current = null;
+    await this.stopGate;
+    if (hadCurrent) await exec(this.py, [`${BIN}/say.py`, "--stop"]).catch(() => {});
     if (this.mic === "starting" || this.mic === "recording") {
       const session = this.micSession;
       this.micSeq += 1;
@@ -473,7 +477,10 @@ export default class VoiceAgent extends View {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     this.current = { ...job, id, index: 0 };
     cx.notify();
+    const gate = this.stopGate;
     cx.spawn(async () => {
+      await gate;
+      if (this.current?.id !== id) return;
       await this.loadPacks();
       if (this.current?.id !== id) return;
       const spec = {
@@ -509,12 +516,18 @@ export default class VoiceAgent extends View {
     for (const t of Object.keys(this.held)) if (mine(t)) delete this.held[t];
     for (const t of Object.keys(this.pending)) if (mine(t)) delete this.pending[t];
     for (const t of Object.keys(this.autoReading)) if (mine(t)) delete this.autoReading[t];
-    if (this.current && mine(this.current.terminal)) {
-      const id = this.current.id;
-      this.current = null;
-      cx.spawn(async (cx) => {
-        await exec(this.py, [`${BIN}/say.py`, "--stop", id]).catch(() => {});
-        this.next(cx);
+    const stoppingCurrent = Boolean(this.current && mine(this.current.terminal));
+    const cancelId = stoppingCurrent ? this.current.id : null;
+    if (stoppingCurrent) this.current = null;
+    if (cancelId || !terminal) {
+      const stopRun = this.stopGate.then(async () => {
+        if (cancelId) await exec(this.py, [`${BIN}/say.py`, "--stop", cancelId]).catch(() => {});
+        if (!terminal) await exec(this.py, [`${BIN}/say.py`, "--stop"]).catch(() => {});
+      });
+      this.stopGate = stopRun;
+      cx.spawn(async (asyncCx) => {
+        await stopRun;
+        this.next(asyncCx);
       });
     }
     cx.notify();

@@ -1542,3 +1542,100 @@ test("fix-voice regressions: default threshold 0.15, --phrase on stop, key norma
   assert.equal(view.heard?.kind, "error");
   assert.equal(saySpecs.at(-1)?.sentences?.[0], "I couldn't find a window called B L C.");
 });
+
+test("stop() serializes say.py --stop ahead of next detach(--job) and drops superseded jobs", async () => {
+  const stopResolvers = [];
+  const stopIds = [];
+  const launchedJobs = [];
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    window: { platform: "macos", titlebar: "none", buttons: true, maximized: false, fullscreen: false, active: true, visible: true },
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    execImpl: async (_cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--stop") {
+        stopIds.push(args[2] ?? null);
+        return new Promise((resolve) => stopResolvers.push(resolve));
+      }
+      if (args?.[0] === "-c" && args.includes("--job")) {
+        launchedJobs.push(JSON.parse(args[args.indexOf("--job") + 1]));
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  const tick = async () => {
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+  };
+
+  // 1. readAll() calls stop(t1) then say(t1): new --job MUST wait until --stop <prevId> resolves
+  view.current = { id: "prev-1", terminal: "t1", sentences: ["Old."], index: 0, summary: true };
+  view.lastReply = { terminal: "t1", text: "Full reply text.", summarized: true };
+  view.readAll(env.createCx());
+  await tick();
+  assert.deepEqual(stopIds, ["prev-1"]);
+  assert.equal(launchedJobs.length, 0, "new say.py --job must not detach before --stop resolves");
+
+  stopResolvers.shift()({ code: 0, stdout: "", stderr: "" });
+  await env.flushSpawns();
+  assert.equal(launchedJobs.length, 1);
+  assert.equal(launchedJobs[0].sentences[0], "Alpha. Full reply text.");
+
+  // 2. pollSelection() stop(selection) -> say(selection) also waits on stopGate
+  stopIds.length = 0;
+  launchedJobs.length = 0;
+  view.current = { id: "sel-1", terminal: "selection", sentences: ["Old sel."], index: 0, summary: false };
+  view.lastSpoken = "";
+  view.wasActive = true;
+  view.clipLast = { primary: "", clipboard: "old" };
+  view.inTerminal = async () => true;
+  const prevExec = env.execImpl;
+  env.execImpl = async (cmd, args) => {
+    if (args?.[0]?.endsWith("clipread.py")) {
+      return { code: 0, stdout: JSON.stringify({ primary: "", clipboard: "new selected text" }), stderr: "" };
+    }
+    return prevExec(cmd, args);
+  };
+  await view.pollSelection(env.createCx());
+  await tick();
+  assert.deepEqual(stopIds, ["sel-1"]);
+  assert.equal(launchedJobs.length, 0, "selection --job must not detach before prior --stop resolves");
+  stopResolvers.shift()({ code: 0, stdout: "", stderr: "" });
+  await env.flushSpawns();
+  assert.equal(launchedJobs.length, 1);
+  assert.equal(launchedJobs[0].terminal, "selection");
+
+  // 3. Rapid stop() while waiting on stopGate drops the superseded job cleanly
+  stopIds.length = 0;
+  launchedJobs.length = 0;
+  view.current = { id: "live-1", terminal: "t1", sentences: ["Live."], index: 0, summary: false };
+  view.stop(env.createCx(), "t1");
+  view.say("t1", "Superseded job.", env.createCx(), false, true);
+  await tick();
+  assert.deepEqual(stopIds, ["live-1"]);
+  assert.equal(launchedJobs.length, 0);
+  const supersededId = view.current.id;
+  view.stop(env.createCx(), "t1");
+  await tick();
+  // Second stop is queued behind first stop on stopGate
+  assert.equal(stopIds.length, 1);
+  assert.equal(view.current, null);
+
+  stopResolvers.shift()({ code: 0, stdout: "", stderr: "" });
+  await tick();
+  assert.deepEqual(stopIds, ["live-1", supersededId]);
+  assert.equal(launchedJobs.length, 0, "superseded job must never launch");
+
+  stopResolvers.shift()({ code: 0, stdout: "", stderr: "" });
+  await env.flushSpawns();
+  assert.equal(launchedJobs.length, 0);
+});

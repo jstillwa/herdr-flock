@@ -9,6 +9,8 @@ say.py --check         verify API / playback readiness (prints JSON)
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
 import queue
@@ -18,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -30,6 +33,143 @@ NOW = os.path.join(STATE, "now.json")
 
 stopping = threading.Event()
 player = None
+_MAX_CANCELED_JOBS = 64
+
+
+def lock_file() -> str:
+    return os.path.join(STATE, "say.lock")
+
+
+def meta_lock_file() -> str:
+    return os.path.join(STATE, "say-meta.lock")
+
+
+def canceled_file() -> str:
+    return os.path.join(STATE, "say-canceled.json")
+
+
+def _try_lock_fd(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"\0")
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_fd(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _is_lock_contention(exc: OSError) -> bool:
+    return isinstance(exc, BlockingIOError) or exc.errno in (
+        errno.EACCES,
+        errno.EAGAIN,
+        errno.EDEADLK,
+        getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+    )
+
+
+@contextlib.contextmanager
+def _meta_lock():
+    os.makedirs(STATE, exist_ok=True)
+    fd = os.open(meta_lock_file(), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        while True:
+            try:
+                _try_lock_fd(fd)
+                break
+            except OSError as exc:
+                if not _is_lock_contention(exc):
+                    raise
+                time.sleep(0.01)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                _unlock_fd(fd)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _playback_lock():
+    os.makedirs(STATE, exist_ok=True)
+    fd = os.open(lock_file(), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        while not stopping.is_set():
+            try:
+                _try_lock_fd(fd)
+                acquired = True
+                break
+            except OSError as exc:
+                if not _is_lock_contention(exc):
+                    raise
+                stopping.wait(0.05)
+        yield acquired
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                _unlock_fd(fd)
+        os.close(fd)
+
+
+def _read_canceled_jobs_unlocked() -> list[str]:
+    data = bifrost_common.read_json(canceled_file())
+    if not isinstance(data, list):
+        return []
+    return [str(x) for x in data if isinstance(x, str) and x]
+
+
+def _mark_job_canceled(job_id: str) -> None:
+    if not job_id:
+        return
+    with _meta_lock():
+        path = canceled_file()
+        items = [j for j in _read_canceled_jobs_unlocked() if j != job_id]
+        items.append(job_id)
+        bifrost_common.write_json_atomic(path, items[-_MAX_CANCELED_JOBS:])
+        if sys.platform != "win32":
+            with contextlib.suppress(OSError):
+                os.chmod(path, 0o600)
+
+
+def is_job_canceled(job_id: str) -> bool:
+    if not job_id:
+        return False
+    with _meta_lock():
+        return job_id in _read_canceled_jobs_unlocked()
+
+
+def _terminate_player(proc) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=0.5)
+        return
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=0.5)
 
 
 def write_now(status: dict) -> None:
@@ -79,13 +219,16 @@ def stop_system_speech() -> None:
         except Exception:
             pass
     elif shutil.which("spd-say"):
-        subprocess.run(["spd-say", "-C"], check=False, stderr=subprocess.DEVNULL)
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(["spd-say", "-C"], check=False, stderr=subprocess.DEVNULL, timeout=1.0)
 
 
 def on_term(*_) -> None:
     stopping.set()
-    if player and player.poll() is None:
-        player.terminate()
+    proc = player
+    if proc is not None and proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.terminate()
     stop_system_speech()
 
 
@@ -109,26 +252,35 @@ def speak_system(job: dict, report) -> None:
     voice = job["voice"].split(":", 1)[1] if ":" in job["voice"] else ""
     speed = max(0.5, min(2.0, float(job.get("speed", 1.0))))
     global player
-    for i, sentence in enumerate(job["sentences"]):
-        if stopping.is_set():
-            return
-        report(i)
-        env = None
-        if sys.platform == "win32":
-            cmd, env = _windows_speech_command(voice, speed)
-            env["HERDR_VOICE_TEXT"] = sentence
-        elif sys.platform == "darwin" and shutil.which("say"):
-            wpm = str(round(180 * speed))
-            cmd = ["say", "-r", wpm]
-            if voice and not voice.startswith(("male", "female")):
-                cmd += ["-v", voice]
-            cmd += ["--", sentence]
-        else:
-            v = voice or "male1"
-            rate = str(max(-100, min(100, round((speed - 1.0) * 100))))
-            cmd = ["spd-say", "-w", "-t", v, "-r", rate, "--", sentence]
-        player = subprocess.Popen(cmd, env=env, **_popen_kwargs())
-        player.wait()
+    try:
+        for i, sentence in enumerate(job["sentences"]):
+            if stopping.is_set():
+                return
+            report(i)
+            env = None
+            if sys.platform == "win32":
+                cmd, env = _windows_speech_command(voice, speed)
+                env["HERDR_VOICE_TEXT"] = sentence
+            elif sys.platform == "darwin" and shutil.which("say"):
+                wpm = str(round(180 * speed))
+                cmd = ["say", "-r", wpm]
+                if voice and not voice.startswith(("male", "female")):
+                    cmd += ["-v", voice]
+                cmd += ["--", sentence]
+            else:
+                v = voice or "male1"
+                rate = str(max(-100, min(100, round((speed - 1.0) * 100))))
+                cmd = ["spd-say", "-w", "-t", v, "-r", rate, "--", sentence]
+            if stopping.is_set():
+                return
+            player = subprocess.Popen(cmd, env=env, **_popen_kwargs())
+            if stopping.is_set():
+                return
+            player.wait()
+    finally:
+        proc = player
+        player = None
+        _terminate_player(proc)
 
 
 def piper_model(name: str) -> str:
@@ -176,10 +328,19 @@ def _play_queued_tts(sentences: list[str], synth_one, *, play_speed: float, repo
                 abort.set()
                 return
             report(i)
+            if stopping.is_set():
+                abort.set()
+                return
             player = subprocess.Popen(play_command(str(payload), play_speed), **_popen_kwargs())
+            if stopping.is_set():
+                abort.set()
+                return
             player.wait()
     finally:
         abort.set()
+        proc = player
+        player = None
+        _terminate_player(proc)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -227,55 +388,181 @@ def pid_file(job_id: str) -> str:
     return os.path.join(STATE, f"job-{job_id}.pid")
 
 
+def _unlink_own_pid_file(job_id: str) -> None:
+    path = pid_file(job_id)
+    own = str(os.getpid())
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read().strip() != own:
+                return
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_pid_file(path: str) -> int | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read().strip()
+        val = int(raw)
+        return val if val > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _unlink_if_stale_pid_file(path: str, expected_pid: int | None) -> None:
+    if expected_pid is None:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        return
+    if _pid_alive(expected_pid):
+        return
+    current = _read_pid_file(path)
+    if current is None or current == expected_pid:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+
+
+def _write_pid_file_atomic(job_id: str) -> str:
+    path = pid_file(job_id)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+    if sys.platform != "win32":
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return path
+
+
 def speak(job: dict) -> None:
+    job_id = str(job["job"])
+
     def report(i: int) -> None:
-        write_now({"job": job["job"], "index": i, "pid": os.getpid(), "done": False})
+        write_now({"job": job_id, "index": i, "pid": os.getpid(), "done": False})
 
     os.makedirs(STATE, exist_ok=True)
-    with open(pid_file(job["job"]), "w") as f:
-        f.write(str(os.getpid()))
+    _write_pid_file_atomic(job_id)
     try:
-        voice = job.get("voice") or "gemini:Kore"
-        fallback_sys = (
-            "system:David"
-            if sys.platform == "win32"
-            else ("system:Samantha" if sys.platform == "darwin" else "system:male1")
-        )
-        if voice.startswith("gemini:"):
-            try:
-                speak_gemini(job, report)
+        if stopping.is_set() or is_job_canceled(job_id):
+            return
+        with _playback_lock() as acquired:
+            if not acquired or stopping.is_set() or is_job_canceled(job_id):
                 return
-            except Exception as e:
-                print(f"gemini TTS failed, falling back to system voice: {e}", file=sys.stderr)
-                job = dict(job, voice=fallback_sys)
-        elif voice.startswith("piper:"):
+            report(0)
             try:
-                speak_piper(job, report)
-                return
-            except Exception as e:
-                print(f"piper failed, using system voice: {e}", file=sys.stderr)
-                job = dict(job, voice=fallback_sys)
-        speak_system(job, report)
+                voice = job.get("voice") or "gemini:Kore"
+                fallback_sys = (
+                    "system:David"
+                    if sys.platform == "win32"
+                    else ("system:Samantha" if sys.platform == "darwin" else "system:male1")
+                )
+                if voice.startswith("gemini:"):
+                    try:
+                        speak_gemini(job, report)
+                        return
+                    except Exception as e:
+                        if stopping.is_set() or is_job_canceled(job_id):
+                            return
+                        print(f"gemini TTS failed, falling back to system voice: {e}", file=sys.stderr)
+                        job = dict(job, voice=fallback_sys)
+                elif voice.startswith("piper:"):
+                    try:
+                        speak_piper(job, report)
+                        return
+                    except Exception as e:
+                        if stopping.is_set() or is_job_canceled(job_id):
+                            return
+                        print(f"piper failed, using system voice: {e}", file=sys.stderr)
+                        job = dict(job, voice=fallback_sys)
+                speak_system(job, report)
+            finally:
+                write_now({"job": job_id, "index": -1, "pid": None, "done": True})
     finally:
-        write_now({"job": job["job"], "index": -1, "pid": None, "done": True})
-        try:
-            os.unlink(pid_file(job["job"]))
-        except OSError:
-            pass
+        _unlink_own_pid_file(job_id)
+
+
+def _wait_for_pids_exit(pids: set[int], timeout: float) -> set[int]:
+    deadline = time.monotonic() + timeout
+    alive = {pid for pid in pids if _pid_alive(pid)}
+    while alive and time.monotonic() < deadline:
+        time.sleep(0.05)
+        alive = {pid for pid in alive if _pid_alive(pid)}
+    return alive
 
 
 def stop(job_id: str | None = None) -> None:
-    try:
-        if job_id:
-            with open(pid_file(job_id)) as f:
-                pid = int(f.read())
-        else:
-            with open(NOW, encoding="utf-8") as f:
-                pid = json.load(f).get("pid")
-        if pid:
+    self_pid = os.getpid()
+    pids: set[int] = set()
+    pid_paths: list[tuple[str, int | None]] = []
+
+    if job_id:
+        _mark_job_canceled(job_id)
+        p_path = pid_file(job_id)
+        if os.path.exists(p_path):
+            pid = _read_pid_file(p_path)
+            pid_paths.append((p_path, pid))
+            if pid and pid != self_pid:
+                pids.add(pid)
+        now = bifrost_common.read_json(NOW)
+        if isinstance(now, dict) and now.get("job") == job_id:
+            now_pid = now.get("pid")
+            if isinstance(now_pid, int) and now_pid > 0 and now_pid != self_pid:
+                pids.add(now_pid)
+    else:
+        now = bifrost_common.read_json(NOW)
+        if isinstance(now, dict):
+            now_pid = now.get("pid")
+            if isinstance(now_pid, int) and now_pid > 0 and now_pid != self_pid:
+                pids.add(now_pid)
+        try:
+            names = os.listdir(STATE)
+        except OSError:
+            names = []
+        for name in names:
+            if name.startswith("job-") and name.endswith(".pid"):
+                p_path = os.path.join(STATE, name)
+                pid = _read_pid_file(p_path)
+                pid_paths.append((p_path, pid))
+                if pid and pid != self_pid:
+                    pids.add(pid)
+
+    signaled: set[int] = set()
+    for pid in pids:
+        try:
             os.kill(pid, signal.SIGTERM)
-    except (OSError, ValueError):
-        pass
+            signaled.add(pid)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            if _pid_alive(pid):
+                signaled.add(pid)
+
+    alive = _wait_for_pids_exit(signaled, 1.5)
+    if alive:
+        kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+        for pid in alive:
+            with contextlib.suppress(OSError):
+                os.kill(pid, kill_sig)
+        _wait_for_pids_exit(alive, 0.5)
+
+    for p_path, pid in pid_paths:
+        _unlink_if_stale_pid_file(p_path, pid)
+
     stop_system_speech()
 
 
@@ -304,6 +591,8 @@ def check_ready() -> None:
 
 
 def main() -> None:
+    if sys.platform != "win32":
+        os.umask(0o077)
     signal.signal(signal.SIGTERM, on_term)
     args = sys.argv[1:]
     if args[:1] == ["--check"]:
@@ -327,6 +616,7 @@ def main() -> None:
                 rest = rest[:idx] + rest[idx + 2 :]
         label = voice.split(":")[-1].replace("_", " ")
         text = rest[0] if rest else f"Hello, I am {label}. This is how I sound when I read a reply to you."
+        stop()
         speak(
             {
                 "job": "preview",
