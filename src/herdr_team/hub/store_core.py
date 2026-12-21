@@ -278,18 +278,53 @@ class HubStore:
                 )
             else:
                 runs = recent_runs
+            recent_msgs = self.messages.list_messages_locked(limit=messages_limit)
+            seen_msg_ids = {str(m.get("id") or "") for m in recent_msgs}
+            pending_msg_rows = self.db.conn.execute(
+                "SELECT * FROM messages WHERE status IN ('queued', 'delivering') ORDER BY created_at DESC, rowid DESC"
+            ).fetchall()
+            extra_msgs = [
+                self.messages.row_to_message(row) for row in pending_msg_rows if str(row["id"]) not in seen_msg_ids
+            ]
+            if extra_msgs:
+                extra_msgs = attach_repair_metadata(self.db.conn, "messages", extra_msgs)
+                messages = sorted(
+                    [*recent_msgs, *extra_msgs],
+                    key=lambda m: str(m.get("created_at") or ""),
+                    reverse=True,
+                )
+            else:
+                messages = recent_msgs
+            recent_wh_events = self.webhook_events.list_webhook_events_locked(limit=webhook_events_limit)
+            seen_wh_ids = {str(e.get("id") or "") for e in recent_wh_events}
+            held_wh_rows = self.db.conn.execute(
+                "SELECT * FROM webhook_events WHERE status = 'held' ORDER BY received_at DESC, rowid DESC"
+            ).fetchall()
+            extra_wh_events = [
+                self.webhook_events._row_to_webhook_event(row)
+                for row in held_wh_rows
+                if str(row["id"]) not in seen_wh_ids
+            ]
+            if extra_wh_events:
+                webhook_events = sorted(
+                    [*recent_wh_events, *extra_wh_events],
+                    key=lambda e: str(e.get("received_at") or ""),
+                    reverse=True,
+                )
+            else:
+                webhook_events = recent_wh_events
             rt = self.db.read_runtime_settings_locked()
             return {
                 "revision": self.db._revision,
                 "runs": runs,
                 "leases": self.leases.list_snapshot_leases_locked(),
-                "messages": self.messages.list_messages_locked(limit=messages_limit),
+                "messages": messages,
                 "questions": self.questions.list_snapshot_questions_locked(recent_limit=questions_limit),
                 "automations": self.automations.list_automations_locked(),
                 "automation_runs": self.automations.list_automation_runs_locked(limit=automation_runs_limit),
                 "context_rules": self.context_rules.list_context_rules_locked(),
                 "webhooks": self.webhooks.list_webhooks_locked(),
-                "webhook_events": self.webhook_events.list_webhook_events_locked(limit=webhook_events_limit),
+                "webhook_events": webhook_events,
                 "chains": self.chains.list_chains_locked(),
                 "chain_runs": self.chains.list_chain_runs_locked(limit=automation_runs_limit),
                 "copilot_proposals": self.copilot.list_copilot_proposals_locked(limit=200),
@@ -312,6 +347,7 @@ class HubStore:
         to_terminal: str,
         to_machine: str = "",
         *,
+        to_run_id: str = "",
         project: str | None = None,
         now_iso: str | None = None,
     ) -> dict[str, Any]:
@@ -322,6 +358,7 @@ class HubStore:
                 from_terminals,
                 to_terminal,
                 to_machine,
+                to_run_id=to_run_id,
                 project=project,
                 now_iso=now_iso,
             )
@@ -346,6 +383,7 @@ class HubStore:
             "reclaimed_ids": msg_res["reclaimed_ids"],
             "to_terminal": msg_res["to_terminal"],
             "to_machine": msg_res["to_machine"],
+            "to_run_id": msg_res["to_run_id"],
         }
 
 
@@ -445,6 +483,7 @@ _REPO_FACADE_SPECS: tuple[tuple[str, type[Any], tuple[str | tuple[str, str], ...
             ("_row_to_message", "row_to_message"),
             ("_list_messages_locked", "list_messages_locked"),
             "list_messages",
+            "list_pending_dispatch_beads_for_run",
             "list_queued_messages",
             "list_delivering_messages",
             "has_queued_delivery_targets",

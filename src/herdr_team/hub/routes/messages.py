@@ -40,6 +40,8 @@ async def _handle_retarget_messages(ctx: HubContext, request: Request) -> JSONRe
         if not isinstance(item, str):
             raise _BadRequest("from_terminals_must_be_list_of_strings")
         clean = item.strip()
+        if clean == HUMAN_SENTINEL:
+            raise _BadRequest("cannot_retarget_human_sentinel")
         if clean:
             from_terminals.append(clean)
     if not from_terminals:
@@ -50,6 +52,9 @@ async def _handle_retarget_messages(ctx: HubContext, request: Request) -> JSONRe
     raw_to_machine = body.get("to_machine")
     if raw_to_machine is not None and not isinstance(raw_to_machine, str):
         raise _BadRequest("to_machine_must_be_string")
+    raw_to_run_id = body.get("to_run_id")
+    if raw_to_run_id is not None and not isinstance(raw_to_run_id, str):
+        raise _BadRequest("to_run_id_must_be_string")
     raw_project = body.get("project")
     if raw_project is not None and not isinstance(raw_project, str):
         raise _BadRequest("project_must_be_string")
@@ -58,9 +63,43 @@ async def _handle_retarget_messages(ctx: HubContext, request: Request) -> JSONRe
         from_terminals,
         raw_to_terminal.strip(),
         (raw_to_machine or "").strip(),
+        to_run_id=(raw_to_run_id or "").strip(),
         project=raw_project.strip() if raw_project is not None else None,
     )
     return JSONResponse(status_code=200, content=result)
+
+
+async def _handle_claim_message(ctx: HubContext, msg_id: str, request: Request) -> JSONResponse:
+    body = await _parse_json_object(request, allow_empty=True)
+    owner = str(body.get("owner") or "").strip() or "client"
+    lease_sec = _parse_lease_sec(body.get("lease_sec"))
+    require_fifo = _parse_bool(body.get("require_fifo"), "require_fifo", default=False)
+    raw_aliases = body.get("target_aliases")
+    if raw_aliases is not None and not isinstance(raw_aliases, list):
+        raise _BadRequest("target_aliases_must_be_list")
+    aliases = [str(a).strip() for a in (raw_aliases or []) if str(a).strip()]
+    raw_expected = body.get("expected_to_addrs")
+    expected_to_addrs: list[str] | None = None
+    if raw_expected is not None:
+        if not isinstance(raw_expected, list):
+            raise _BadRequest("expected_to_addrs_must_be_list")
+        expected_to_addrs = []
+        for item in raw_expected:
+            if not isinstance(item, str):
+                raise _BadRequest("expected_to_addrs_must_be_list_of_strings")
+            clean = item.strip()
+            if clean:
+                expected_to_addrs.append(clean)
+    code, payload = await asyncio.to_thread(
+        ctx.store.claim_message,
+        msg_id,
+        owner=owner,
+        lease_sec=lease_sec,
+        require_fifo=require_fifo,
+        target_aliases=aliases or None,
+        expected_to_addrs=expected_to_addrs,
+    )
+    return JSONResponse(status_code=code, content=payload)
 
 
 async def _handle_ack_message(ctx: HubContext, msg_id: str, request: Request) -> JSONResponse:
@@ -187,6 +226,7 @@ def build_router(ctx: HubContext) -> APIRouter:
         status: str | None = None,
         project: str | None = None,
         to_addr: str | None = None,
+        order: str = "desc",
     ) -> dict[str, Any]:
         return {
             "items": ctx.store.list_messages(
@@ -196,6 +236,7 @@ def build_router(ctx: HubContext) -> APIRouter:
                 status=status,
                 project=project,
                 to_addr=to_addr,
+                order=order,
             )
         }
 
@@ -219,6 +260,8 @@ def build_router(ctx: HubContext) -> APIRouter:
             status = "delivered"
         if status not in _MESSAGE_STATUSES:
             raise _BadRequest(f"invalid_message_status: {status}")
+        if status == "delivering":
+            raise _BadRequest("cannot_set_delivering_without_claim")
         if ctx.strict_identity:
             validate_message_identity(from_addr, to_addr)
         attempts = _parse_int(body.get("attempts"), "attempts", default=0, minimum=0)
@@ -281,23 +324,7 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/messages/{msg_id}/claim")
     async def claim_message_endpoint(msg_id: str, request: Request) -> JSONResponse:
-        body = await _parse_json_object(request, allow_empty=True)
-        owner = str(body.get("owner") or "").strip() or "client"
-        lease_sec = _parse_lease_sec(body.get("lease_sec"))
-        require_fifo = _parse_bool(body.get("require_fifo"), "require_fifo", default=False)
-        raw_aliases = body.get("target_aliases")
-        if raw_aliases is not None and not isinstance(raw_aliases, list):
-            raise _BadRequest("target_aliases_must_be_list")
-        aliases = [str(a).strip() for a in (raw_aliases or []) if str(a).strip()]
-        code, payload = await asyncio.to_thread(
-            ctx.store.claim_message,
-            msg_id,
-            owner=owner,
-            lease_sec=lease_sec,
-            require_fifo=require_fifo,
-            target_aliases=aliases or None,
-        )
-        return JSONResponse(status_code=code, content=payload)
+        return await _handle_claim_message(ctx, msg_id, request)
 
     @router.post("/messages/{msg_id}/ack")
     async def ack_message_endpoint(msg_id: str, request: Request) -> JSONResponse:

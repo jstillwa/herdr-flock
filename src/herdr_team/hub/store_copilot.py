@@ -510,7 +510,9 @@ class CopilotRepo:
         owner: str = "hub",
         lease_sec: float = _DEFAULT_MESSAGE_LEASE_SEC,
         target_aliases: list[str] | tuple[str, ...] | set[str] | None = None,
+        expected_to_addrs: list[str] | tuple[str, ...] | set[str] | None = None,
         now_iso: str | None = None,
+        force_now: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         """Claim multiple queued messages for the same target under one shared claim token."""
         clean_ids = [str(mid).strip() for mid in msg_ids if str(mid).strip()]
@@ -518,17 +520,23 @@ class CopilotRepo:
             return 400, {"detail": "msg_ids_required"}
         clean_owner = (owner or "").strip() or "client"
         eff_lease = max(0.01, min(3600.0, float(lease_sec)))
-        ref = _parse_iso(now_iso) if now_iso else _utc_now()
-        lease_until = _utc_iso(ref + timedelta(seconds=eff_lease))
+        forced_ref = _parse_iso(now_iso) if (now_iso and force_now) else None
         token = secrets.token_hex(8)
         with self.db.tx(bump_revision=False) as conn:
+            ref = forced_ref if forced_ref is not None else _utc_now()
+            lease_until = _utc_iso(ref + timedelta(seconds=eff_lease))
             reclaimed = self.messages.reclaim_expired_leases_locked(conn, ref)
             aliases = {str(a).strip() for a in (target_aliases or ()) if str(a).strip()}
-            if aliases:
-                alias_slots = ", ".join("?" for _ in aliases)
+            expected_set = (
+                {str(a).strip() for a in expected_to_addrs if str(a).strip()} if expected_to_addrs is not None else None
+            )
+            fence = expected_set if expected_set is not None else (aliases or None)
+            in_flight_aliases = aliases | (expected_set or set())
+            if in_flight_aliases:
+                alias_slots = ", ".join("?" for _ in in_flight_aliases)
                 in_flight = conn.execute(
                     f"SELECT id FROM messages WHERE status = 'delivering' AND to_addr IN ({alias_slots}) LIMIT 1",  # nosec B608  # slots is '?' placeholders
-                    tuple(sorted(aliases)),
+                    tuple(sorted(in_flight_aliases)),
                 ).fetchone()
                 if in_flight is not None:
                     if reclaimed:
@@ -538,10 +546,14 @@ class CopilotRepo:
                     return 409, {"detail": "target_delivery_in_progress"}
 
             claimed: list[dict[str, Any]] = []
+            retargeted_row: sqlite3.Row | None = None
             for mid in clean_ids:
                 row = conn.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone()
                 if row is None or row_identity_state(row) != "canonical" or str(row["status"]) != "queued":
                     continue
+                if fence is not None and str(row["to_addr"] or "").strip() not in fence:
+                    retargeted_row = row
+                    break
                 new_attempts = int(row["attempts"] or 0) + 1
                 cur = conn.execute(
                     """
@@ -564,6 +576,12 @@ class CopilotRepo:
                     self.db.advance_revision_locked()
                 else:
                     conn.execute("ROLLBACK")
+                if retargeted_row is not None:
+                    return 409, {
+                        "detail": "target_retargeted",
+                        "to_addr": str(retargeted_row["to_addr"] or "").strip(),
+                        "expected_to_addrs": sorted(fence or ()),
+                    }
                 return 409, {"detail": "message_not_queued"}
             self.db.advance_revision_locked()
             return 200, {"claim_token": token, "messages": claimed}

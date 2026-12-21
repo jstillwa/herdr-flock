@@ -31,16 +31,200 @@ def expand_terminal_variants(from_terminals: Iterable[str] | str) -> set[str]:
     variants: set[str] = set()
     for raw in raw_items:
         clean = str(raw or "").strip()
-        if not clean:
+        if not clean or clean == HUMAN_SENTINEL:
             continue
         variants.add(clean)
         if "/" in clean:
             _, bare = clean.split("/", 1)
-            if bare:
+            if bare and bare != HUMAN_SENTINEL:
                 variants.add(bare)
         else:
             variants.add(f"local/{clean}")
     return variants
+
+
+def cancel_dispatches_for_lease_conn(
+    conn: sqlite3.Connection,
+    *,
+    bead_id: str,
+    run_id: str = "",
+    last_error: str,
+) -> int:
+    """Fail active dispatches for a released lease and clear all delivery lease fields."""
+    if run_id:
+        cur = conn.execute(
+            """
+            UPDATE messages
+            SET status = 'failed',
+                last_error = ?,
+                delivery_owner = '',
+                claim_token = '',
+                lease_expires_at = NULL,
+                next_retry_at = NULL
+            WHERE bead_id = ? AND kind = 'dispatch' AND status IN ('queued', 'delivering')
+              AND (run_id = ? OR run_id = '')
+            """,
+            (last_error, bead_id, run_id),
+        )
+    else:
+        cur = conn.execute(
+            """
+            UPDATE messages
+            SET status = 'failed',
+                last_error = ?,
+                delivery_owner = '',
+                claim_token = '',
+                lease_expires_at = NULL,
+                next_retry_at = NULL
+            WHERE bead_id = ? AND kind = 'dispatch' AND status IN ('queued', 'delivering')
+            """,
+            (last_error, bead_id),
+        )
+    return cur.rowcount
+
+
+def check_claim_fence_and_fifo_conn(
+    conn: sqlite3.Connection,
+    *,
+    msg_id: str,
+    row: sqlite3.Row,
+    require_fifo: bool,
+    target_aliases: Iterable[str] | None,
+    expected_to_addrs: Iterable[str] | None,
+) -> dict[str, Any] | None:
+    """Return a 409 error payload when destination fence or strict FIFO rejects claiming."""
+    row_to = str(row["to_addr"] or "").strip()
+    raw_aliases = {str(a).strip() for a in (target_aliases or ()) if str(a).strip()}
+    expected_set = (
+        {str(a).strip() for a in expected_to_addrs if str(a).strip()} if expected_to_addrs is not None else None
+    )
+    fence = expected_set if expected_set is not None else (raw_aliases or None)
+    if fence is not None and row_to not in fence:
+        return {
+            "detail": "target_retargeted",
+            "to_addr": row_to,
+            "expected_to_addrs": sorted(fence),
+            "message": dict(row),
+        }
+    if not require_fifo:
+        return None
+    aliases = raw_aliases | (expected_set or set())
+    if not aliases:
+        aliases = {row_to}
+    slots = ", ".join("?" for _ in aliases)
+    alias_params = tuple(sorted(aliases))
+    in_flight = conn.execute(
+        f"SELECT id FROM messages WHERE status = 'delivering' AND to_addr IN ({slots}) LIMIT 1",  # nosec B608  # slots is '?' placeholders
+        alias_params,
+    ).fetchone()
+    if in_flight is not None:
+        return {
+            "detail": "target_delivery_in_progress",
+            "blocking_message_id": str(in_flight["id"]),
+            "message": dict(row),
+        }
+    pos_row = conn.execute("SELECT rowid FROM messages WHERE id = ?", (msg_id,)).fetchone()
+    assert pos_row is not None
+    target_created = str(row["created_at"] or "")
+    target_rowid = int(pos_row["rowid"])
+    earlier = conn.execute(
+        f"""
+        SELECT id FROM messages
+        WHERE status = 'queued'
+          AND identity_state = 'canonical'
+          AND to_addr IN ({slots})
+          AND id != ?
+          AND (created_at < ? OR (created_at = ? AND rowid < ?))
+        ORDER BY created_at ASC, rowid ASC
+        LIMIT 1
+        """,  # nosec B608  # slots is '?' placeholders
+        (*alias_params, msg_id, target_created, target_created, target_rowid),
+    ).fetchone()
+    if earlier is not None:
+        return {
+            "detail": "earlier_queued_message_exists",
+            "blocking_message_id": str(earlier["id"]),
+            "message": dict(row),
+        }
+    return None
+
+
+def resolve_replacement_run_id_conn(
+    conn: sqlite3.Connection,
+    *,
+    old_run_id: str,
+    eff_terminal: str,
+    eff_machine: str,
+    row_project: str,
+) -> str:
+    """Relink a retargeted dispatch off a terminal source run when a unique replacement exists."""
+    if not old_run_id:
+        return ""
+    src = conn.execute(
+        "SELECT id, status, agent, project FROM runs WHERE id = ?",
+        (old_run_id,),
+    ).fetchone()
+    if src is not None and str(src["status"] or "") in ("starting", "running"):
+        return old_run_id
+    term_variants = sorted(expand_terminal_variants(eff_terminal))
+    if not term_variants:
+        return old_run_id
+    slots = ", ".join("?" for _ in term_variants)
+    clauses = [
+        "status IN ('starting', 'running')",
+        "is_temp = 0",
+        f"terminal IN ({slots})",
+    ]
+    params: list[Any] = [*term_variants]
+    if eff_machine:
+        clauses.append("(machine = '' OR machine = ?)")
+        params.append(eff_machine)
+    if src is not None:
+        src_agent = str(src["agent"] or "").strip()
+        if src_agent:
+            clauses.append("agent = ?")
+            params.append(src_agent)
+        src_proj = str(row_project or src["project"] or "").strip()
+    else:
+        src_proj = str(row_project or "").strip()
+    if src_proj:
+        clauses.append("project = ?")
+        params.append(src_proj)
+    matches = conn.execute(
+        f"SELECT id FROM runs WHERE {' AND '.join(clauses)}",  # nosec B608  # clauses built from hardcoded predicates and '?' slots
+        params,
+    ).fetchall()
+    if len(matches) == 1:
+        return str(matches[0]["id"])
+    return old_run_id
+
+
+def _validate_non_delivered_ack(
+    cur_status: str,
+    status: str,
+    clean_token: str,
+    stored_token: str,
+) -> str | None:
+    if cur_status == "delivered":
+        return "message_already_delivered"
+    if cur_status == "delivering":
+        if stored_token and clean_token and stored_token != clean_token:
+            return "claim_token_mismatch"
+        if stored_token and not clean_token:
+            return "claim_token_required"
+        return None
+    if cur_status == "failed":
+        if status != "failed":
+            return "message_already_failed"
+        if clean_token and stored_token and stored_token != clean_token:
+            return "claim_token_mismatch"
+        return None
+    if cur_status == "queued":
+        if clean_token and stored_token and stored_token != clean_token:
+            return "claim_token_mismatch"
+        if not clean_token and cur_status != status:
+            return "message_not_delivering"
+    return None
 
 
 def resolve_retarget_destination(
@@ -249,6 +433,9 @@ def ack_message_delivery(
                 if not (stored_token and clean_token and stored_token == clean_token):
                     conn.execute("ROLLBACK")
                     return 409, {"detail": "message_not_delivering", "message": dict(existing)}
+            elif cur_status == "failed":
+                conn.execute("ROLLBACK")
+                return 409, {"detail": "message_already_failed", "message": dict(existing)}
             else:
                 conn.execute("ROLLBACK")
                 return 409, {"detail": "message_not_delivering", "message": dict(existing)}
@@ -302,23 +489,10 @@ def ack_message_delivery(
             db.advance_revision_locked()
             return 200, dict(updated)
 
-        if cur_status == "delivered":
+        ack_err = _validate_non_delivered_ack(cur_status, status, clean_token, stored_token)
+        if ack_err is not None:
             conn.execute("ROLLBACK")
-            return 409, {"detail": "message_already_delivered", "message": dict(existing)}
-        if cur_status == "delivering":
-            if stored_token and clean_token and stored_token != clean_token:
-                conn.execute("ROLLBACK")
-                return 409, {"detail": "claim_token_mismatch", "message": dict(existing)}
-            if stored_token and not clean_token:
-                conn.execute("ROLLBACK")
-                return 409, {"detail": "claim_token_required", "message": dict(existing)}
-        elif cur_status in ("queued", "failed"):
-            if clean_token and stored_token and stored_token != clean_token:
-                conn.execute("ROLLBACK")
-                return 409, {"detail": "claim_token_mismatch", "message": dict(existing)}
-            if not clean_token and cur_status != status:
-                conn.execute("ROLLBACK")
-                return 409, {"detail": "message_not_delivering", "message": dict(existing)}
+            return 409, {"detail": ack_err, "message": dict(existing)}
 
         raw_attempts = int(existing["attempts"] or 0)
         if status == "failed":
@@ -411,6 +585,8 @@ def update_message(
         if k == "status":
             if v not in _MESSAGE_STATUSES:
                 raise _BadRequest(f"invalid_message_status: {v}")
+            if v == "delivering":
+                raise _BadRequest("cannot_set_delivering_without_claim")
             updates[k] = v
         elif k == "attempts":
             updates[k] = _parse_int(v, "attempts", minimum=0)

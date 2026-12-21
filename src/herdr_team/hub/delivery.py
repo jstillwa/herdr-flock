@@ -192,7 +192,7 @@ def deliver_persistent_dispatch(
             lease_sec=lease_sec,
             require_fifo=True,
             target_aliases=claim_aliases,
-            now_iso=now_iso,
+            now_iso=None,
         )
         if claim_code != 200:
             return {
