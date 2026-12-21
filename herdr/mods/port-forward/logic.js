@@ -148,13 +148,14 @@ export async function chooseLocalPort(
   return null;
 }
 
-export function browserOpenCommand(url, platform) {
+export function browserOpenCommand(url, platform, { runtimeBin = "powershell" } = {}) {
   if (platform === "linux") {
     return { cmd: "xdg-open", args: [url] };
   }
   if (platform === "windows") {
     const escaped = String(url).replace(/'/g, "''");
-    return { cmd: "powershell", args: ["-NoProfile", "-Command", `Start-Process '${escaped}'`] };
+    const bin = String(runtimeBin || "").trim() || "powershell";
+    return { cmd: bin, args: ["-NoProfile", "-Command", `Start-Process '${escaped}'`] };
   }
   return { cmd: "open", args: [url] };
 }

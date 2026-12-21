@@ -134,7 +134,7 @@ function isRetryableGetError(err) {
   return true;
 }
 
-async function runFetchOnce(fetchImpl, url, method, headers, body, timeoutMs, allowNotModified, sleepFn, diagTarget = "") {
+async function runFetchOnce(fetchImpl, url, method, headers, body, timeoutMs, allowNotModified, sleepFn, diagTarget = "", expectJson = true) {
   const safeTarget = diagTarget || sanitizeDiagUrl(url);
   const resp = await withTimeout(
     fetchImpl(url, {
@@ -161,6 +161,12 @@ async function runFetchOnce(fetchImpl, url, method, headers, body, timeoutMs, al
     const err = new Error(String(msg));
     err.status = resp.status;
     err.payload = data;
+    throw err;
+  }
+  if (expectJson && resp.status !== 204 && resp.status !== 304 && text.trim().length > 0 && data === null) {
+    const err = new Error(`Malformed JSON response (HTTP ${resp.status})`);
+    err.status = resp.status;
+    err.code = "invalid_json";
     throw err;
   }
   return { resp, notModified: false, data: data ?? {} };
@@ -214,6 +220,7 @@ export async function requestWithTimeout(url, token, options = {}, activeSleep =
         Boolean(options.allowNotModified),
         sleepFn,
         safeDiagTarget,
+        options.expectJson !== false,
       );
       const durationMs = Date.now() - attemptStart;
       if (durationMs >= SLOW_FETCH_MS) {

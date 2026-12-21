@@ -35,6 +35,71 @@ def alloc_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _linux_port_owned_by_pid(local_port: int, pid: int) -> bool:
+    fd_dir = f"/proc/{pid}/fd"
+    socket_inodes: set[str] = set()
+    try:
+        entries = os.listdir(fd_dir)
+    except OSError:
+        return False
+    for entry in entries:
+        try:
+            target = os.readlink(os.path.join(fd_dir, entry))
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]"):
+            socket_inodes.add(target[8:-1])
+    if not socket_inodes:
+        return False
+    port_hex = f"{local_port:04X}"
+    loopback_v4 = {"0100007F", "00000000"}
+    loopback_v6 = {
+        "00000000000000000000000001000000",
+        "00000000000000000000000000000000",
+        "0000000000000000FFFF00000100007F",
+    }
+    for proc_file, allowed_addrs in (("/proc/net/tcp", loopback_v4), ("/proc/net/tcp6", loopback_v6)):
+        try:
+            with open(proc_file, encoding="ascii", errors="ignore") as fh:
+                lines = fh.readlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10 or parts[3] != "0A":
+                continue
+            addr_hex, sep, p_hex = parts[1].partition(":")
+            if not sep or p_hex.upper() != port_hex or addr_hex.upper() not in allowed_addrs:
+                continue
+            if parts[9] in socket_inodes:
+                return True
+    return False
+
+
+def is_port_owned_by_pid(local_port: int, pid: int) -> bool:
+    """Return True only when ``pid`` owns a TCP LISTEN socket bound to ``local_port``."""
+    if pid <= 0 or local_port <= 0:
+        return False
+    if os.path.isdir(f"/proc/{pid}/fd"):
+        return _linux_port_owned_by_pid(local_port, pid)
+    lsof_bin = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.isfile("/usr/sbin/lsof") else "")
+    if not lsof_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [lsof_bin, "-nP", "-a", "-p", str(pid), f"-iTCP:{local_port}", "-sTCP:LISTEN", "-Fp"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except Exception:
+        return False
+    if proc.returncode != 0:
+        return False
+    return f"p{pid}" in proc.stdout.splitlines()
+
+
 def probe_tunnel_port(local_port: int, wait_s: float = 0.8) -> str:
     """Return 'not_listening', 'alive', or 'dead' for an SSH -L local port."""
     sock = None
@@ -219,8 +284,16 @@ def run_forward(
             if close:
                 return 0
 
+            if not is_port_owned_by_pid(local_port, ssh_proc.pid):
+                if ssh_proc.poll() is not None:
+                    continue
+                time.sleep(0.1)
+                continue
+
             probe = probe_tunnel_port(local_port, wait_s=probe_timeout_s)
             if probe == "alive":
+                if ssh_proc.poll() is not None or not is_port_owned_by_pid(local_port, ssh_proc.pid):
+                    continue
                 ready = True
                 break
             if probe == "dead":

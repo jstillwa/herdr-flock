@@ -4,12 +4,12 @@ import { readTextFile } from "herdr";
 import { DEFAULT_UPGRADE_REPO } from "./toml.js";
 import {
   hasHubFeature,
-  isCanonicalMachine,
   isCanonicalTerminal,
-  normalizeMachineId,
   normalizeTerminalAddress,
 } from "./views/helpers/queue.js";
-import { parseJsonSafe, requireHubFeature } from "./client_transport.js";
+import { parseJsonSafe } from "./client_transport.js";
+import { hubDurableRequest } from "./client_contracts.js";
+import { recordConfirmedBeadDelete } from "./client_beads.js";
 import { teamClientStudioActions } from "./client_actions_studio.js";
 import { teamClientInboxActions } from "./client_actions_inbox.js";
 import { applyBeadProjectMutation } from "./views/helpers/preflight.js";
@@ -71,36 +71,6 @@ function normalizeMessageStatusBody(client, payload) {
     }
   }
   return body;
-}
-
-async function normalizeDurableTargetBody(client, payload, opts = {}) {
-  const body = { ...(payload || {}) };
-  if (body.machine !== undefined && body.machine !== null) {
-    const rawMach = String(body.machine).trim();
-    if (!rawMach) {
-      body.machine = "";
-    } else if (isCanonicalMachine(rawMach)) {
-      body.machine = rawMach;
-    } else {
-      if (!client.state.identityContext && client.state.identityStatus === "pending") {
-        await client.discoverIdentity(false, { throwOnError: false, ...opts }).catch(() => null);
-      }
-      const norm = normalizeMachineId(rawMach, client.state.identityContext);
-      if (!norm.ok || !isCanonicalMachine(norm.canonical)) {
-        const err = new Error(norm.error || `machine must be empty or canonical 'core:<id>', got '${rawMach}'`);
-        err.code = norm.code || "invalid_identity";
-        throw err;
-      }
-      body.machine = norm.canonical;
-    }
-  }
-  return body;
-}
-
-async function hubDurableRequest(client, method, path, payload, { feature = "", opts = {} } = {}) {
-  if (feature) requireHubFeature(client.state, feature);
-  const body = await normalizeDurableTargetBody(client, payload, opts);
-  return client.hubRequest(method, path, { body, feature, opts });
 }
 
 function extractUpdatesPayload(data, defaultRepo = DEFAULT_UPGRADE_REPO) {
@@ -297,10 +267,19 @@ export const teamClientActions = {
 
   async deleteBead(beadId, opts = {}) {
     if (!beadId) throw new Error("Missing bead id");
-    return this.bdRequest("POST", "/v0/beads/issues:delete", {
+    const res = await this.bdRequest("POST", "/v0/beads/issues:delete", {
       body: { ids: [beadId], actor: "operator", force: true },
       opts,
     });
+    recordConfirmedBeadDelete(this, beadId);
+    if (Array.isArray(this.state?.beads)) {
+      this.state.beads = this.state.beads.filter((b) => b?.id !== beadId);
+    }
+    if (this.state?.readyIds instanceof Set) {
+      this.state.readyIds.delete(beadId);
+    }
+    this.localMutationSeq = (this.localMutationSeq || 0) + 1;
+    return res;
   },
 
   async addBeadComment(id, text, author = "human", opts = {}) {

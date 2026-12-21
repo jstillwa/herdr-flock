@@ -347,7 +347,21 @@ test("3. Review & Merge cockpit opens from Inbox/Detail/Drawer/Temps, shows file
   assert.match(commentsPosted[0].text, /hub\/delivery\.py:42/);
   assert.match(commentsPosted[0].text, /Check retry backoff/);
   const sendCall = cliCalls.find((c) => c[0] === "send");
-  assert.deepEqual(sendCall, ["send", "local/t-coder", "Review comment on herdr-12 (hub/delivery.py:42): Check retry backoff", "--bead", "herdr-12", "--json"]);
+  assert.deepEqual(sendCall, [
+    "send",
+    "--mode",
+    "steer",
+    "--kind",
+    "request",
+    "--from",
+    "human",
+    "--json",
+    "--bead",
+    "herdr-12",
+    "--",
+    "local/t-coder",
+    "Review comment on herdr-12 (hub/delivery.py:42): Check retry backoff",
+  ]);
 
   // Clicking file 1 switches selected file and clears line selection from file 0
   findById(treeWithComment, "ov-cockpit-file-1")._handlers.click({}, env.createCx());

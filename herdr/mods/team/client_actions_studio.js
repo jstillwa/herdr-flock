@@ -3,6 +3,7 @@
 import { checking } from "herdr";
 import { expandHome } from "./toml.js";
 import { requireHubFeature } from "./client_transport.js";
+import { hubDurableRequest } from "./client_contracts.js";
 import { isCanonicalMachine, routeForCanonicalMachine } from "./views/helpers/queue.js";
 
 const SAFE_SLUG_RE = /^[a-z0-9-]{1,32}$/;
@@ -139,16 +140,14 @@ export const teamClientStudioActions = {
   },
 
   async previewRunbook(slug, payload = {}, opts = {}) {
-    return this.hubRequest("POST", `/runbooks/${encodeURIComponent(slug)}/preview`, {
-      body: payload || {},
+    return hubDurableRequest(this, "POST", `/runbooks/${encodeURIComponent(slug)}/preview`, payload || {}, {
       feature: "runbooks",
       opts,
     });
   },
 
   async launchRunbook(slug, payload = {}, opts = {}) {
-    return this.hubRequest("POST", `/runbooks/${encodeURIComponent(slug)}/launch`, {
-      body: payload || {},
+    return hubDurableRequest(this, "POST", `/runbooks/${encodeURIComponent(slug)}/launch`, payload || {}, {
       feature: "runbooks",
       opts,
     });
@@ -328,7 +327,7 @@ export const teamClientStudioActions = {
       "list",
       "--json",
       ...(h ? ["--harness", h] : []),
-      ...(machine && machine !== "local" && machine !== "default" ? ["--on", machine] : []),
+      ...(machine && machine !== "default" ? ["--on", machine] : []),
       ...(refresh ? ["--refresh"] : []),
     ];
     const res = await this.runTeamCli(args);

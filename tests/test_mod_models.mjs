@@ -451,3 +451,36 @@ test("7. renderModelDropdown displays refresh error banner even when cached mode
   const recoveredTree = renderOnce();
   assert.equal(findById(recoveredTree, "err-model-error"), null);
 });
+
+test("listHarnessModels passes --on local explicitly and normalizeModelMachine keeps default vs local distinct (F-014)", async () => {
+  const env = resetHerdrTestEnv({
+    execImpl: async () => ({
+      code: 0,
+      stdout: JSON.stringify({ harness: "pi", models: [] }),
+      stderr: "",
+    }),
+  });
+  const client = new clientMod.TeamClient();
+  client.state.identityContext = {
+    ownMachine: "core:local-1",
+    machines: { "core:local-1": { id: "local-1", alias: "local", isLocal: true } },
+    aliases: { local: "core:local-1" },
+  };
+  await client.listHarnessModels("pi", { machine: "local" });
+  await client.listHarnessModels("pi", { machine: "core:local-1" });
+  await client.listHarnessModels("pi", { machine: "default" });
+  await client.listHarnessModels("pi", {});
+
+  assert.deepEqual(env.execCalls[0].args, ["models", "list", "--json", "--harness", "pi", "--on", "local"]);
+  assert.deepEqual(env.execCalls[1].args, ["models", "list", "--json", "--harness", "pi", "--on", "local"]);
+  assert.deepEqual(env.execCalls[2].args, ["models", "list", "--json", "--harness", "pi"]);
+  assert.deepEqual(env.execCalls[3].args, ["models", "list", "--json", "--harness", "pi"]);
+
+  assert.equal(modelPickerMod.normalizeModelMachine(""), "default");
+  assert.equal(modelPickerMod.normalizeModelMachine("default"), "default");
+  assert.equal(modelPickerMod.normalizeModelMachine("local"), "local");
+  assert.notEqual(
+    modelPickerMod.normalizeModelMachine("local"),
+    modelPickerMod.normalizeModelMachine("default"),
+  );
+});

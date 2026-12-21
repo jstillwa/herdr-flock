@@ -1,6 +1,7 @@
 // Action handlers and async diff/preview loaders for Review & Merge cockpit overlay.
 
 import { closeOverlay, terminals, checking } from "herdr";
+import { buildTeamSendArgs } from "../../client_contracts.js";
 import {
   applyOptimisticBeadColumn,
   beadMatchesColumn,
@@ -207,7 +208,7 @@ export function submitLineFeedback(view, evCx, state, bead, linkedRun, { request
       let steerNotice = "";
       if (steerTarget && typeof view.client.runTeamCli === "function") {
         const sendRes = await view.client
-          .runTeamCli(["send", steerTarget, steerMsg, "--bead", beadId, "--json"])
+          .runTeamCli(buildTeamSendArgs({ to: steerTarget, body: steerMsg, mode: "steer", beadId }))
           .catch(() => null);
         if (sendRes?.ok) {
           const verb = sendRes.data?.queued ? "queued steer for" : "steered";

@@ -129,3 +129,79 @@ def test_forward_ps1_parity_and_single_teardown_predicate() -> None:
         assert flag in text, f"forward.ps1 missing CLI flag {flag}"
     for token in ("READY ", "BIND_FAILED", "ERROR: ", "CLOSING: "):
         assert token in text, f"forward.ps1 missing protocol token {token}"
+    assert "function Test-PortOwnedByPid" in text
+    assert "Test-PortOwnedByPid -LocalPort $LocalPort -ProcessId $sshProc.Id" in text
+    assert "$sshProc.HasExited -or -not (Test-PortOwnedByPid" in text
+
+
+def test_run_forward_rejects_competing_listener_and_post_probe_exit(monkeypatch, capsys) -> None:
+    import io
+
+    class FakeSshProc:
+        def __init__(self, polls: list[int | None], output: str = "") -> None:
+            self.pid = 4242
+            self._polls = list(polls)
+            self.returncode = None
+            self.stdout = io.StringIO(output)
+
+        def poll(self) -> int | None:
+            if self._polls:
+                val = self._polls.pop(0)
+            else:
+                val = 255
+            if val is not None:
+                self.returncode = val
+            return val
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self.returncode or 0
+
+    monkeypatch.setattr(forward, "resolve_hc_bin", lambda: "hc")
+    monkeypatch.setattr(
+        forward,
+        "query_terminal_state",
+        lambda _hc, _addr: {"ok": True, "found": True, "state": "live", "status": "idle"},
+    )
+    monkeypatch.setattr(forward.signal, "signal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(forward.time, "sleep", lambda _s: None)
+
+    # Case 1: Competing listener alive on port, ssh_proc does NOT own it -> BIND_FAILED, never READY.
+    proc_compete = FakeSshProc([None, 255], output="bind [127.0.0.1]:5173: Address already in use\n")
+    monkeypatch.setattr(forward.subprocess, "Popen", lambda *_a, **_kw: proc_compete)
+    monkeypatch.setattr(forward, "is_port_owned_by_pid", lambda _port, _pid: False)
+    probe_calls: list[int] = []
+    monkeypatch.setattr(forward, "probe_tunnel_port", lambda port, wait_s=0.8: (probe_calls.append(port), "alive")[1])
+    rc1 = forward.run_forward(
+        machine="box",
+        target="user@box",
+        remote_port=5173,
+        local_port=5173,
+        source_terminal="box/t1",
+    )
+    out1 = capsys.readouterr().out
+    assert rc1 != 0
+    assert "BIND_FAILED" in out1
+    assert "READY " not in out1
+    assert probe_calls == [], "must not probe competing listener not owned by ssh_proc.pid"
+
+    # Case 2: ssh_proc owns port before probe, exits during probe -> post-probe liveness catches it and emits BIND_FAILED.
+    proc_race = FakeSshProc([None, 255, 255], output="Address already in use\n")
+    monkeypatch.setattr(forward.subprocess, "Popen", lambda *_a, **_kw: proc_race)
+    monkeypatch.setattr(forward, "is_port_owned_by_pid", lambda _port, _pid: True)
+    rc2 = forward.run_forward(
+        machine="box",
+        target="user@box",
+        remote_port=5173,
+        local_port=5173,
+        source_terminal="box/t1",
+    )
+    out2 = capsys.readouterr().out
+    assert rc2 != 0
+    assert "BIND_FAILED" in out2
+    assert "READY " not in out2

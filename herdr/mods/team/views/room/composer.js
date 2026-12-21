@@ -16,6 +16,7 @@ import {
   sendBudgetSuggestion,
 } from "../helpers.js";
 import { btn, createAsyncHydrator, projectOptimisticState, runOptimisticSend } from "../ui.js";
+import { buildTeamSendArgs } from "../../client_contracts.js";
 import { getRoomContext, getActiveProjectFilter } from "./context.js";
 import {
   collectQueuedMessagesForContext,
@@ -26,6 +27,7 @@ import {
 function ensureComposerBuckets(view) {
   if (!view.composerDraftsByAddr) view.composerDraftsByAddr = {};
   if (!view.composerSendingAddrs) view.composerSendingAddrs = new Set();
+  if (!(view.composerSendingRefs instanceof Map)) view.composerSendingRefs = new Map();
   if (!view.budgetDismissedByKey) view.budgetDismissedByKey = {};
   if (!view._composerInputHydrator) {
     view._composerInputHydrator = createAsyncHydrator(
@@ -41,6 +43,70 @@ function ensureComposerBuckets(view) {
   }
 }
 
+function updateComposerSendingState(view) {
+  const activeKey = view.composerLastTerminalKey || view.composerLastTerminalAddr;
+  view.sending = Boolean(activeKey && view.composerSendingAddrs.has(activeKey));
+}
+
+function acquireComposerSendLock(view, targetKey) {
+  ensureComposerBuckets(view);
+  const lockRef = { key: targetKey, released: false };
+  if (targetKey) {
+    let bucket = view.composerSendingRefs.get(targetKey);
+    if (!bucket) {
+      bucket = new Set();
+      view.composerSendingRefs.set(targetKey, bucket);
+    }
+    bucket.add(lockRef);
+    view.composerSendingAddrs.add(targetKey);
+  }
+  updateComposerSendingState(view);
+  return {
+    currentKey() {
+      return lockRef.key;
+    },
+    release() {
+      if (lockRef.released) return;
+      lockRef.released = true;
+      const curKey = lockRef.key;
+      if (curKey) {
+        const bucket = view.composerSendingRefs.get(curKey);
+        if (bucket) {
+          bucket.delete(lockRef);
+          if (bucket.size === 0) {
+            view.composerSendingRefs.delete(curKey);
+            view.composerSendingAddrs.delete(curKey);
+          }
+        } else {
+          view.composerSendingAddrs.delete(curKey);
+        }
+      }
+      updateComposerSendingState(view);
+    },
+  };
+}
+
+function migrateComposerSendLocks(view, prevKey, nextKey) {
+  if (!prevKey || !nextKey || prevKey === nextKey) return;
+  const prevBucket = view.composerSendingRefs.get(prevKey);
+  if (prevBucket && prevBucket.size > 0) {
+    let nextBucket = view.composerSendingRefs.get(nextKey);
+    if (!nextBucket) {
+      nextBucket = new Set();
+      view.composerSendingRefs.set(nextKey, nextBucket);
+    }
+    for (const ref of prevBucket) {
+      ref.key = nextKey;
+      nextBucket.add(ref);
+    }
+    view.composerSendingRefs.delete(prevKey);
+  }
+  if (view.composerSendingAddrs.has(prevKey)) {
+    view.composerSendingAddrs.delete(prevKey);
+    view.composerSendingAddrs.add(nextKey);
+  }
+}
+
 function syncComposerTargetState(view, addr, targetKey, { isRender = false, cx = null } = {}) {
   const prevAddr = view.composerLastTerminalAddr;
   const prevKey = view.composerLastTerminalKey ?? prevAddr;
@@ -50,10 +116,7 @@ function syncComposerTargetState(view, addr, targetKey, { isRender = false, cx =
         view.composerDraftsByAddr[targetKey] = view.composerText || view.composerDraftsByAddr[prevKey] || "";
       }
       delete view.composerDraftsByAddr[prevKey];
-      if (view.composerSendingAddrs.has(prevKey)) {
-        view.composerSendingAddrs.delete(prevKey);
-        view.composerSendingAddrs.add(targetKey);
-      }
+      migrateComposerSendLocks(view, prevKey, targetKey);
       if (view.composerQueueBusyAddrs && view.composerQueueBusyAddrs.has(prevKey)) {
         view.composerQueueBusyAddrs.delete(prevKey);
         view.composerQueueBusyAddrs.add(targetKey);
@@ -151,9 +214,14 @@ export function submitRoomComposer(view, cx, state) {
   const beadId = ctx.beadId || "";
   const runId = ctx.run?.id || "";
   const targetName = ctx.displayName || addr;
-  const isStillOnTarget = () =>
-    view.composerLastTerminalKey === targetKey ||
-    (!isCanonicalTerminal(targetKey) && view.composerLastTerminalAddr === addr);
+  let sendLock = null;
+  const isStillOnTarget = () => {
+    const effKey = sendLock ? sendLock.currentKey() : targetKey;
+    return (
+      view.composerLastTerminalKey === effKey ||
+      (!isCanonicalTerminal(effKey) && view.composerLastTerminalAddr === addr)
+    );
+  };
 
   const started = runOptimisticSend(view, cx, {
     toAddr: targetKey,
@@ -166,8 +234,7 @@ export function submitRoomComposer(view, cx, state) {
     body: msg,
     detachOnBgHost: true,
     onOptimisticApplied: () => {
-      view.composerSendingAddrs.add(targetKey);
-      view.sending = true;
+      sendLock = acquireComposerSendLock(view, targetKey);
       if ((view.composerDraftsByAddr[targetKey] || "").trim() === msg) {
         delete view.composerDraftsByAddr[targetKey];
       }
@@ -182,9 +249,7 @@ export function submitRoomComposer(view, cx, state) {
       view.composerCanSwitchSteer = false;
     },
     mutate: async () => {
-      const args = ["send", addr, msg, "--mode", mode, "--kind", "request", "--from", "human", "--json"];
-      if (beadId) args.push("--bead", beadId);
-      if (runId) args.push("--run", runId);
+      const args = buildTeamSendArgs({ to: addr, body: msg, mode, kind: "request", from: "human", beadId, runId });
       const res = await view.client.runTeamCli(args);
       if (!res?.ok) {
         const err = new Error(res?.error || "Send failed");
@@ -194,9 +259,7 @@ export function submitRoomComposer(view, cx, state) {
       return res;
     },
     onSuccess: async ({ result, sleepOpts }) => {
-      view.composerSendingAddrs.delete(targetKey);
-      const activeKey = view.composerLastTerminalKey || view.composerLastTerminalAddr;
-      view.sending = Boolean(activeKey && view.composerSendingAddrs.has(activeKey));
+      sendLock?.release();
       if (isStillOnTarget()) {
         view.composerError = "";
         view.composerCanSwitchSteer = false;
@@ -215,13 +278,12 @@ export function submitRoomComposer(view, cx, state) {
       }
     },
     onRollback: (_err, errMsg) => {
-      view.composerSendingAddrs.delete(targetKey);
-      const activeKey = view.composerLastTerminalKey || view.composerLastTerminalAddr;
-      view.sending = Boolean(activeKey && view.composerSendingAddrs.has(activeKey));
+      const effKey = sendLock ? sendLock.currentKey() : targetKey;
+      sendLock?.release();
       if (isStillOnTarget()) {
         if (!(view.composerText || "").trim()) {
           view.composerText = rawDraft;
-          view.composerDraftsByAddr[targetKey] = rawDraft;
+          view.composerDraftsByAddr[effKey] = rawDraft;
           if (view.composerInput && view.composerInput.value() !== rawDraft) {
             view.composerInput.set_value(rawDraft);
           }
@@ -229,8 +291,8 @@ export function submitRoomComposer(view, cx, state) {
         view.composerError = errMsg;
         view.composerStatus = "";
         view.composerCanSwitchSteer = mode === "send" && isDeliveryErrorMessage(errMsg);
-      } else if (!(view.composerDraftsByAddr[targetKey] || "").trim()) {
-        view.composerDraftsByAddr[targetKey] = rawDraft;
+      } else if (!(view.composerDraftsByAddr[effKey] || "").trim()) {
+        view.composerDraftsByAddr[effKey] = rawDraft;
       }
     },
     notifyOnError: (errMsg) => (isStillOnTarget()
@@ -238,9 +300,8 @@ export function submitRoomComposer(view, cx, state) {
       : { title: `Send failed (${targetName})`, body: errMsg, level: "error" }),
   });
   if (!started) {
-    view.composerSendingAddrs.delete(targetKey);
-    const activeKey = view.composerLastTerminalKey || view.composerLastTerminalAddr;
-    view.sending = Boolean(activeKey && view.composerSendingAddrs.has(activeKey));
+    sendLock?.release();
+    updateComposerSendingState(view);
   }
 }
 
@@ -315,23 +376,24 @@ function renderComposerBudgetBanner(view, t, state, ctx, addr, targetKey, budget
     if (checking() || !ctx || isSending) return;
     const prevDismiss = targetKey ? view.budgetDismissedByKey[targetKey] : undefined;
     const targetName = ctx.displayName || addr;
+    let sendLock = null;
     sendBudgetSuggestion(view, evCx, state, { ...ctx, canonicalAddress: targetKey }, kind, {
       detachOnBgHost: true,
       onStart: () => {
+        sendLock = acquireComposerSendLock(view, targetKey);
         if (targetKey) {
-          view.composerSendingAddrs.add(targetKey);
           view.budgetDismissedByKey[targetKey] = budgetDismissToken;
         }
-        view.sending = true;
         view.composerError = "";
         view.composerStatus = kind === "compact"
           ? `Sent /compact to ${targetName}`
           : `Requested handoff from ${targetName}`;
       },
       onResult: (res) => {
+        const effKey = sendLock ? sendLock.currentKey() : targetKey;
         const stillOnTarget =
-          view.composerLastTerminalKey === targetKey ||
-          (!isCanonicalTerminal(targetKey) && view.composerLastTerminalAddr === addr);
+          view.composerLastTerminalKey === effKey ||
+          (!isCanonicalTerminal(effKey) && view.composerLastTerminalAddr === addr);
         if (!res.ok && targetKey && view.budgetDismissedByKey[targetKey] === budgetDismissToken) {
           if (prevDismiss === undefined) delete view.budgetDismissedByKey[targetKey];
           else view.budgetDismissedByKey[targetKey] = prevDismiss;
@@ -347,9 +409,7 @@ function renderComposerBudgetBanner(view, t, state, ctx, addr, targetKey, budget
         }
       },
       onFinally: () => {
-        if (targetKey) view.composerSendingAddrs.delete(targetKey);
-        const activeKey = view.composerLastTerminalKey || view.composerLastTerminalAddr;
-        view.sending = Boolean(activeKey && view.composerSendingAddrs.has(activeKey));
+        sendLock?.release();
       },
     });
   };

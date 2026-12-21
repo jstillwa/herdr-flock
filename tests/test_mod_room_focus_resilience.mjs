@@ -502,3 +502,166 @@ test("7. Room composer preserves draft across canonical -> bare transition, agen
   // Reset hover state cleanly
   hoverCall[1][0](false, env.createCx());
 });
+
+test("8. composer separates flags with -- (C-191) and migrates/releases send locks across identity discovery (C-190)", async () => {
+  const idCtx = makeBaseIdentityCtx("dev-box-01");
+  const env = resetHerdrTestEnv({
+    agents: [{ address: "t1", status: "idle" }],
+    terminals: [{ address: "t1", name: "alpha", state: "live", status: "idle", cwd: "/repo/a" }],
+    focused: { agent: "t1", terminal: "t1" },
+  });
+  const pendingState = makeBaseState({ identityStatus: "pending", identityContext: null });
+  const view = createView("room-composer", {}, pendingState);
+
+  const cliArgs = [];
+  let resolveSend = null;
+  view.client.runTeamCli = (args) => {
+    cliArgs.push(args);
+    return new Promise((resolve) => { resolveSend = resolve; });
+  };
+
+  // 8a. Send "--help" while identity is pending -> "--" precedes [addr, msg], lock acquires under raw key.
+  view.composerText = "--help";
+  roomMod.submitRoomComposer(view, env.createCx(), pendingState);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(cliArgs.length, 1);
+  assert.deepEqual(cliArgs[0], [
+    "send",
+    "--mode",
+    "send",
+    "--kind",
+    "request",
+    "--from",
+    "human",
+    "--json",
+    "--",
+    "t1",
+    "--help",
+  ]);
+  assert.equal(view.sending, true);
+
+  // Identity resolves mid-flight -> render migrates lock to canonical key.
+  const readyState = makeBaseState({ identityStatus: "ready", identityContext: idCtx });
+  renderWithGuard(env, () => roomMod.renderRoomComposer(view, env.createCx(), env.theme, readyState));
+  assert.equal(view.composerSendingAddrs.has("core:A-local/t1"), true);
+  assert.equal(view.composerSendingAddrs.has("t1"), false);
+  assert.equal(view.sending, true);
+
+  // Complete send -> migrated lock releases cleanly (success path).
+  resolveSend({ ok: true, code: 0, data: { sent: true, queued: false } });
+  await env.flushSpawns();
+  assert.equal(view.composerSendingAddrs.size, 0);
+  assert.equal(view.sending, false);
+  assert.equal(view.composerStatus, "Sent to alpha");
+
+  // 8b. Send "--no-queue hi" while identity is pending, migrate mid-flight, then fail (rollback path).
+  const pending2 = makeBaseState({ identityStatus: "pending", identityContext: null });
+  const view2 = createView("room-composer", {}, pending2);
+  let rejectSend = null;
+  const cliArgs2 = [];
+  view2.client.runTeamCli = (args) => {
+    cliArgs2.push(args);
+    return new Promise((resolve) => { rejectSend = () => resolve({ ok: false, error: "terminal busy" }); });
+  };
+  view2.composerText = "--no-queue hi";
+  roomMod.submitRoomComposer(view2, env.createCx(), pending2);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(cliArgs2[0].slice(-3), ["--", "t1", "--no-queue hi"]);
+  renderWithGuard(env, () => roomMod.renderRoomComposer(view2, env.createCx(), env.theme, readyState));
+  assert.equal(view2.composerSendingAddrs.has("core:A-local/t1"), true);
+  rejectSend();
+  await env.flushSpawns();
+  assert.equal(view2.composerSendingAddrs.size, 0);
+  assert.equal(view2.sending, false);
+  assert.equal(view2.composerError, "terminal busy");
+});
+
+test("9. companion shell and Shells panel require strict machine+folder match without pool[0]/addedAll[0] fallbacks (C-195, C-196)", async () => {
+  const idCtx = makeBaseIdentityCtx("box-b");
+  const env = resetHerdrTestEnv({
+    machines: [{ name: "box-b", state: "connected", layout: "ready" }],
+    agents: [{ address: "box-b/t1", status: "idle" }],
+    terminals: [
+      { address: "box-b/t1", name: "agent", state: "live", status: "idle", cwd: "/repo/a", labels: { "team.agent": "coder" } },
+    ],
+    focused: { agent: "box-b/t1", terminal: "box-b/t1" },
+  });
+  const state = makeBaseState({ identityStatus: "ready", identityContext: idCtx });
+  const hdrView = createView("room-header", {}, state);
+  env.sharedMap.set("team.view", "room");
+  env.sharedMap.set("team.selectedTerminal", "box-b/t1");
+
+  const fireNextPollTimer = () => {
+    const idx = env.timers.findIndex((t) => t.type === "after" && t.ms === 120 && !t.ran && !t.canceled);
+    assert.ok(idx >= 0, "expected a pending 120ms poll timer");
+    const timer = env.timers[idx];
+    timer.ran = true;
+    timer.fn(env.createCx());
+  };
+
+  // 9a. Room companion shell (C-195): unrelated shell on box-b in /repo/b appears first -> must NOT be labeled or focused.
+  const ctx = roomContextMod.getRoomContext(state, hdrView);
+  const spawnRes = roomTabsMod.spawnRoomCompanionShell(ctx, state, hdrView, env.createCx());
+  assert.equal(spawnRes.ok, true);
+  env.terminals.push({
+    address: "box-b/t-other",
+    name: "zsh",
+    state: "live",
+    cwd: "/repo/b",
+    program: { key: "zsh", shell: true },
+    labels: {},
+  });
+  env.hcCalls.length = 0;
+  env.runCalls.length = 0;
+  fireNextPollTimer();
+  await env.flushSpawns();
+  assert.equal(env.hcCalls.some((c) => c.args[0] === "label" && c.args[1] === "box-b/t-other"), false);
+  assert.equal(env.runCalls.some((c) => c.args?.terminal === "box-b/t-other"), false);
+  assert.ok(env.timers.some((t) => t.type === "after" && t.ms === 120 && !t.ran), "must continue polling after non-matching shell");
+
+  // Matching shell on box-b in /repo/a appears on next poll -> labeled & focused.
+  env.terminals.push({
+    address: "box-b/t-real",
+    name: "zsh",
+    state: "live",
+    cwd: "/repo/a",
+    program: { key: "zsh", shell: true },
+    labels: {},
+  });
+  fireNextPollTimer();
+  await env.flushSpawns();
+  assert.equal(env.hcCalls.some((c) => c.args[0] === "label" && c.args[1] === "box-b/t-real"), true);
+
+  // 9b. Shells panel (C-196): unrelated shell on local appears first -> must NOT be focused; matching shell focuses.
+  const shellsMod = await import("../herdr/mods/team/views/shells/actions.js");
+  env.sharedMap.set("team.view", "shells");
+  env.sharedMap.set("team.selectedShell", "");
+  env.runCalls.length = 0;
+  env.timers.length = 0;
+  const before = new Set(env.terminals.map((t) => t.address));
+  shellsMod.scheduleSelectNewShell(hdrView, env.createCx(), before, { machine: "box-b", displayMachine: "box-b", folder: "/repo/a" });
+  env.terminals.push({
+    address: "t-local-unrelated",
+    name: "zsh",
+    state: "live",
+    cwd: "/repo/x",
+    program: { key: "zsh", shell: true },
+    labels: {},
+  });
+  fireNextPollTimer();
+  await env.flushSpawns();
+  assert.equal(env.runCalls.some((c) => c.args?.terminal === "t-local-unrelated"), false);
+  assert.ok(env.timers.some((t) => t.type === "after" && t.ms === 120 && !t.ran), "must continue polling after wrong-host shell");
+
+  env.terminals.push({
+    address: "box-b/t-shell-match",
+    name: "zsh",
+    state: "live",
+    cwd: "/repo/a",
+    program: { key: "zsh", shell: true },
+    labels: {},
+  });
+  fireNextPollTimer();
+  await env.flushSpawns();
+  assert.equal(env.runCalls.some((c) => c.args?.terminal === "box-b/t-shell-match"), true);
+});

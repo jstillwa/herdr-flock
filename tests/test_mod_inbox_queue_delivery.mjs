@@ -935,3 +935,53 @@ test("92. C-185: deliverQueuedMessage and failQueuedMessage release retargeted c
   assert.equal(ackCalls[1].body.consume_attempt, false);
   assert.equal(ackCalls[1].body.next_retry_at, null);
 });
+
+test("maybeDrainLocalQueue drains strictly FIFO by (created_at, id) across >200 messages (C-186)", async () => {
+  const idCtx = makeBaseIdentityCtx("dev-box-01");
+  const env = resetHerdrTestEnv({
+    terminals: [{ address: "t5", name: "worker", state: "live", status: "idle" }],
+    hcImpl: async () => ({ code: 0, stdout: "", stderr: "" }),
+  });
+  const deliveredHistory = Array.from({ length: 205 }, (_, i) => ({
+    id: `m-done-${String(i).padStart(3, "0")}`,
+    to_addr: "core:A-local/t5",
+    body: `done ${i}`,
+    status: "delivered",
+    created_at: `2026-04-03T10:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`,
+  }));
+  const sbView = createView("sidebar", {}, {
+    hubOnline: true,
+    identityStatus: "ready",
+    identityContext: idCtx,
+    messages: [
+      ...deliveredHistory,
+      {
+        id: "m-fifo-b",
+        to_addr: "core:A-local/t5",
+        body: "second tied ts",
+        status: "queued",
+        created_at: "2026-04-02T00:00:00Z",
+      },
+      {
+        id: "m-fifo-a",
+        to_addr: "core:A-local/t5",
+        body: "first tied ts",
+        status: "queued",
+        created_at: "2026-04-02T00:00:00Z",
+      },
+    ],
+  });
+  sbView.client.identityLoadedAt = Date.now();
+  const claimed = [];
+  sbView.client.claimMessage = async (id, body) => {
+    claimed.push({ id, body });
+    return { id, to_addr: "core:A-local/t5", body: id === "m-fifo-a" ? "first tied ts" : "second tied ts", claim_token: `tok-${id}`, attempts: 1 };
+  };
+  sbView.client.ackMessage = async (id, body) => ({ id, ...body });
+
+  sbView.maybeDrainLocalQueue(env.createCx());
+  await env.flushSpawns();
+  assert.deepEqual(claimed.map((c) => c.id), ["m-fifo-a"], "earliest (created_at, id) must drain first past 200 newer messages");
+  assert.equal(claimed[0].body.require_fifo, true);
+  assert.deepEqual(env.hcCalls.map((c) => c.args), [["send", "--", "t5", "first tied ts"]]);
+});

@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import {
   resetHerdrTestEnv,
   clientMod,
+  lifecycleMod,
   panelsMod,
   inboxMod,
   automationsMod,
@@ -580,5 +581,76 @@ test("All runHc call sites in team mod time out via asyncCx.sleep when hc hangs 
     assert.ok(sDraw.count >= 1);
     assert.equal(view.agentEd.busy, false);
     assert.match(view.agentEd.drawerLinkError, /timed out/);
+  }
+});
+
+test("refreshAll and triggerRefresh respect custom overallTimeoutMs during eviction checks (F-015)", async () => {
+  const env = resetHerdrTestEnv({
+    hcImpl: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+  });
+  const refreshMod = await import("../herdr/mods/team/client_refresh.js");
+  assert.equal(refreshMod.REFRESH_OVERALL_TIMEOUT_MS, 25000);
+  assert.equal(refreshMod.REFRESH_EVICT_GRACE_MS, 1000);
+
+  const origNow = Date.now;
+  const origFetch = globalThis.fetch;
+  let fakeNow = 100000;
+  Date.now = () => fakeNow;
+  globalThis.fetch = async () => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => "{}" });
+  try {
+    // client.refreshAll eviction honors inFlightTimeoutMs = 45000
+    const client = new clientMod.TeamClient();
+    client.configLoaded = true;
+    client.hubToken = "hub-tok";
+    client.bdToken = "bd-tok";
+    client.discoverIdentity = async () => null;
+    const resolvers = [];
+    client.loadConfig = () => new Promise((resolve) => { resolvers.push(resolve); });
+    const p1 = client.refreshAll(false, { overallTimeoutMs: 45000 });
+    const inFlight1 = client.inFlight;
+    assert.equal(client.inFlightTimeoutMs, 45000);
+
+    fakeNow += 26000;
+    const pAt26 = client.refreshAll(false, { overallTimeoutMs: 45000 });
+    assert.equal(client.inFlight, inFlight1, "call at 26s must NOT evict in-flight refresh with overallTimeoutMs=45000");
+
+    fakeNow += 20000; // total age = 46000ms >= 45000ms
+    const pAt46 = client.refreshAll(false, { overallTimeoutMs: 45000 });
+    assert.notEqual(client.inFlight, inFlight1, "call past 45s must evict hung refresh");
+    for (const r of resolvers) r();
+    client.loadConfig = async () => {};
+    await Promise.allSettled([p1, pAt26, pAt46]);
+
+    // triggerRefresh eviction honors refreshingTimeoutMs + REFRESH_EVICT_GRACE_MS = 46000
+    const view = createView("sidebar-top", {}, makeBaseState());
+    view.client.isPollDue = () => true;
+    let calls = 0;
+    let releaseRefresh = null;
+    view.client.refreshAll = () => {
+      calls += 1;
+      return new Promise((resolve) => {
+        if (calls === 1) releaseRefresh = () => resolve({ changed: false, state: view.client.snapshot() });
+        else resolve({ changed: false, state: view.client.snapshot() });
+      });
+    };
+    fakeNow = 200000;
+    lifecycleMod.triggerRefresh(view, env.createCx(), false, { overallTimeoutMs: 45000 });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(calls, 1);
+
+    fakeNow += 26000;
+    lifecycleMod.triggerRefresh(view, env.createCx(), false, { overallTimeoutMs: 45000 });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(calls, 1, "triggerRefresh at 26s must NOT evict refresh with overallTimeoutMs=45000");
+
+    fakeNow += 20500; // total age = 46500ms >= 45000 + 1000
+    lifecycleMod.triggerRefresh(view, env.createCx(), false, { overallTimeoutMs: 45000 });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(calls, 2, "triggerRefresh past 46s must evict refresh");
+    releaseRefresh?.();
+    await env.flushSpawns();
+  } finally {
+    Date.now = origNow;
+    globalThis.fetch = origFetch;
   }
 });

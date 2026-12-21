@@ -96,6 +96,41 @@ function Get-FreePort {
     }
 }
 
+function Test-PortOwnedByPid {
+    param(
+        [int]$LocalPort,
+        [int]$ProcessId
+    )
+    if ($ProcessId -le 0 -or $LocalPort -le 0) {
+        return $false
+    }
+    $hasNetTcp = Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue
+    if ($hasNetTcp) {
+        try {
+            $conns = Get-NetTCPConnection -LocalPort $LocalPort -State Listen -ErrorAction SilentlyContinue
+            foreach ($c in $conns) {
+                if ([int]$c.OwningProcess -eq $ProcessId) {
+                    return $true
+                }
+            }
+            return $false
+        } catch {
+            return $false
+        }
+    }
+    try {
+        $lines = & netstat -ano -p tcp 2>$null
+        foreach ($line in $lines) {
+            if ($line -match '^\s*TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$') {
+                if ([int]$Matches[1] -eq $LocalPort -and [int]$Matches[2] -eq $ProcessId) {
+                    return $true
+                }
+            }
+        }
+    } catch {}
+    return $false
+}
+
 function Test-ProbeTunnelPort {
     param(
         [int]$LocalPort,
@@ -354,8 +389,19 @@ function Invoke-Forward {
                 return 0
             }
 
+            if (-not (Test-PortOwnedByPid -LocalPort $LocalPort -ProcessId $sshProc.Id)) {
+                if ($sshProc.HasExited) {
+                    continue
+                }
+                Start-Sleep -Milliseconds 100
+                continue
+            }
+
             $probe = Test-ProbeTunnelPort -LocalPort $LocalPort -WaitSec $ProbeTimeoutSec
             if ($probe -eq "alive") {
+                if ($sshProc.HasExited -or -not (Test-PortOwnedByPid -LocalPort $LocalPort -ProcessId $sshProc.Id)) {
+                    continue
+                }
                 $ready = $true
                 break
             }

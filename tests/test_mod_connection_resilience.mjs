@@ -833,3 +833,103 @@ test("7. fleet_indexes & main: captureFleetStateRefs stores direct refs for O(1)
   assert.equal(applyCount, 1, "TeamMod.render() must project optimistic state once via snapshot(), not twice");
   mainMod._resetClientForTests();
 });
+
+test("refreshHubSnapshot latches _pendingSseRevision monotonically mid-flight and drains follow-up (C-188)", async () => {
+  resetHerdrTestEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    const client = new clientMod.TeamClient();
+    client.configLoaded = true;
+    client.hubToken = "hub-tok";
+    client.bdToken = "bd-tok";
+    client.hubRevision = 200;
+    client.state.hubOnline = true;
+    client.state.bdOnline = true;
+    client.state.hasSynced = true;
+
+    let snapCalls = 0;
+    let releaseFirst = null;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/snapshot")) {
+        snapCalls += 1;
+        if (snapCalls === 1) {
+          await new Promise((resolve) => { releaseFirst = resolve; });
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: (k) => (k.toLowerCase() === "etag" ? '"rev-201"' : null) },
+            text: async () => JSON.stringify({ revision: 201, features: ["snapshot"], runs: [{ id: "r-201", status: "running" }], agents: [] }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "etag" ? '"rev-205"' : null) },
+          text: async () => JSON.stringify({ revision: 205, features: ["snapshot"], runs: [{ id: "r-205", status: "running" }], agents: [] }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({}) };
+    };
+
+    const p1 = client.refreshHubSnapshot({ expectedRevision: 201 });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(snapCalls, 1);
+    const inFlightRef = client.snapshotInFlight;
+
+    // Mid-flight revisions 205 then out-of-order 203 must latch monotonically at 205 and share in-flight refresh.
+    const p2 = client.refreshHubSnapshot({ expectedRevision: 205 });
+    const p3 = client.refreshHubSnapshot({ expectedRevision: 203 });
+    assert.equal(client.snapshotInFlight, inFlightRef);
+    assert.equal(client._pendingSseRevision, 205);
+
+    releaseFirst();
+    const [res] = await Promise.all([p1, p2, p3]);
+    assert.equal(snapCalls, 2, "must immediately follow up with rev 205 after rev 201 settles");
+    assert.equal(client.hubRevision, 205);
+    assert.equal(client.state.runs[0].id, "r-205");
+    assert.equal(res.changed, true);
+    assert.equal(client._pendingSseRevision, null);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("refreshAll isolates hung bd requests via per-task timeout so settled hub snapshot keeps hubOnline=true (C-189)", async () => {
+  const env = resetHerdrTestEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    const client = new clientMod.TeamClient();
+    client.configLoaded = true;
+    client.hubToken = "hub-tok";
+    client.bdToken = "bd-tok";
+
+    globalThis.fetch = (url) => {
+      if (String(url).includes("/snapshot")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "etag" ? '"rev-77"' : null) },
+          text: async () => JSON.stringify({
+            revision: 77,
+            features: ["snapshot"],
+            runs: [{ id: "r-77", status: "running" }],
+            agents: [{ slug: "coder" }],
+          }),
+        });
+      }
+      // Hang all bd serve endpoints forever.
+      return new Promise(() => {});
+    };
+
+    const cx = env.createCx();
+    await client.refreshAll(true, { sleep: (ms) => cx.sleep(ms), timeoutMs: 200, overallTimeoutMs: 25 });
+    assert.equal(client.state.hubOnline, true, "settled hub snapshot must keep hubOnline=true when bd hangs");
+    assert.equal(client.state.bdOnline, false, "hung bd must flip bdOnline=false on first sync");
+    assert.equal(client.hubRevision, 77);
+    assert.equal(client.state.runs[0].id, "r-77");
+    assert.match(client.state.offlineReason, /bd serve unreachable/);
+    assert.doesNotMatch(client.state.offlineReason, /team-hub unreachable/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

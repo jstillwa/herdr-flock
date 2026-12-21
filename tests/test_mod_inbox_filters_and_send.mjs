@@ -415,9 +415,19 @@ test("39. Room Send succeeds on done/working, renders rm-queued-strip, Inbox ren
   await env.flushSpawns();
 
   assert.equal(cliCalls.length, 1);
-  assert.equal(cliCalls[0][0], "send");
-  assert.equal(cliCalls[0][1], "dev-box-01/t10");
-  assert.equal(cliCalls[0][2], "Proceed on done terminal");
+  assert.deepEqual(cliCalls[0], [
+    "send",
+    "--mode",
+    "send",
+    "--kind",
+    "request",
+    "--from",
+    "human",
+    "--json",
+    "--",
+    "dev-box-01/t10",
+    "Proceed on done terminal",
+  ]);
   assert.equal(roomView.composerText, "");
   assert.equal(roomView.composerInput.value(), "");
   assert.equal(roomView.composerError, "");

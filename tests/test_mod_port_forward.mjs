@@ -671,7 +671,7 @@ test("Windows handleLink falls back to pwsh and notifies when PowerShell is unav
     execImpl: async (cmd, args) => {
       if (cmd === "powershell" && args.includes("exit 0")) return { code: 1, stdout: "", stderr: "missing" };
       if (cmd === "pwsh" && args.includes("exit 0")) return { code: 0, stdout: "", stderr: "" };
-      if (cmd === "powershell" && args.some((a) => String(a).includes("Start-Process"))) return { code: 0, stdout: "", stderr: "" };
+      if (cmd === "pwsh" && args.some((a) => String(a).includes("Start-Process"))) return { code: 0, stdout: "", stderr: "" };
       return { code: 1, stdout: "", stderr: "" };
     },
   });
@@ -685,6 +685,79 @@ test("Windows handleLink falls back to pwsh and notifies when PowerShell is unav
   );
   const runCall = envPwsh.hcCalls.find((c) => c.args[0] === "run");
   assert.equal(runCall.args[runCall.args.indexOf("--") + 1], "pwsh");
+  const openNew = envPwsh.execCalls.find((c) => c.cmd === "pwsh" && c.args.some((a) => String(a).includes("Start-Process")));
+  assert.ok(openNew, "new-forward path must invoke pwsh to open browser");
+  assert.equal(
+    envPwsh.execCalls.some((c) => c.cmd === "powershell" && c.args.some((a) => String(a).includes("Start-Process"))),
+    false,
+  );
+
+  // Reusable-forward fast path must also discover and use pwsh when powershell is missing (C-180).
+  const envReusePwsh = resetHerdrTestEnv({
+    appHome: "C:\\Users\\tester\\.config\\herdr-app",
+    window: {
+      platform: "windows",
+      titlebar: "system",
+      buttons: false,
+      maximized: false,
+      fullscreen: false,
+      active: true,
+      visible: true,
+    },
+    netConnectImpl: async (_host, port) => {
+      if (port === 5179) return { close() {} };
+      throw new Error("ECONNREFUSED");
+    },
+    hcImpl: async (args) => {
+      if (args[0] === "machine" && args[1] === "ls") {
+        return { code: 0, stdout: JSON.stringify({ machines: [{ name: "dev-box", target: "dev-box" }] }), stderr: "" };
+      }
+      if (args[0] === "ls") {
+        return { code: 0, stdout: JSON.stringify({ terminals: [{ address: "t50", state: "live" }] }), stderr: "" };
+      }
+      if (args[0] === "get" && args[1] === "t50") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            address: "t50",
+            state: "live",
+            labels: {
+              "herdr.port_forward": "1",
+              "herdr.pf.machine": "dev-box",
+              "herdr.pf.remote_port": "5173",
+              "herdr.pf.local_port": "5179",
+              "herdr.pf.source": "dev-box/t3",
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "get" && args[1] === "dev-box/t3") {
+        return { code: 0, stdout: JSON.stringify({ address: "dev-box/t3", state: "live" }), stderr: "" };
+      }
+      return { code: 0, stdout: "{}", stderr: "" };
+    },
+    execImpl: async (cmd, args) => {
+      if (cmd === "powershell" && args.includes("exit 0")) return { code: 1, stdout: "", stderr: "missing" };
+      if (cmd === "pwsh" && args.includes("exit 0")) return { code: 0, stdout: "", stderr: "" };
+      if (cmd === "pwsh" && args.some((a) => String(a).includes("Start-Process"))) return { code: 0, stdout: "", stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(
+    await handleLink({
+      link: { kind: "url", url: "http://localhost:5173/reused" },
+      source: { terminal: "dev-box/t4", machine: "dev-box" },
+    }),
+    "handled",
+  );
+  assert.equal(envReusePwsh.notifyCalls.length, 0);
+  const openReuse = envReusePwsh.execCalls.find((c) => c.cmd === "pwsh" && c.args.some((a) => String(a).includes("Start-Process")));
+  assert.ok(openReuse, "reusable-forward path must invoke pwsh to open browser");
+  assert.equal(
+    envReusePwsh.execCalls.some((c) => c.cmd === "powershell" && c.args.some((a) => String(a).includes("Start-Process"))),
+    false,
+  );
 
   const envMissing = resetHerdrTestEnv({
     window: {

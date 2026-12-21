@@ -67,7 +67,7 @@ export async function runHc(args, opts = {}) {
   return await withTimeout(hc(args), timeoutMs, label, sleepFn);
 }
 
-async function delayMs(ms, sleepFn = null, platform = "macos") {
+async function delayMs(ms, sleepFn = null, platform = "macos", runtimeBin = null) {
   const delay = Math.max(1, Number(ms) || 150);
   if (typeof sleepFn === "function") {
     await sleepFn(delay);
@@ -85,7 +85,8 @@ async function delayMs(ms, sleepFn = null, platform = "macos") {
     }
   }
   if (platform === "windows") {
-    await exec("powershell", ["-NoProfile", "-Command", `Start-Sleep -Milliseconds ${Math.round(delay)}`], {
+    const psBin = String(runtimeBin || "").trim() || "powershell";
+    await exec(psBin, ["-NoProfile", "-Command", `Start-Sleep -Milliseconds ${Math.round(delay)}`], {
       timeout: Math.max(2000, delay + 1000),
     }).catch(() => null);
   } else {
@@ -242,6 +243,7 @@ export async function waitForForwardReady({
   sleep = null,
   maxPolls = 120,
   platform = "macos",
+  runtimeBin = null,
 } = {}) {
   const deadline = Date.now() + Math.max(1000, Number(timeoutMs) || 18000);
   let lastError = "SSH forward exited before becoming ready";
@@ -285,7 +287,7 @@ export async function waitForForwardReady({
     }
 
     if (poll + 1 < limit && Date.now() < deadline) {
-      await delayMs(pollIntervalMs, sleep, platform);
+      await delayMs(pollIntervalMs, sleep, platform, runtimeBin);
     }
   }
 
@@ -364,11 +366,19 @@ async function launchAndAwaitForward({
     return { ok: false, bindFailed: false, error: "hc run did not return a terminal address" };
   }
 
-  return await waitForForwardReady({ fwdAddr, platform });
+  return await waitForForwardReady({ fwdAddr, platform, runtimeBin });
 }
 
-async function openInBrowser(url, platform) {
-  const cmd = browserOpenCommand(url, platform);
+async function openInBrowser(url, platform, runtimeBin = null) {
+  let resolvedBin = runtimeBin;
+  if (platform === "windows" && !resolvedBin) {
+    const rt = await findSupervisorRuntime(platform);
+    resolvedBin = rt.bin;
+    if (!resolvedBin) {
+      throw new Error(rt.missingError || "PowerShell is required on Windows to open URLs.");
+    }
+  }
+  const cmd = browserOpenCommand(url, platform, { runtimeBin: resolvedBin || "powershell" });
   const res = await exec(cmd.cmd, cmd.args, { timeout: 10000 });
   if (!res || res.code !== 0) {
     throw new Error((res?.stderr || res?.stdout || `Failed to launch ${cmd.cmd}`).trim());
@@ -488,7 +498,7 @@ export async function handleLink(click) {
 
   try {
     const targetUrl = buildForwardUrl(decision.scheme, localPort, decision.pathAndQuery);
-    await openInBrowser(targetUrl, platform);
+    await openInBrowser(targetUrl, platform, runtime.bin);
   } catch (err) {
     notify({
       title: "Open browser failed",

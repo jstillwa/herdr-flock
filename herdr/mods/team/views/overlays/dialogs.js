@@ -735,12 +735,6 @@ export function renderConfirmDeleteBeadOverlay(view, _cx, t, state, ov) {
               evCx.spawn(async (asyncCx) => {
                 try {
                   await view.client.deleteBead(beadId, makeSleepOpts(asyncCx));
-                  if (Array.isArray(view.client?.state?.beads)) {
-                    view.client.state.beads = view.client.state.beads.filter((b) => b?.id !== beadId);
-                  }
-                  if (view.client?.state?.readyIds instanceof Set) {
-                    view.client.state.readyIds.delete(beadId);
-                  }
                   notify({
                     title: "Deleted bead",
                     body: `${beadId}${bead.title ? `: ${truncateText(bead.title, 48)}` : ""}`,

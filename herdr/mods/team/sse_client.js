@@ -207,20 +207,37 @@ export async function subscribeRevisionEvents({
   const startedAt = Date.now();
   const dial = typeof connectFn === "function" ? connectFn : netConnect;
   let socket;
+  let dialAbandoned = false;
+  let socketClosed = false;
+  const closeOnce = (s) => {
+    if (!s || socketClosed) return;
+    socketClosed = true;
+    try {
+      s.close?.();
+    } catch {
+      // ignore close failures
+    }
+  };
+  const dialPromise = Promise.resolve().then(() => dial(parsed.host, parsed.port));
+  dialPromise.then(
+    (lateSock) => {
+      if (dialAbandoned || signal?.aborted) {
+        closeOnce(lateSock);
+      }
+    },
+    () => {},
+  );
   try {
-    socket = await withTimeout(dial(parsed.host, parsed.port), connectTimeoutMs, `sse connect ${url}`, sleep);
+    socket = await withTimeout(dialPromise, connectTimeoutMs, `sse connect ${url}`, sleep);
   } catch (err) {
+    dialAbandoned = true;
     logSseFailure(url, err, startedAt, connectTimeoutMs, "error", "sse_connect_error");
     throw err;
   }
 
   if (signal) {
     signal.closeSocket = () => {
-      try {
-        socket.close();
-      } catch {
-        // ignore close failures
-      }
+      closeOnce(socket);
     };
   }
 
@@ -300,10 +317,6 @@ export async function subscribeRevisionEvents({
     throw err;
   } finally {
     if (signal) signal.closeSocket = null;
-    try {
-      socket.close();
-    } catch {
-      // ignore close failures
-    }
+    closeOnce(socket);
   }
 }

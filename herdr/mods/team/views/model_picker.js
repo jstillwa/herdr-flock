@@ -22,7 +22,7 @@ export function thinkingLevelsForHarness(harness) {
 
 export function normalizeModelMachine(machine) {
   const m = String(machine || "").trim();
-  return (!m || m === "default") ? "local" : m;
+  return !m ? "default" : m;
 }
 
 export function createModelPickerState(prefix = "") {
