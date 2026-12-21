@@ -578,6 +578,7 @@ export function createMockCx(env) {
     spawn(fn) {
       const asyncCx = createMockCx(env);
       const p = Promise.resolve().then(() => fn(asyncCx));
+      env.totalSpawns += 1;
       env.spawns.push(p);
       return p;
     },
@@ -641,6 +642,7 @@ export function resetHerdrTestEnv(overrides = {}) {
     agentOrder: [],
     timers: [],
     spawns: [],
+    totalSpawns: 0,
     notifyCount: 0,
     clipboard: "",
     inRender: false,
@@ -686,10 +688,22 @@ export function resetHerdrTestEnv(overrides = {}) {
     createCx() {
       return createMockCx(env);
     },
-    async flushSpawns() {
+    async flushSpawns(opts = {}) {
+      const allowRejections = Boolean(opts?.allowRejections);
+      const rejections = [];
       while (env.spawns.length > 0) {
         const batch = env.spawns.splice(0, env.spawns.length);
-        await Promise.allSettled(batch);
+        const results = await Promise.allSettled(batch);
+        for (const r of results) {
+          if (r.status === "rejected") rejections.push(r.reason);
+        }
+      }
+      if (!allowRejections && rejections.length > 0) {
+        if (rejections.length === 1) throw rejections[0];
+        throw new AggregateError(
+          rejections,
+          `flushSpawns encountered ${rejections.length} rejected spawn(s)`,
+        );
       }
     },
     runAfterTimers(maxMs = Infinity) {

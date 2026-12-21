@@ -1185,3 +1185,199 @@ test("14. C-149: cancellation during final SHA-256 verification prevents finaliz
   assert.equal(ulMvCalls, 0);
   assert.equal(ulRmCalls.length, 1);
 });
+
+test(
+  "15. F-073: uploadLocalFile and downloadRemoteFile orchestrate exact chunks at 0, CHUNK_SIZE, and CHUNK_SIZE+1",
+  { skip: process.platform === "win32" ? "POSIX /bin/sh required" : false },
+  async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rf-boundary-orch-"));
+    try {
+      const binDir = path.join(tmpDir, "bin");
+      fs.mkdirSync(binDir);
+      const hcShim = path.join(binDir, "hc");
+      fs.writeFileSync(
+        hcShim,
+        [
+          "#!/usr/bin/env bash",
+          "set -euo pipefail",
+          'sub="${1:-}"; shift || true',
+          '[ "$sub" = "exec" ] || { echo "unsupported" >&2; exit 2; }',
+          "while [ $# -gt 0 ]; do",
+          '  case "$1" in',
+          "    -i) shift ;;",
+          "    --on) shift 2 ;;",
+          "    --) shift; break ;;",
+          "    *) shift ;;",
+          "  esac",
+          "done",
+          'exec "$@"',
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const testEnv = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
+      const runShell = (cmd, args) => {
+        try {
+          const out = execFileSync(cmd, args, { env: testEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+          return { code: 0, stdout: out, stderr: "" };
+        } catch (err) {
+          return {
+            code: typeof err.status === "number" ? err.status : 1,
+            stdout: String(err.stdout || ""),
+            stderr: String(err.stderr || err.message || ""),
+          };
+        }
+      };
+
+      const chunkSize = transferMod.CHUNK_SIZE;
+      const cases = [
+        { sz: 0, ranges: [] },
+        { sz: chunkSize, ranges: [[1, chunkSize]] },
+        { sz: chunkSize + 1, ranges: [[1, chunkSize], [chunkSize + 1, 1]] },
+      ];
+
+      for (const { sz, ranges } of cases) {
+        const srcFile = path.join(tmpDir, `src-${sz}.bin`);
+        const remoteCopy = path.join(tmpDir, `remote-${sz}.bin`);
+        const dlCopy = path.join(tmpDir, `dl-${sz}.bin`);
+        const buf = sz === 0 ? Buffer.alloc(0) : crypto.randomBytes(sz);
+        const sha = crypto.createHash("sha256").update(buf).digest("hex");
+        fs.writeFileSync(srcFile, buf);
+
+        const ulChunkRanges = [];
+        const dlChunkRanges = [];
+        const ulProgress = [];
+        const dlProgress = [];
+
+        resetHerdrTestEnv({
+          hcImpl: async (args) => runShell(hcShim, args),
+          execImpl: async (cmd, args) => {
+            if (cmd === "sh" && args.includes("rf-ul-chunk")) {
+              const idx = args.indexOf("rf-ul-chunk");
+              ulChunkRanges.push([Number(args[idx + 2]), Number(args[idx + 3])]);
+            }
+            if (cmd === "sh" && args.includes("rf-dl-chunk")) {
+              const idx = args.indexOf("rf-dl-chunk");
+              dlChunkRanges.push([Number(args[idx + 3]), Number(args[idx + 4])]);
+            }
+            return runShell(cmd, args);
+          },
+        });
+
+        const ulRes = await transferMod.uploadLocalFile("dev-box-01", srcFile, remoteCopy, {
+          onProgress: (ev) => ulProgress.push(ev),
+        });
+        assert.equal(ulRes.ok, true, `upload failed for size=${sz}: ${ulRes.error}`);
+        assert.equal(ulRes.size, sz);
+        assert.equal(ulRes.sha256, sha);
+        assert.deepEqual(ulChunkRanges, ranges);
+        assert.equal(ulProgress.at(-1).bytesDone, sz);
+        assert.equal(ulProgress.at(-1).totalChunks, ranges.length);
+        assert.equal(crypto.createHash("sha256").update(fs.readFileSync(remoteCopy)).digest("hex"), sha);
+
+        const dlRes = await transferMod.downloadRemoteFile("dev-box-01", remoteCopy, dlCopy, {
+          onProgress: (ev) => dlProgress.push(ev),
+        });
+        assert.equal(dlRes.ok, true, `download failed for size=${sz}: ${dlRes.error}`);
+        assert.equal(dlRes.size, sz);
+        assert.equal(dlRes.sha256, sha);
+        assert.deepEqual(dlChunkRanges, ranges);
+        assert.equal(dlProgress.at(-1).bytesDone, sz);
+        assert.equal(dlProgress.at(-1).totalChunks, ranges.length);
+        assert.equal(crypto.createHash("sha256").update(fs.readFileSync(dlCopy)).digest("hex"), sha);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  },
+);
+
+test("16. F-074: equal-length SHA-256 mismatch fails verification, removes temp file, and never finalizes", async () => {
+  const size = 8388609;
+  const expectedSha = "a".repeat(64);
+  const corruptSha = "b".repeat(64);
+
+  // Download: same size (8388609), different SHA-256
+  const dlRmCalls = [];
+  const dlMvCalls = [];
+  const env = resetHerdrTestEnv({
+    hcImpl: async (args) => {
+      if (args[0] === "exec" && args.includes("rf-stat")) {
+        return { code: 0, stdout: `PATH\t/srv/same-len.bin\0STATUS\tfile\0SIZE\t${size}\0SHA256\t${expectedSha}\0`, stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    execImpl: async (cmd, args) => {
+      if (cmd === "sh" && args.includes("rf-lstat")) {
+        const p = args[args.indexOf("rf-lstat") + 1];
+        if (p.includes(".part.")) {
+          return { code: 0, stdout: `PATH\t${p}\0STATUS\tfile\0SIZE\t${size}\0SHA256\t${corruptSha}\0`, stderr: "" };
+        }
+        return { code: 0, stdout: `PATH\t${p}\0STATUS\tmissing\0`, stderr: "" };
+      }
+      if (cmd === "sh" && args.includes("rf-dl-init")) {
+        return { code: 0, stdout: "/Users/test/Downloads/same-len.bin.part.SHA\n", stderr: "" };
+      }
+      if (cmd === "sh" && args.includes("rf-dl-chunk")) {
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd === "sh" && args.includes("rf-dl-mv")) {
+        dlMvCalls.push(args);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd === "rm") {
+        dlRmCalls.push(args);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const dlRes = await transferMod.downloadRemoteFile("dev-box-01", "/srv/same-len.bin", "/Users/test/Downloads/same-len.bin");
+  assert.equal(dlRes.ok, false);
+  assert.match(dlRes.error, /verification failed/i);
+  assert.match(dlRes.error, new RegExp(`expected size=${size} sha=${expectedSha.slice(0, 12)}, got size=${size} sha=${corruptSha.slice(0, 12)}`));
+  assert.equal(dlMvCalls.length, 0);
+  assert.equal(dlRmCalls.length, 1);
+  assert.ok(dlRmCalls[0].includes("/Users/test/Downloads/same-len.bin.part.SHA"));
+
+  // Upload: same size (8388609), different SHA-256
+  const ulRmCalls = [];
+  const ulMvCalls = [];
+  env.hcImpl = async (args) => {
+    if (args[0] === "exec" && args.includes("rf-stat")) {
+      const p = args[args.length - 2];
+      if (p.includes(".part.")) {
+        return { code: 0, stdout: `PATH\t${p}\0STATUS\tfile\0SIZE\t${size}\0SHA256\t${corruptSha}\0`, stderr: "" };
+      }
+      return { code: 0, stdout: `PATH\t${p}\0STATUS\tmissing\0`, stderr: "" };
+    }
+    if (args[0] === "exec" && args.includes("rf-ul-init")) {
+      return { code: 0, stdout: "/srv/same-len.bin.part.SHA\n", stderr: "" };
+    }
+    if (args[0] === "exec" && args.includes("rf-ul-mv")) {
+      ulMvCalls.push(args);
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    if (args[0] === "exec" && args.includes("rm")) {
+      ulRmCalls.push(args);
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  env.execImpl = async (cmd, args) => {
+    if (cmd === "sh" && args.includes("rf-lstat")) {
+      const p = args[args.indexOf("rf-lstat") + 1];
+      return { code: 0, stdout: `PATH\t${p}\0STATUS\tfile\0SIZE\t${size}\0SHA256\t${expectedSha}\0`, stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  const ulRes = await transferMod.uploadLocalFile("dev-box-01", "/tmp/same-len.bin", "/srv/same-len.bin");
+  assert.equal(ulRes.ok, false);
+  assert.match(ulRes.error, /verification failed/i);
+  assert.match(ulRes.error, new RegExp(`expected size=${size} sha=${expectedSha.slice(0, 12)}, got size=${size} sha=${corruptSha.slice(0, 12)}`));
+  assert.equal(ulMvCalls.length, 0);
+  assert.equal(ulRmCalls.length, 1);
+  assert.ok(ulRmCalls[0].includes("/srv/same-len.bin.part.SHA"));
+});

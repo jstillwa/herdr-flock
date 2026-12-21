@@ -366,7 +366,7 @@ test("TeamMod: sidebar/panel single-owner timers honor 15s->60s poll gate and cl
     void SHARED_KEYS;
   } finally {
     stopCommands();
-    await env.flushSpawns();
+    await env.flushSpawns({ allowRejections: true });
   }
 });
 
@@ -453,6 +453,6 @@ test("TeamMod + TeamClient: overlapping sidebar close() during layout switch doe
     assert.equal(sharedClient._activeSidebar, null);
   } finally {
     stopCommands();
-    await env.flushSpawns();
+    await env.flushSpawns({ allowRejections: true });
   }
 });

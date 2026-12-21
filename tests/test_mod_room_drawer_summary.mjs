@@ -1045,7 +1045,7 @@ test("58. Quality fix races: Clear+Refresh decoupling & epoch guards, late fleet
     try {
       livePanel.init(env.props, env.createCx());
       stopCommands();
-      await Promise.resolve();
+      await assert.rejects(() => env.flushSpawns(), { message: "stop" });
       const panelTimer = env.timers.find((t) => t.type === "every" && t.ms === 10000);
       assert.ok(panelTimer, "panel onMount must register 10000ms timer");
       const liveStore = ovStateMod.ensureOverviewStore(livePanel.client);

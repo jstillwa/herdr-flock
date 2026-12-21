@@ -477,11 +477,12 @@ test("5. Identity rules: unresolved runs are excluded with reason, canonical rou
   envCheck.checking = true;
   panelsMod.sendRawToTargets(chkView, envCheck.createCx(), bulkProps.targets, "/conclude-task");
   panelsMod.executeBulkExit(chkView, envCheck.createCx(), bulkProps.targets);
+  assert.equal(envCheck.spawns.length, 0);
   await envCheck.flushSpawns();
+  assert.equal(envCheck.totalSpawns, 0);
   assert.equal(envCheck.hcCalls.length, 0);
   assert.equal(envCheck.runCalls.length, 0);
   assert.equal(envCheck.notifyCalls.length, 0);
-  assert.equal(envCheck.spawns.length, 0);
 });
 
 test("6. F13: overlay action helpers rely on initOverlayState and never lazily fabricate view.overlayState", async () => {
@@ -502,10 +503,11 @@ test("6. F13: overlay action helpers rely on initOverlayState and never lazily f
   terminalDialogsMod.sendRawToTargets(fakeView, cx, env.props.targets, "/status");
   terminalDialogsMod.submitRenameTerminal(fakeView, cx);
   terminalDialogsMod.submitSendCommand(fakeView, cx);
+  assert.equal(env.spawns.length, 0);
   await env.flushSpawns();
 
   assert.equal(fakeView.overlayState, undefined, "must not lazily fabricate view.overlayState");
-  assert.equal(env.spawns.length, 0);
+  assert.equal(env.totalSpawns, 0);
   assert.equal(env.hcCalls.length, 0);
   assert.equal(env.runCalls.length, 0);
 });
