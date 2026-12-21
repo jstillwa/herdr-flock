@@ -42,7 +42,7 @@ def test_toml_js_default_config_matches_python_defaults() -> None:
 
 
 def test_single_utc_iso_definition_outside_hub() -> None:
-    from herdr_team import activity, identity, models, summaries
+    from herdr_team import _delivery_helpers, activity, delivery, identity, models, summaries
     from herdr_team.commands import complete
     from herdr_team.core import time as core_time
     from herdr_team.hub import identity_repairs as hub_identity_repairs
@@ -53,11 +53,16 @@ def test_single_utc_iso_definition_outside_hub() -> None:
     assert activity._utc_iso is core_time.utc_iso
     assert summaries._utc_iso is core_time.utc_iso
     assert complete._utc_iso is core_time.utc_iso
+    assert _delivery_helpers._format_utc_iso is core_time.utc_iso
+    assert _delivery_helpers._normalize_utc is core_time.normalize_utc
+    assert delivery._format_utc_iso is core_time.utc_iso
+    assert delivery._normalize_utc is core_time.normalize_utc
+    assert delivery._parse_iso_utc is core_time.parse_iso
 
     utc_iso_defs = []
     for path in sorted((REPO_ROOT / "src" / "herdr_team").rglob("*.py")):
         text = path.read_text(encoding="utf-8")
-        if re.search(r"^def _?utc_iso\b", text, re.MULTILINE):
+        if re.search(r"^def _?(?:format_)?utc_iso\b", text, re.MULTILINE):
             utc_iso_defs.append(path.relative_to(REPO_ROOT).as_posix())
     assert utc_iso_defs == ["src/herdr_team/core/time.py"]
 

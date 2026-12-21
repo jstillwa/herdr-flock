@@ -7,38 +7,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from herdr_team.agents import VALID_GROUPS, AgentProfile, resolve_capability_policy
-
-
-def _toml_basic_str(value: str) -> str:
-    """Format a Python string as a valid TOML 1.0 basic string."""
-    out = ['"']
-    for ch in value:
-        code = ord(ch)
-        if ch == "\\":
-            out.append("\\\\")
-        elif ch == '"':
-            out.append('\\"')
-        elif ch == "\b":
-            out.append("\\b")
-        elif ch == "\t":
-            out.append("\\t")
-        elif ch == "\n":
-            out.append("\\n")
-        elif ch == "\f":
-            out.append("\\f")
-        elif ch == "\r":
-            out.append("\\r")
-        elif code < 0x20 or code == 0x7F:
-            out.append(f"\\u{code:04x}")
-        elif 0xD800 <= code <= 0xDFFF:
-            out.append("\\ufffd")
-        elif code > 0xFFFF:
-            out.append(f"\\U{code:08x}")
-        else:
-            out.append(ch)
-    out.append('"')
-    return "".join(out)
-
+from herdr_team.config import _toml_str as _toml_basic_str
 
 _PI_THINKING_SUFFIX_RE = re.compile(
     r":(?:off|minimal|low|medium|high|xhigh|max)$",

@@ -60,9 +60,6 @@ _DAEMON_SUBSTRINGS = (
 )
 _MCP_LSP_RE = re.compile(r"(?:^|[/\s_.-])(?:mcp|lsp)(?:$|[/\s_.-])")
 _TAIL_FOLLOW_RE = re.compile(r"(?:^|\s)-[a-zA-Z]*[fF]")
-_CLAUDE_SUBAGENT_TOOLS = frozenset({"Agent", "Task", "TaskExecute"})
-_MAX_CLAUDE_TAIL_BYTES = 65536
-_PI_MAX_AGE_SEC = 1200
 
 
 def _basename_lower(raw: str) -> str:

@@ -298,7 +298,7 @@ Rule: Compress `GET /snapshot` directly via `json_response_maybe_gzip` (`src/her
 
 Fetching all ~868 open and closed beads in serial `limit=100` pages took ~3.5s per poll over VPN. Replacing `state.beads` / `readyIds` with fresh allocations on unchanged polls also invalidates `v0.4.1` `FleetIndexes` static caches, and unguarded concurrent Hub BD polls can overwrite newer snapshots with slower older responses (Observed 2026-12-16).
 
-Rule: On Desktop (`client_beads.js`), parallelize cold open-full + closed-brief fetches, poll open beads only in steady state, resolve 1-3 disappeared open IDs via `getBeadDetail`, and reuse `state.beads`/`readyIds` array/Set references when digests match. On Hub (`_bd_snapshot.py`), fetch a single `all_issues=True, limit=1000, brief=True` page (with `400`/`422` fallback) and commit cache/revision updates atomically under `activity_lock` gated by monotonic `fetch_gen`.
+Rule: On Desktop (`client_beads.js`), parallelize cold open-full + closed-brief fetches, poll open beads only in steady state, resolve 1-3 disappeared open IDs via `getBeadDetail`, and reuse `state.beads`/`readyIds` array/Set references when digests match. On Hub (`_bd_snapshot.py`), fetch `all_issues=True, limit=1000, brief=True` (page size 1,000, still paginating past 1,000 issues, with `400`/`422` fallback) and commit cache/revision updates atomically under `activity_lock` gated by monotonic `fetch_gen`.
 
 ### Keep `httpx.Client` keep-alive below server idle timeout and bound `drain --watch` memory
 

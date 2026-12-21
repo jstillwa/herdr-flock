@@ -15,9 +15,8 @@ from herdr_team.identity import (
     is_canonical_machine,
     is_canonical_terminal,
 )
-from herdr_team.terminals import TerminalIndex, extract_status, is_live_terminal
+from herdr_team.terminals import SHELL_AGENTS, TerminalIndex, extract_status, is_live_terminal
 
-_SHELL_AGENTS = frozenset({"sh", "bash", "zsh", "fish", "pwsh"})
 _NEEDS_HUMAN_LABELS = frozenset({STAGE_NEEDS_HUMAN, "needs-human"})
 _FAILED_LABELS = frozenset({STAGE_FAILED, "failed"})
 _REVIEW_LABELS = frozenset({STAGE_REVIEW, "review"})
@@ -81,7 +80,7 @@ def _normalize_terminal_entry(
     prog_key = str(prog.get("key") or "").strip() if isinstance(prog, Mapping) else ""
     harness_agent = str(term.get("agent") or prog_key or "").strip()
     term_status, term_turn, _ = extract_status(dict(term))
-    live = bool(is_live_terminal(dict(term)) and harness_agent.lower() not in _SHELL_AGENTS)
+    live = bool(is_live_terminal(dict(term)) and harness_agent.lower() not in SHELL_AGENTS)
     return {
         "address": addr,
         "name": str(term.get("name") or "").strip(),

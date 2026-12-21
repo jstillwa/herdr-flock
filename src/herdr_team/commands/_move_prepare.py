@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
 from herdr_team._herdr_harness import _parse_groups_from_labels, _parse_optional_label_bool
-from herdr_team._runtime_fingerprint import strip_bypass_and_sandbox_args
+from herdr_team._runtime_fingerprint import extract_model_arg, strip_bypass_and_sandbox_args
 from herdr_team.agents import (
     VALID_HARNESSES,
     AgentProfile,
@@ -30,24 +29,6 @@ from herdr_team.worktrees import (
     ensure_repo_dir,
     resolve_target_path,
 )
-
-
-def _extract_model_from_argv(fg_argv: Sequence[str]) -> str:
-    args = [str(a).strip() for a in fg_argv]
-    i = 0
-    while i < len(args):
-        s = args[i]
-        if s in ("--model", "-m") and i + 1 < len(args):
-            if args[i + 1]:
-                return args[i + 1]
-            i += 2
-            continue
-        if s.startswith(("--model=", "-m=")):
-            val = s.split("=", 1)[1].strip()
-            if val:
-                return val
-        i += 1
-    return ""
 
 
 def _resolve_member_profile(
@@ -80,7 +61,7 @@ def _resolve_member_profile(
         str(run.get("model") or "").strip()
         or str(labels.get("team.model") or "").strip()
         or (base_profile.model if base_profile is not None else "")
-        or _extract_model_from_argv(target.fg_argv)
+        or extract_model_arg(target.fg_argv)
     )
     cand_harness = override_harness.strip().lower() if (override_harness and override_harness.strip()) else live_harness
     if cand_harness not in VALID_HARNESSES:

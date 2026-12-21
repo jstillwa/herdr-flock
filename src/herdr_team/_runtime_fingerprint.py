@@ -155,6 +155,30 @@ def _extract_thinking_from_args(
     return thinking
 
 
+def extract_model_arg(args: Sequence[str], default: str = "") -> str:
+    """Extract effective --model/-m value using last-flag-wins semantics, ignoring empty values."""
+    eff_model = str(default or "").strip()
+    items = [str(a).strip() for a in args]
+    i = 0
+    while i < len(items):
+        s = items[i]
+        if s in ("--model", "-m"):
+            if i + 1 < len(items):
+                cand = items[i + 1]
+                if cand:
+                    eff_model = cand
+                i += 2
+                continue
+            i += 1
+            continue
+        if s.startswith(("--model=", "-m=")):
+            cand = s.split("=", 1)[1].strip()
+            if cand:
+                eff_model = cand
+        i += 1
+    return eff_model
+
+
 def effective_runtime_settings(profile: AgentProfile) -> dict[str, Any]:
     """Compute canonical effective runtime settings (harness, model, thinking, bypass_permissions)."""
     harness = str(profile.harness or "").strip()
@@ -168,21 +192,7 @@ def effective_runtime_settings(profile: AgentProfile) -> dict[str, Any]:
             else clean_model
         )
     else:
-        eff_model_out = str(profile.model or "").strip()
-        i = 0
-        while i < len(extra):
-            s = extra[i].strip()
-            if s in ("--model", "-m") and i + 1 < len(extra):
-                cand = extra[i + 1].strip()
-                if cand:
-                    eff_model_out = cand
-                i += 2
-                continue
-            if s.startswith(("--model=", "-m=")):
-                cand = s.split("=", 1)[1].strip()
-                if cand:
-                    eff_model_out = cand
-            i += 1
+        eff_model_out = extract_model_arg(extra, default=profile.model)
 
     thinking = _extract_thinking_from_args(
         harness,
@@ -236,16 +246,7 @@ def extract_runtime_from_terminal(term: dict[str, Any]) -> dict[str, Any]:
                     clean_m = strip_pi_thinking_suffix(m_val)
                     model = f"{prov}/{clean_m}" if (prov and "/" not in clean_m and clean_m) else clean_m
                 else:
-                    i = 0
-                    while i < len(rest):
-                        s = rest[i].strip()
-                        if s in ("--model", "-m") and i + 1 < len(rest):
-                            model = rest[i + 1].strip()
-                            i += 2
-                            continue
-                        if s.startswith(("--model=", "-m=")):
-                            model = s.split("=", 1)[1].strip()
-                        i += 1
+                    model = extract_model_arg(rest)
             if not thinking_known:
                 thinking = _extract_thinking_from_args(fg_harness, raw_pi_model or model, rest)
                 thinking_known = True

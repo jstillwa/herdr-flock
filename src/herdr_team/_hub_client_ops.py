@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from typing import Any
 
 from herdr_team._hub_client_base import HubResource, RequestFn
-from herdr_team._hub_client_core import _retarget_delivery_body
 from herdr_team.core.errors import HubError
 
 
@@ -529,15 +527,3 @@ class ResourcesClient:
 
     def update_team_launch_batch(self, batch_id: str, **fields: Any) -> dict[str, Any]:
         return self._launch_batches.update(batch_id, **fields)
-
-    def retarget_delivery(
-        self,
-        from_terminals: Iterable[str] | str,
-        to_terminal: str,
-        to_machine: str = "",
-        *,
-        to_run_id: str = "",
-        project: str | None = None,
-    ) -> dict[str, Any]:
-        body = _retarget_delivery_body(from_terminals, to_terminal, to_machine, project, to_run_id=to_run_id)
-        return self._request("POST", "/messages/retarget", json_body=body)

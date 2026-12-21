@@ -7,13 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from herdr_team._runbook_extract import (
-    _collect_descendants,
-    _collect_subtree_blocks,
-    _make_node_id,
-    _sanitize_slug,
-    save_epic_as_runbook,
-)
+from herdr_team._runbook_extract import save_epic_as_runbook
 from herdr_team._worktree_merge import validate_merge_branch
 from herdr_team.agents import (
     AgentProfile,
@@ -753,16 +747,12 @@ def launch_runbook(
 
 __all__ = [
     "_agent_uses_worktree",
-    "_collect_descendants",
-    "_collect_subtree_blocks",
     "_load_agent_soft",
     "_load_team_soft",
-    "_make_node_id",
     "_probe_hub_slots",
     "_probe_machines_status",
     "_resolve_hub_machine_for_wave",
     "_resolve_wave_fallback_agent",
-    "_sanitize_slug",
     "launch_runbook",
     "preview_runbook",
     "save_epic_as_runbook",

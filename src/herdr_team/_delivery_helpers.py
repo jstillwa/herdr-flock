@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
+from herdr_team.core.time import (
+    normalize_utc as _normalize_utc,
+)
+from herdr_team.core.time import (
+    utc_iso as _format_utc_iso,
+)
 from herdr_team.identity import HUMAN_SENTINEL, SERVICE_SENDERS, is_canonical_terminal
 from herdr_team.terminals import TerminalIndex
 
@@ -22,26 +28,46 @@ UNDELIVERABLE_EXITED_ERROR = "undeliverable: recipient exited"
 _ORIG_PREVIEW_MAX_CHARS = 300
 
 
-def _utc_now_dt() -> datetime:
-    return datetime.now(UTC)
-
-
-def _format_utc_iso(dt: datetime | None = None) -> str:
-    return (dt or _utc_now_dt()).isoformat()
-
-
-def _parse_iso_utc(ts: str) -> datetime:
-    parsed = datetime.fromisoformat(ts)
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
-
-
-def _normalize_utc(now_ts: datetime | None = None) -> datetime:
-    dt = now_ts if now_ts is not None else _utc_now_dt()
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
+def _build_ack_payload(
+    *,
+    status: str,
+    claim_token: str,
+    last_error: str | None = None,
+    recipient_addr: str | None = None,
+    local_machine: str = "local",
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    consume_attempt: bool = True,
+    next_retry_at: str | None = None,
+    bounced_to: str | None = None,
+    to_addr: str | None = None,
+    to_agent: str | None = None,
+    project: str | None = None,
+    for_hub_client: bool = False,
+) -> dict[str, Any]:
+    """Build canonical delivery-ack kwargs for HubStore or HubClient."""
+    payload: dict[str, Any] = {
+        "status": str(status),
+        "claim_token": str(claim_token),
+        "last_error": last_error,
+        "max_attempts": int(max_attempts),
+        "consume_attempt": bool(consume_attempt),
+        "next_retry_at": next_retry_at,
+    }
+    if for_hub_client:
+        payload["delivered_to"] = recipient_addr
+        if bounced_to is not None:
+            payload["bounced_to"] = bounced_to
+    else:
+        payload["recipient_addr"] = recipient_addr
+        payload["local_machine"] = str(local_machine)
+        payload["bounced_to"] = bounced_to
+    if to_addr is not None:
+        payload["to_addr"] = to_addr
+    if to_agent is not None:
+        payload["to_agent"] = to_agent
+    if project is not None:
+        payload["project"] = project
+    return payload
 
 
 def compute_retry_delay_sec(
@@ -287,22 +313,22 @@ def record_pending_ack(
     pending_map = getattr(store, "_pending_message_acks", None)
     if pending_map is None:
         return
-    entry = {
-        "status": status,
-        "claim_token": claim_token,
-        "last_error": last_error,
-        "recipient_addr": recipient_addr,
-        "local_machine": local_machine,
-        "max_attempts": max_attempts,
-        "consume_attempt": bool(consume_attempt),
-        "next_retry_at": next_retry_at,
-        "bounced_to": bounced_to,
-        "bounce_agent": bounce_agent,
-        "to_addr": to_addr,
-        "to_agent": to_agent,
-        "project": project,
-        "pending_target": pending_target,
-    }
+    entry = _build_ack_payload(
+        status=status,
+        claim_token=claim_token,
+        last_error=last_error,
+        recipient_addr=recipient_addr,
+        local_machine=local_machine,
+        max_attempts=max_attempts,
+        consume_attempt=consume_attempt,
+        next_retry_at=next_retry_at,
+        bounced_to=bounced_to,
+        to_addr=to_addr,
+        to_agent=to_agent,
+        project=project,
+    )
+    entry["bounce_agent"] = bounce_agent
+    entry["pending_target"] = pending_target
     lock = getattr(store, "_pending_acks_lock", None)
     if lock is not None:
         with lock:
@@ -331,23 +357,20 @@ def flush_pending_message_acks(
     failed: list[dict[str, Any]] = []
     errors: list[str] = []
     for msg_id, info in items:
-        ack_kwargs: dict[str, Any] = {
-            "status": str(info["status"]),
-            "claim_token": str(info["claim_token"]),
-            "last_error": info.get("last_error"),
-            "recipient_addr": info.get("recipient_addr"),
-            "local_machine": str(info.get("local_machine") or local_machine),
-            "max_attempts": int(info.get("max_attempts", DEFAULT_MAX_ATTEMPTS)),
-            "consume_attempt": bool(info.get("consume_attempt", True)),
-            "next_retry_at": info.get("next_retry_at"),
-            "bounced_to": info.get("bounced_to"),
-        }
-        if info.get("to_addr") is not None:
-            ack_kwargs["to_addr"] = info.get("to_addr")
-        if info.get("to_agent") is not None:
-            ack_kwargs["to_agent"] = info.get("to_agent")
-        if info.get("project") is not None:
-            ack_kwargs["project"] = info.get("project")
+        ack_kwargs = _build_ack_payload(
+            status=str(info["status"]),
+            claim_token=str(info["claim_token"]),
+            last_error=info.get("last_error"),
+            recipient_addr=info.get("recipient_addr"),
+            local_machine=str(info.get("local_machine") or local_machine),
+            max_attempts=int(info.get("max_attempts", DEFAULT_MAX_ATTEMPTS)),
+            consume_attempt=bool(info.get("consume_attempt", True)),
+            next_retry_at=info.get("next_retry_at"),
+            bounced_to=info.get("bounced_to"),
+            to_addr=info.get("to_addr"),
+            to_agent=info.get("to_agent"),
+            project=info.get("project"),
+        )
         try:
             code, payload = store.ack_message_delivery(msg_id, **ack_kwargs)
         except Exception as exc:
@@ -400,23 +423,20 @@ def ack_delivery_with_retry(
     """Acknowledge a claimed delivery, retrying only the ack on failure."""
     last_exc: Exception | None = None
     attempts = max(1, int(ack_retries))
-    ack_kwargs: dict[str, Any] = {
-        "status": status,
-        "claim_token": claim_token,
-        "last_error": last_error,
-        "recipient_addr": recipient_addr,
-        "local_machine": local_machine,
-        "max_attempts": max_attempts,
-        "consume_attempt": consume_attempt,
-        "next_retry_at": next_retry_at,
-        "bounced_to": bounced_to,
-    }
-    if to_addr is not None:
-        ack_kwargs["to_addr"] = to_addr
-    if to_agent is not None:
-        ack_kwargs["to_agent"] = to_agent
-    if project is not None:
-        ack_kwargs["project"] = project
+    ack_kwargs = _build_ack_payload(
+        status=status,
+        claim_token=claim_token,
+        last_error=last_error,
+        recipient_addr=recipient_addr,
+        local_machine=local_machine,
+        max_attempts=max_attempts,
+        consume_attempt=consume_attempt,
+        next_retry_at=next_retry_at,
+        bounced_to=bounced_to,
+        to_addr=to_addr,
+        to_agent=to_agent,
+        project=project,
+    )
     for _ in range(attempts):
         try:
             code, payload = store.ack_message_delivery(msg_id, **ack_kwargs)
@@ -631,23 +651,20 @@ class HubClientStoreAdapter:
         bounced_to: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         del local_machine
-        kwargs: dict[str, Any] = {
-            "status": status,
-            "claim_token": claim_token,
-            "delivered_to": recipient_addr,
-            "last_error": last_error,
-            "max_attempts": max_attempts,
-            "consume_attempt": consume_attempt,
-            "next_retry_at": next_retry_at,
-        }
-        if to_addr is not None:
-            kwargs["to_addr"] = to_addr
-        if to_agent is not None:
-            kwargs["to_agent"] = to_agent
-        if project is not None:
-            kwargs["project"] = project
-        if bounced_to is not None:
-            kwargs["bounced_to"] = bounced_to
+        kwargs = _build_ack_payload(
+            status=status,
+            claim_token=claim_token,
+            last_error=last_error,
+            recipient_addr=recipient_addr,
+            max_attempts=max_attempts,
+            consume_attempt=consume_attempt,
+            next_retry_at=next_retry_at,
+            bounced_to=bounced_to,
+            to_addr=to_addr,
+            to_agent=to_agent,
+            project=project,
+            for_hub_client=True,
+        )
         try:
             updated = self.hub_client.ack_message(msg_id, **kwargs)
             if isinstance(updated, dict) and updated.get("id"):

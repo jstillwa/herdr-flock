@@ -100,6 +100,14 @@ class HubTransport:
         except ValueError as exc:
             raise HubError(resp.status_code, f"Invalid JSON response: {exc}") from exc
 
+    @classmethod
+    def handle_response(cls, resp: httpx.Response) -> Any:
+        if resp.status_code >= 400:
+            cls.raise_for_error(resp)
+        if resp.status_code == 204 or not resp.content:
+            return None
+        return cls.decode_json(resp)
+
     def request(
         self,
         method: str,
@@ -109,11 +117,7 @@ class HubTransport:
         json_body: dict[str, Any] | None = None,
     ) -> Any:
         resp = self.send(method, path, params=params, json_body=json_body)
-        if resp.status_code >= 400:
-            self.raise_for_error(resp)
-        if resp.status_code == 204 or not resp.content:
-            return None
-        return self.decode_json(resp)
+        return self.handle_response(resp)
 
 
 class HubResource:

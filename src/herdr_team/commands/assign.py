@@ -286,6 +286,19 @@ def assign_task(
     )
 
 
+def _format_assign_result(r: dict[str, Any]) -> str:
+    prefix = f"Assigned {r['bead_id']} to {r['agent']} ({r['terminal']})"
+    if r.get("error") and r.get("queued"):
+        return f"{prefix} [queued: {r['delivery_error']}]"
+    if r.get("error"):
+        return f"{prefix} [error: {r['detail']}]"
+    if r.get("queued"):
+        return f"{prefix} [queued]"
+    if r.get("spawned"):
+        return f"{prefix} [spawned]"
+    return prefix
+
+
 def _cmd_assign(args: argparse.Namespace, ctx: CliContext) -> int:
     as_json = bool(getattr(args, "json", False))
     with open_hub_client(ctx.cfg, ctx.hub_client) as eff_hub, open_bd_client(ctx.cfg, ctx.bd_client) as eff_bd:
@@ -306,22 +319,7 @@ def _cmd_assign(args: argparse.Namespace, ctx: CliContext) -> int:
             cmd_runner=ctx.cmd_runner,
             agents_dirs=ctx.agent_dirs,
         )
-        _print_output(
-            res,
-            as_json,
-            lambda r: (
-                f"Assigned {r['bead_id']} to {r['agent']} ({r['terminal']})"
-                + (
-                    f" [queued: {r['delivery_error']}]"
-                    if r.get("error") and r.get("queued")
-                    else (
-                        f" [error: {r['detail']}]"
-                        if r.get("error")
-                        else (" [queued]" if r.get("queued") else (" [spawned]" if r.get("spawned") else ""))
-                    )
-                )
-            ),
-        )
+        _print_output(res, as_json, _format_assign_result)
         return 1 if res.get("error") else 0
 
 
