@@ -63,6 +63,7 @@ class _RecordingBdClient:
         self.labels_added: list[tuple[str, str]] = []
         self.labels_removed: list[tuple[str, str]] = []
         self.released: list[str] = []
+        self.release_calls: list[tuple[str, str | None, bool]] = []
         self.closed: list[tuple[str, str | None]] = []
         self.updated: list[tuple[str, dict[str, Any]]] = []
         self._seq = 0
@@ -122,9 +123,15 @@ class _RecordingBdClient:
             lbls = [x for x in (self.issues[issue_id].get("labels") or []) if x != label]
             self.issues[issue_id]["labels"] = lbls
 
-    def release_issue(self, issue_id: str, force: bool = False) -> None:
-        del force
+    def release_issue(
+        self,
+        issue_id: str,
+        *,
+        expected_assignee: str | None = None,
+        force: bool = False,
+    ) -> None:
         self.released.append(issue_id)
+        self.release_calls.append((issue_id, expected_assignee, force))
 
     def update_issue(self, issue_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         self.updated.append((issue_id, dict(patch)))

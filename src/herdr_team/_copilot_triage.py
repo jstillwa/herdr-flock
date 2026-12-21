@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any
 
 from herdr_team.chains import dispatch_target_with_bead
+from herdr_team.core.errors import _Conflict
 from herdr_team.core.time import _parse_iso, _utc_iso
 from herdr_team.herdr import hc_read
 from herdr_team.identity import (
@@ -466,6 +467,50 @@ def escalate_overdue_triage_proposals(
     return escalated
 
 
+def _assert_triage_bead_owner(
+    store: Any,
+    *,
+    bead_id: str,
+    expected_run_id: str,
+) -> None:
+    if not bead_id:
+        return
+    get_lease = getattr(store, "get_bead_lease", None)
+    if callable(get_lease):
+        lease = get_lease(bead_id)
+        if isinstance(lease, Mapping) and str(lease.get("status") or "") == "active":
+            lease_run_id = str(lease.get("run_id") or "").strip()
+            if lease_run_id != expected_run_id:
+                raise _Conflict(f"bead_lease_owned_by_other_run: {bead_id} held by run {lease_run_id or 'unknown'}")
+    list_runs = getattr(store, "list_runs", None)
+    if callable(list_runs):
+        for run in list_runs(bead_id=bead_id, limit=50) or ():
+            if not isinstance(run, Mapping):
+                continue
+            r_status = str(run.get("status") or "").strip()
+            r_id = str(run.get("id") or "").strip()
+            if r_status in ("starting", "running") and r_id and r_id != expected_run_id:
+                raise _Conflict(f"bead_has_active_run: {bead_id} owned by run {r_id}")
+
+
+def _release_owned_bead_lease(
+    store: Any,
+    *,
+    bead_id: str,
+    expected_run_id: str,
+    reason: str,
+) -> None:
+    if not bead_id:
+        return
+    _assert_triage_bead_owner(store, bead_id=bead_id, expected_run_id=expected_run_id)
+    if not callable(getattr(store, "release_bead_lease", None)):
+        return
+    released = store.release_bead_lease(bead_id, run_id=expected_run_id, reason=reason)
+    if released is None:
+        # Re-verify so a concurrent acquire between owner check and release fails closed.
+        _assert_triage_bead_owner(store, bead_id=bead_id, expected_run_id=expected_run_id)
+
+
 def execute_triage_action(
     store: Any,
     existing: Mapping[str, Any],
@@ -484,10 +529,15 @@ def execute_triage_action(
 ) -> dict[str, Any]:
     """Execute an approved retry, reassign, or split triage action."""
     exec_res: dict[str, Any] = {"action": eff_action}
+    expected_run_id = str(payload.get("run_id") or existing.get("run_id") or "").strip()
     if eff_action == "retry":
         retry_agent = str(payload.get("agent") or existing.get("agent") or "coder").strip()
-        if bead_id and callable(getattr(store, "release_bead_lease", None)):
-            store.release_bead_lease(bead_id, reason="triage:retry")
+        _release_owned_bead_lease(
+            store,
+            bead_id=bead_id,
+            expected_run_id=expected_run_id,
+            reason="triage:retry",
+        )
         dispatch_spec = {
             "target_mode": "temp",
             "agent": retry_agent,
@@ -518,11 +568,19 @@ def execute_triage_action(
 
     if eff_action == "reassign":
         old_agent = str(payload.get("agent") or existing.get("agent") or "").strip()
-        if bead_id and callable(getattr(store, "release_bead_lease", None)):
-            store.release_bead_lease(bead_id, reason=f"triage:reassign:{eff_target_agent}")
+        _release_owned_bead_lease(
+            store,
+            bead_id=bead_id,
+            expected_run_id=expected_run_id,
+            reason=f"triage:reassign:{eff_target_agent}",
+        )
         if bead_id and bd_client is not None:
             if callable(getattr(bd_client, "release_issue", None)):
-                bd_client.release_issue(bead_id, force=True)
+                bd_client.release_issue(
+                    bead_id,
+                    expected_assignee=old_agent or None,
+                    force=False,
+                )
             if callable(getattr(bd_client, "remove_label", None)):
                 for lbl in ("stage:failed", "failed", *([f"agent:{old_agent}"] if old_agent else [])):
                     try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import logging
 import os
@@ -475,7 +476,6 @@ def _scan_repo_docs_for_rewrites(
     no_llm: bool = False,
 ) -> list[dict[str, Any]]:
     rewrites: list[dict[str, Any]] = []
-    doc_idx = 0
     for rc in repo_contexts:
         repo_str = str(rc["repo"])
         for doc in rc.get("docs") or ():
@@ -542,10 +542,11 @@ def _scan_repo_docs_for_rewrites(
             if proposed_md == original_md:
                 continue
 
-            doc_idx += 1
+            doc_key_bytes = f"{repo_str}\0{rel_path}\0{original_md}\0{proposed_md}".encode()
+            doc_digest = hashlib.sha256(doc_key_bytes).hexdigest()[:12]
             rewrites.append(
                 {
-                    "id": f"doc-{doc_idx}",
+                    "id": f"doc-{doc_digest}",
                     "repo": repo_str,
                     "path": rel_path,
                     "status": "pending",

@@ -368,10 +368,10 @@ def apply_knowledge_rewrite(
 def detect_contradiction(old_text: str | None, new_text: str) -> tuple[bool, list[str], list[str]]:
     """Return `(is_contradiction, removed_or_modified_lines, added_lines)`."""
     if old_text is None:
-        added = [ln.strip() for ln in new_text.splitlines() if ln.strip()]
+        added = [ln for ln in new_text.replace("\r\n", "\n").splitlines() if ln.strip()]
         return False, [], added
-    old_lines = [ln.strip() for ln in old_text.splitlines() if ln.strip()]
-    new_lines = [ln.strip() for ln in new_text.splitlines() if ln.strip()]
+    old_lines = [ln.rstrip("\r") for ln in old_text.replace("\r\n", "\n").splitlines()]
+    new_lines = [ln.rstrip("\r") for ln in new_text.replace("\r\n", "\n").splitlines()]
     matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
     removed_or_modified: list[str] = []
     added: list[str] = []

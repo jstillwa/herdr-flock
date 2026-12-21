@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -31,6 +32,31 @@ from herdr_team.identity import (
     is_canonical_machine,
     resolve_observer_machine_route,
 )
+
+
+def _content_sha256(text: str | None) -> str:
+    if text is None:
+        return ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _check_base_doc_cas(
+    *,
+    path: str,
+    expected_base_sha256: str | None,
+    expected_is_new_doc: bool,
+    current_doc: str | None,
+    is_contradiction: bool,
+) -> str | None:
+    if expected_base_sha256 is None:
+        if is_contradiction:
+            return f"doc_modified_since_proposal: {path}"
+        return None
+    actual_is_new = current_doc is None
+    actual_sha = _content_sha256(current_doc)
+    if actual_is_new != expected_is_new_doc or actual_sha != expected_base_sha256:
+        return f"doc_modified_since_proposal: {path}"
+    return None
 
 
 def _build_diff_preview(path: str, old_text: str | None, new_text: str) -> str:
@@ -87,6 +113,7 @@ def _prepare_write_plan(
     return {
         "target_path": target_path,
         "old_doc": old_doc,
+        "base_sha256": _content_sha256(old_doc),
         "new_doc": new_doc,
         "is_new_doc": old_doc is None,
         "is_contradiction": is_contradiction,
@@ -117,6 +144,7 @@ def _record_held_proposal(
     removed_lines: list[str],
     added_lines: list[str],
     is_new_doc: bool,
+    base_sha256: str | None,
     diff_preview: str,
     hub_client: Any,
     bd_client: Any,
@@ -149,6 +177,7 @@ def _record_held_proposal(
         "removed_lines": list(removed_lines),
         "added_lines": list(added_lines),
         "is_new_doc": bool(is_new_doc),
+        "base_sha256": base_sha256,
         "diff_preview": diff_preview,
     }
     proposal: dict[str, Any] | None = None
@@ -196,6 +225,44 @@ def _record_held_proposal(
     return out
 
 
+def _hold_repo_unavailable(
+    *,
+    bead_id: str,
+    spec: dict[str, Any],
+    repo: str,
+    raw_machine: str,
+    run_id: str,
+    agent_name: str,
+    project: str,
+    hold_detail: str,
+    current_branch: str,
+    expected_branch: str,
+    hub_client: Any,
+    bd_client: Any,
+) -> dict[str, Any]:
+    return _record_held_proposal(
+        bead_id=bead_id,
+        spec=spec,
+        repo=repo,
+        raw_machine=raw_machine,
+        run_id=run_id,
+        agent_name=agent_name,
+        project=project,
+        hold_reason="repo_unavailable",
+        hold_detail=hold_detail,
+        current_branch=current_branch,
+        expected_branch=expected_branch,
+        is_contradiction=False,
+        removed_lines=[],
+        added_lines=[],
+        is_new_doc=True,
+        base_sha256=None,
+        diff_preview=spec["markdown"],
+        hub_client=hub_client,
+        bd_client=bd_client,
+    )
+
+
 def process_repo_knowledge_at_complete(
     *,
     spec: dict[str, Any],
@@ -218,7 +285,7 @@ def process_repo_knowledge_at_complete(
     expected_branch = resolve_repo_main_branch(repo, cfg=cfg, hub_client=hub_client) if repo else "main"
 
     if route_err or not repo:
-        return _record_held_proposal(
+        return _hold_repo_unavailable(
             bead_id=bead_id,
             spec=spec,
             repo=repo,
@@ -226,15 +293,9 @@ def process_repo_knowledge_at_complete(
             run_id=run_id,
             agent_name=agent_name,
             project=project,
-            hold_reason="repo_unavailable",
             hold_detail=route_err or "Repository path unavailable.",
             current_branch="",
             expected_branch=expected_branch,
-            is_contradiction=False,
-            removed_lines=[],
-            added_lines=[],
-            is_new_doc=True,
-            diff_preview=spec["markdown"],
             hub_client=hub_client,
             bd_client=bd_client,
         )
@@ -246,7 +307,7 @@ def process_repo_knowledge_at_complete(
         runner=cmd_runner,
     )
     if readiness["reason"] == "repo_unavailable":
-        return _record_held_proposal(
+        return _hold_repo_unavailable(
             bead_id=bead_id,
             spec=spec,
             repo=repo,
@@ -254,15 +315,9 @@ def process_repo_knowledge_at_complete(
             run_id=run_id,
             agent_name=agent_name,
             project=project,
-            hold_reason="repo_unavailable",
             hold_detail=readiness["detail"],
             current_branch=readiness.get("current_branch") or "",
             expected_branch=expected_branch,
-            is_contradiction=False,
-            removed_lines=[],
-            added_lines=[],
-            is_new_doc=True,
-            diff_preview=spec["markdown"],
             hub_client=hub_client,
             bd_client=bd_client,
         )
@@ -297,6 +352,7 @@ def process_repo_knowledge_at_complete(
             removed_lines=plan["removed_lines"],
             added_lines=plan["added_lines"],
             is_new_doc=plan["is_new_doc"],
+            base_sha256=plan["base_sha256"],
             diff_preview=plan["diff_preview"],
             hub_client=hub_client,
             bd_client=bd_client,
@@ -319,6 +375,7 @@ def process_repo_knowledge_at_complete(
             removed_lines=plan["removed_lines"],
             added_lines=plan["added_lines"],
             is_new_doc=plan["is_new_doc"],
+            base_sha256=plan["base_sha256"],
             diff_preview=plan["diff_preview"],
             hub_client=hub_client,
             bd_client=bd_client,
@@ -401,12 +458,28 @@ def preflight_held_repo_knowledge_proposal(
     if not spec["markdown"]:
         return False, {"error": "Held repo knowledge proposal has empty markdown body."}
 
+    raw_base_sha = payload.get("base_sha256")
+    expected_base_sha = str(raw_base_sha) if isinstance(raw_base_sha, str) else None
+    expected_is_new = bool(payload.get("is_new_doc", expected_base_sha == ""))
+    plan = _prepare_write_plan(repo=repo, spec=spec, machine=hc_on, runner=cmd_runner)
+    cas_err = _check_base_doc_cas(
+        path=clean_path,
+        expected_base_sha256=expected_base_sha,
+        expected_is_new_doc=expected_is_new,
+        current_doc=plan["old_doc"],
+        is_contradiction=plan["is_contradiction"],
+    )
+    if cas_err is not None:
+        return False, {"error": cas_err, "reason": "doc_modified_since_proposal"}
+
     return True, {
         "repo": repo,
         "hc_on": hc_on,
         "expected_branch": expected_branch,
         "branch": readiness["current_branch"],
         "spec": spec,
+        "base_sha256": expected_base_sha,
+        "is_new_doc": expected_is_new,
     }
 
 
@@ -421,7 +494,24 @@ def execute_held_repo_knowledge_apply(
     hc_on = prepared["hc_on"]
     spec = dict(prepared["spec"])
     bead_id = str(proposal.get("bead_id") or "").strip() or "unknown"
+    payload = dict(proposal.get("payload") or {})
+    if "base_sha256" in prepared:
+        expected_base_sha = prepared["base_sha256"]
+        expected_is_new = bool(prepared.get("is_new_doc", expected_base_sha == ""))
+    else:
+        raw_base_sha = payload.get("base_sha256")
+        expected_base_sha = str(raw_base_sha) if isinstance(raw_base_sha, str) else None
+        expected_is_new = bool(payload.get("is_new_doc", expected_base_sha == ""))
     plan = _prepare_write_plan(repo=repo, spec=spec, machine=hc_on, runner=cmd_runner)
+    cas_err = _check_base_doc_cas(
+        path=spec["path"],
+        expected_base_sha256=expected_base_sha,
+        expected_is_new_doc=expected_is_new,
+        current_doc=plan["old_doc"],
+        is_contradiction=plan["is_contradiction"],
+    )
+    if cas_err is not None:
+        raise ValueError(cas_err)
     if plan["unchanged"]:
         return {
             "action": "apply_repo_knowledge",

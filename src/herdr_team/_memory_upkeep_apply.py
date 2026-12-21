@@ -18,7 +18,7 @@ from herdr_team._repo_knowledge_git import (
 from herdr_team._repo_knowledge_md import update_project_agents_index
 from herdr_team._worktree_probe import GIT_STATUS_PORCELAIN_ALL
 from herdr_team.agents import validate_agent_slug
-from herdr_team.core.errors import _BadRequest
+from herdr_team.core.errors import _BadRequest, _Conflict
 from herdr_team.core.time import _utc_iso
 
 logger = logging.getLogger(__name__)
@@ -263,6 +263,85 @@ def _apply_doc_rewrite(
     return {"path": rel_path, "repo": str(repo_dir), "commit": committed_sha}
 
 
+def _apply_role_upkeep_item(
+    store: Any,
+    proposal_id: str,
+    *,
+    clean_key: str,
+    entry: Mapping[str, Any],
+    proj: str,
+    allowed_repos: Sequence[str],
+    integration_branch: str,
+    decision_note: str,
+    now_iso: str,
+    claim_payload: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    agent = validate_agent_slug(clean_key)
+    expected_orig = str(entry.get("original_md") or "")
+    proposed_md = str(entry.get("proposed_md") or "")
+    promo_results: list[dict[str, Any]] = []
+    try:
+        cur_state = store.get_agent_state(agent, scope="global")
+        cur_md = str((cur_state or {}).get("memory_md") or "")
+        if cur_md != expected_orig:
+            raise _Conflict(f"role_memory_modified_since_proposal: {agent}")
+
+        # Run project promotions BEFORE stripping/overwriting role memory so held rules are never lost.
+        promo_results = [
+            promote_project_knowledge(
+                promo,
+                store=store,
+                project=proj,
+                integration_branch=integration_branch,
+                allowed_repos=allowed_repos,
+            )
+            for promo in (entry.get("project_promotions") or ())
+            if isinstance(promo, Mapping)
+        ]
+        held_promos = [p for p in promo_results if str(p.get("status") or "") not in ("committed", "unchanged")]
+        if held_promos:
+            held_reason = "; ".join(
+                f"{p.get('target_path') or '?'}: {p.get('reason') or p.get('status') or 'held'}" for p in held_promos
+            )
+            fin = store.finish_memory_upkeep_item(
+                proposal_id,
+                item_type="role",
+                key=clean_key,
+                item_status="held",
+                updates={"promotion_results": promo_results, "error": f"promotion_held: {held_reason}"},
+                decision_note=decision_note,
+            )
+            return "ok", fin or claim_payload
+
+        store.upsert_agent_state(
+            agent,
+            scope="global",
+            memory_md=proposed_md,
+            expected_memory_md=expected_orig,
+        )
+    except Exception as exc:
+        logger.warning("Failed to apply role memory upkeep for %s: %s", agent, exc)
+        fin = store.finish_memory_upkeep_item(
+            proposal_id,
+            item_type="role",
+            key=clean_key,
+            item_status="failed",
+            updates={"promotion_results": promo_results, "error": str(exc)},
+            decision_note=decision_note,
+        )
+        return "failed", {"detail": str(exc), **(fin or {})}
+
+    fin = store.finish_memory_upkeep_item(
+        proposal_id,
+        item_type="role",
+        key=clean_key,
+        item_status="applied",
+        updates={"applied_at": now_iso, "promotion_results": promo_results, "error": ""},
+        decision_note=decision_note,
+    )
+    return "ok", fin or claim_payload
+
+
 def apply_memory_upkeep_item(
     store: Any,
     proposal_id: str,
@@ -306,42 +385,18 @@ def apply_memory_upkeep_item(
     now_iso = _utc_iso()
 
     if clean_type == "role":
-        agent = validate_agent_slug(clean_key)
-        proposed_md = str(entry.get("proposed_md") or "")
-        try:
-            store.upsert_agent_state(agent, scope="global", memory_md=proposed_md)
-            promo_results = [
-                promote_project_knowledge(
-                    promo,
-                    store=store,
-                    project=proj,
-                    integration_branch=integration_branch,
-                    allowed_repos=allowed_repos,
-                )
-                for promo in (entry.get("project_promotions") or ())
-                if isinstance(promo, Mapping)
-            ]
-        except Exception as exc:
-            logger.warning("Failed to apply role memory upkeep for %s: %s", agent, exc)
-            fin = store.finish_memory_upkeep_item(
-                proposal_id,
-                item_type="role",
-                key=clean_key,
-                item_status="failed",
-                updates={"error": str(exc)},
-                decision_note=decision_note,
-            )
-            return "failed", {"detail": str(exc), **(fin or {})}
-
-        fin = store.finish_memory_upkeep_item(
+        return _apply_role_upkeep_item(
+            store,
             proposal_id,
-            item_type="role",
-            key=clean_key,
-            item_status="applied",
-            updates={"applied_at": now_iso, "promotion_results": promo_results, "error": ""},
+            clean_key=clean_key,
+            entry=entry,
+            proj=proj,
+            allowed_repos=allowed_repos,
+            integration_branch=integration_branch,
             decision_note=decision_note,
+            now_iso=now_iso,
+            claim_payload=claim_payload,
         )
-        return "ok", fin or claim_payload
 
     try:
         doc_res = _apply_doc_rewrite(

@@ -62,12 +62,27 @@ def _find_pending_proposal_conn(
             "SELECT * FROM copilot_proposals WHERE kind = ? AND bead_id = ? AND title = ? AND status = 'pending' LIMIT 1",
             (clean_kind, clean_bead, clean_title),
         ).fetchone()
-    if clean_kind == "memory_upkeep":
-        return conn.execute(
-            "SELECT * FROM copilot_proposals WHERE kind = 'memory_upkeep' AND project = ? AND status = 'pending' LIMIT 1",
-            (clean_proj,),
-        ).fetchone()
     return None
+
+
+def _supersede_pending_memory_upkeep_conn(
+    conn: sqlite3.Connection,
+    *,
+    clean_proj: str,
+    new_pid: str,
+    now: str,
+) -> None:
+    conn.execute(
+        """
+        UPDATE copilot_proposals
+        SET status = 'dismissed',
+            decision_note = ?,
+            decided_at = ?,
+            updated_at = ?
+        WHERE kind = 'memory_upkeep' AND project = ? AND status = 'pending'
+        """,
+        (f"superseded by {new_pid}", now, now, clean_proj),
+    )
 
 
 class CopilotRepo:
@@ -285,6 +300,8 @@ class CopilotRepo:
                 )
             else:
                 pid = f"cop-{secrets.token_hex(6)}"
+                if clean_kind == "memory_upkeep":
+                    _supersede_pending_memory_upkeep_conn(conn, clean_proj=clean_proj, new_pid=pid, now=now)
                 conn.execute(
                     """
                     INSERT INTO copilot_proposals (
@@ -620,7 +637,7 @@ class CopilotRepo:
                 return "item_not_found", {"proposal": self._row_to_copilot_proposal(row)}
 
             item = dict(entries[target_idx])
-            if str(item.get("status") or "pending") != "pending":
+            if str(item.get("status") or "pending") not in ("pending", "held"):
                 conn.execute("ROLLBACK")
                 return "item_not_pending", {
                     "proposal": self._row_to_copilot_proposal(row),
@@ -638,7 +655,7 @@ class CopilotRepo:
             all_items = [
                 x for x in [*(payload.get("roles") or ()), *(payload.get("doc_rewrites") or ())] if isinstance(x, dict)
             ]
-            remaining = [x for x in all_items if str(x.get("status") or "pending") in ("pending", "applying")]
+            remaining = [x for x in all_items if str(x.get("status") or "pending") in ("pending", "applying", "held")]
             new_prop_status = "pending"
             decided_at = row["decided_at"]
             if action == "skip" and not remaining:
@@ -696,7 +713,7 @@ class CopilotRepo:
             all_items = [
                 x for x in [*(payload.get("roles") or ()), *(payload.get("doc_rewrites") or ())] if isinstance(x, dict)
             ]
-            remaining = [x for x in all_items if str(x.get("status") or "pending") in ("pending", "applying")]
+            remaining = [x for x in all_items if str(x.get("status") or "pending") in ("pending", "applying", "held")]
             new_prop_status = str(row["status"])
             decided_at = row["decided_at"]
             if not remaining and new_prop_status == "pending":
