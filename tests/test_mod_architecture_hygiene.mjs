@@ -7,6 +7,7 @@ import path from "node:path";
 import { REPO_ROOT } from "./_mod_test_helpers.mjs";
 
 const TEAM_MOD_ROOT = path.join(REPO_ROOT, "herdr", "mods", "team");
+const REMOTE_FILES_MOD_ROOT = path.join(REPO_ROOT, "herdr", "mods", "remote-files");
 const STAGE_LABELS_PY = path.join(REPO_ROOT, "src", "herdr_team", "core", "stage_labels.py");
 
 function walkJs(dir) {
@@ -192,4 +193,325 @@ test("team mod registries are single-definition and match Python stage_labels.py
     2,
     "client_actions_studio.js must route mirror writes strictly through _upsertAndMirror and recordMirrorInSyncManifest",
   );
+});
+
+const REGEX_PREV_KEYWORDS = new Set([
+  "return", "throw", "case", "in", "of", "typeof", "void", "delete", "await", "yield", "new", "else", "do",
+]);
+
+function scanJsCode(source, { maskStrings = false } = {}) {
+  const out = [];
+  const tplBraceStack = [];
+  let i = 0;
+  let prevChar = "";
+  let prevWord = "";
+  const canStartRegex = () =>
+    !prevChar || "([{,;:?=!&|^~+-*%<>".includes(prevChar) || REGEX_PREV_KEYWORDS.has(prevWord);
+
+  const readTemplateChunk = () => {
+    while (i < source.length) {
+      const ch = source[i];
+      if (ch === "\\") {
+        out.push(maskStrings ? "  " : source.slice(i, i + 2));
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        out.push("`");
+        i += 1;
+        prevChar = "`";
+        prevWord = "";
+        return;
+      }
+      if (ch === "$" && source[i + 1] === "{") {
+        out.push("${");
+        tplBraceStack.push(0);
+        i += 2;
+        prevChar = "{";
+        prevWord = "";
+        return;
+      }
+      out.push(ch === "\n" ? "\n" : (maskStrings ? " " : ch));
+      i += 1;
+    }
+  };
+
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === "/" && next === "/") {
+      while (i < source.length && source[i] !== "\n") {
+        out.push(" ");
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out.push("  ");
+      i += 2;
+      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) {
+        out.push(source[i] === "\n" ? "\n" : " ");
+        i += 1;
+      }
+      if (i < source.length) {
+        out.push("  ");
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      out.push(q);
+      i += 1;
+      while (i < source.length) {
+        const sc = source[i];
+        if (sc === "\\") {
+          out.push(maskStrings ? "  " : source.slice(i, i + 2));
+          i += 2;
+          continue;
+        }
+        if (sc === q) {
+          out.push(q);
+          i += 1;
+          break;
+        }
+        out.push(sc === "\n" ? "\n" : (maskStrings ? " " : sc));
+        i += 1;
+      }
+      prevChar = q;
+      prevWord = "";
+      continue;
+    }
+    if (ch === "`") {
+      out.push("`");
+      i += 1;
+      readTemplateChunk();
+      continue;
+    }
+    if (ch === "/" && canStartRegex()) {
+      out.push(maskStrings ? " " : ch);
+      i += 1;
+      let inClass = false;
+      while (i < source.length) {
+        const rc = source[i];
+        if (rc === "\\") {
+          out.push(maskStrings ? "  " : source.slice(i, i + 2));
+          i += 2;
+          continue;
+        }
+        if (rc === "[") inClass = true;
+        else if (rc === "]") inClass = false;
+        else if (rc === "/" && !inClass) {
+          out.push(maskStrings ? " " : rc);
+          i += 1;
+          while (i < source.length && /[A-Za-z]/.test(source[i])) {
+            out.push(maskStrings ? " " : source[i]);
+            i += 1;
+          }
+          break;
+        }
+        out.push(rc === "\n" ? "\n" : (maskStrings ? " " : rc));
+        i += 1;
+      }
+      prevChar = ")";
+      prevWord = "";
+      continue;
+    }
+    if (tplBraceStack.length > 0) {
+      if (ch === "{") {
+        tplBraceStack[tplBraceStack.length - 1] += 1;
+      } else if (ch === "}") {
+        if (tplBraceStack[tplBraceStack.length - 1] === 0) {
+          tplBraceStack.pop();
+          out.push("}");
+          i += 1;
+          readTemplateChunk();
+          continue;
+        }
+        tplBraceStack[tplBraceStack.length - 1] -= 1;
+      }
+    }
+    out.push(ch);
+    if (!/\s/.test(ch)) {
+      if (/[A-Za-z0-9_$]/.test(ch)) {
+        const start = i;
+        while (i + 1 < source.length && /[A-Za-z0-9_$]/.test(source[i + 1])) {
+          i += 1;
+          out.push(source[i]);
+        }
+        prevWord = source.slice(start, i + 1);
+        prevChar = source[i];
+      } else {
+        prevChar = ch;
+        prevWord = "";
+      }
+    }
+    i += 1;
+  }
+  return out.join("");
+}
+
+function findUnusedNamedImports(source) {
+  const noComments = scanJsCode(source, { maskStrings: false });
+  const importRe = /\bimport\s+(?:[A-Za-z$_][A-Za-z0-9$_]*\s*,\s*)?\{([^}]*)\}\s+from\s+["'][^"']+["'];?/g;
+  const imports = [];
+  let masked = "";
+  let cursor = 0;
+  let m;
+  while ((m = importRe.exec(noComments)) !== null) {
+    masked += noComments.slice(cursor, m.index);
+    masked += " ".repeat(m[0].length);
+    cursor = m.index + m[0].length;
+    for (const part of m[1].split(",")) {
+      const cleaned = part.trim();
+      if (!cleaned) continue;
+      const asParts = cleaned.split(/\s+as\s+/);
+      const localName = (asParts[1] || asParts[0]).trim();
+      if (/^[A-Za-z$_][A-Za-z0-9$_]*$/.test(localName)) {
+        imports.push(localName);
+      }
+    }
+  }
+  masked += noComments.slice(cursor);
+  const bodyCode = scanJsCode(masked, { maskStrings: true });
+  return imports.filter((name) => !new RegExp(`\\b${name}\\b`).test(bodyCode));
+}
+
+function findIdenticalTernaryArms(source) {
+  const rawNoComments = scanJsCode(source, { maskStrings: false });
+  const code = scanJsCode(source, { maskStrings: true });
+  const hits = [];
+  const normalizeExpr = (expr) => expr.replace(/\s+/g, " ").trim();
+  const readArm = (startIdx, stopOnColon) => {
+    let paren = 0;
+    let bracket = 0;
+    let brace = 0;
+    let idx = startIdx;
+    while (idx < code.length) {
+      const ch = code[idx];
+      if (ch === "(") paren += 1;
+      else if (ch === ")") {
+        if (paren === 0) break;
+        paren -= 1;
+      } else if (ch === "[") bracket += 1;
+      else if (ch === "]") {
+        if (bracket === 0) break;
+        bracket -= 1;
+      } else if (ch === "{") brace += 1;
+      else if (ch === "}") {
+        if (brace === 0) break;
+        brace -= 1;
+      } else if (paren === 0 && bracket === 0 && brace === 0) {
+        if (stopOnColon && ch === ":") break;
+        if (stopOnColon && ch === "?" && code[idx + 1] !== "." && code[idx + 1] !== "?") {
+          return { nested: true, endIdx: idx };
+        }
+        if (!stopOnColon && (ch === "," || ch === ";" || ch === ":" || ch === ")" || ch === "]" || ch === "}")) {
+          break;
+        }
+        if (!stopOnColon && ch === "?" && code[idx + 1] !== "." && code[idx + 1] !== "?") {
+          return { nested: true, endIdx: idx };
+        }
+      }
+      idx += 1;
+    }
+    return { nested: false, endIdx: idx, text: rawNoComments.slice(startIdx, idx) };
+  };
+
+  for (let i = 0; i < code.length; i += 1) {
+    if (code[i] !== "?") continue;
+    if (code[i - 1] === "?" || code[i + 1] === "?" || code[i + 1] === ".") continue;
+    const trueArm = readArm(i + 1, true);
+    if (trueArm.nested || code[trueArm.endIdx] !== ":") continue;
+    const falseArm = readArm(trueArm.endIdx + 1, false);
+    if (falseArm.nested) continue;
+    const tNorm = normalizeExpr(trueArm.text);
+    const fNorm = normalizeExpr(falseArm.text);
+    if (tNorm && tNorm === fNorm) {
+      const line = code.slice(0, i).split("\n").length;
+      hits.push({ line, expr: tNorm });
+    }
+  }
+  return hits;
+}
+
+test("team and remote-files mods have no removed legacy APIs, unused named imports, or identical ternary arms (F-016, F-017, F-080, F-081)", () => {
+  const roots = [TEAM_MOD_ROOT, REMOTE_FILES_MOD_ROOT];
+  const deadApiHits = [];
+  const unusedImportHits = [];
+  const identicalTernaryHits = [];
+
+  for (const root of roots) {
+    for (const file of walkJs(root)) {
+      const rel = path.relative(REPO_ROOT, file).split(path.sep).join("/");
+      const src = fs.readFileSync(file, "utf8");
+      const noComments = scanJsCode(src, { maskStrings: false });
+
+      if (/\b(?:_fetchPaginatedBdItems|fetchAllBeads|fetchAllBeadsCompat|edBtn)\b/.test(noComments)) {
+        deadApiHits.push(rel);
+      }
+      const unused = findUnusedNamedImports(src);
+      if (unused.length > 0) {
+        unusedImportHits.push(`${rel}: ${unused.join(", ")}`);
+      }
+      const dupTernaries = findIdenticalTernaryArms(src);
+      for (const hit of dupTernaries) {
+        identicalTernaryHits.push(`${rel}:${hit.line}: ${hit.expr}`);
+      }
+    }
+  }
+
+  assert.deepEqual(deadApiHits, [], `removed legacy APIs reappeared: ${deadApiHits.join(", ")}`);
+  assert.deepEqual(unusedImportHits, [], `unused named JS imports found: ${unusedImportHits.join("; ")}`);
+  assert.deepEqual(identicalTernaryHits, [], `identical ternary arms found: ${identicalTernaryHits.join("; ")}`);
+});
+
+test("statusPill, btn, actionBtn, and joinPosix honor explicit tone/variant contracts (F-019, F-079, F-080, F-093)", async () => {
+  const { statusPill } = await import("../herdr/mods/team/views/config/index.js");
+  const { btn } = await import("../herdr/mods/team/views/ui.js");
+  const { actionBtn } = await import("../herdr/mods/remote-files/ui_parts.js");
+  const { joinPosix } = await import("../herdr/mods/remote-files/paths.js");
+
+  const t = {
+    done: "#00ff00",
+    blocked: "#ff0000",
+    muted: "#888888",
+    solid: "#112233",
+    solid_foreground: "#ffffff",
+    accent: "#3366ff",
+    selected: "#223344",
+    raised: "#111111",
+    border: "#444444",
+    working: "#ffaa00",
+    foreground: "#eeeeee",
+    dim: "#666666",
+    hover: "#333333",
+  };
+  const callArg = (el, name) => el._calls.find(([m]) => m === name)?.[1]?.[0];
+
+  assert.equal(callArg(statusPill(t, "OK", "ok"), "text_color"), t.done);
+  assert.equal(callArg(statusPill(t, "Err", "error"), "text_color"), t.blocked);
+  assert.equal(callArg(statusPill(t, "Idle", "neutral"), "text_color"), t.muted);
+  assert.equal(callArg(statusPill(t, "Default"), "text_color"), t.muted);
+
+  const activeDisabledBtn = btn(t, "b1", "Active Disabled", { active: true, disabled: true });
+  assert.equal(callArg(activeDisabledBtn, "border_color"), t.accent);
+  assert.equal(callArg(activeDisabledBtn, "bg"), t.selected);
+  assert.equal(callArg(activeDisabledBtn, "text_color"), t.dim);
+
+  const dangerBtn = btn(t, "b2", "Danger", { danger: true, primary: true, active: true });
+  assert.equal(callArg(dangerBtn, "border_color"), t.blocked);
+  assert.equal(callArg(dangerBtn, "text_color"), t.blocked);
+
+  const actPrimary = actionBtn(t, "a1", "Save", { primary: true, danger: true, active: true });
+  assert.equal(callArg(actPrimary, "bg"), t.solid);
+  assert.equal(callArg(actPrimary, "text_color"), t.solid_foreground);
+  const actActive = actionBtn(t, "a2", "Mode", { active: true });
+  assert.equal(callArg(actActive, "bg"), t.selected);
+  assert.equal(callArg(actActive, "border_color"), t.accent);
+  assert.equal(callArg(actActive, "text_color"), t.foreground);
+
+  assert.equal(joinPosix("/srv/app", "docs/../README.md"), "/srv/app/README.md");
+  assert.equal(joinPosix("/srv/app", "/etc/hosts"), "/etc/hosts");
+  assert.equal(joinPosix("~/work", "notes/./a.md"), "~/work/notes/a.md");
 });

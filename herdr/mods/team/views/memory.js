@@ -281,7 +281,7 @@ function renderMemoryCard(view, t, state, item, focusedCtx) {
               ) {
                 evCx.spawn(async (asyncCx) => {
                   try {
-                    await view.client.getAgentState(item.owner, item.scope || "global", makeSleepOpts(asyncCx));
+                    await view.client.getAgentState(item.owner, makeSleepOpts(asyncCx));
                     requestHubRefresh(view);
                   } catch {
                     // Keep preview content if full state fetch fails.
@@ -314,7 +314,6 @@ function renderMemoryCard(view, t, state, item, focusedCtx) {
                 if (item.isSummary && typeof view.client?.getAgentState === "function") {
                   const fullRec = await view.client.getAgentState(
                     item.owner,
-                    "global",
                     sleepOpts,
                   );
                   fullContent = String(fullRec?.memory_md || item.content || "");

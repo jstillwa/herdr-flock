@@ -274,7 +274,7 @@ export const teamClientStudioActions = {
     return res;
   },
 
-  async getAgentState(agent, project = "global", opts = {}) {
+  async getAgentState(agent, opts = {}) {
     const rec = await this.hubRequest("GET", `/agent-state/${encodeURIComponent(agent)}?project=global`, { opts });
     if (rec && rec.agent) {
       if (!this._fullAgentStates) this._fullAgentStates = new Map();

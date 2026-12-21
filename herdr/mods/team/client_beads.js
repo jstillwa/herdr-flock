@@ -137,25 +137,6 @@ export async function fetchPaginatedBdItems(client, path, baseQuery, options = {
   return { items, truncated, aborted: false, pagesFetched };
 }
 
-export async function fetchAllBeadsCompat(client, options = {}) {
-  const cache = ensureBeadCache(client);
-  const now = nowMonoMs(options?.nowMonoMs);
-  const curUrl = client.bdUrl("");
-  const useLegacy = curUrl === cache.bdUrl && now < cache.issuesLegacyUntil;
-  if (useLegacy) {
-    const res = await fetchPaginatedBdItems(client, "/v0/beads/issues", `all=true&limit=${BD_LEGACY_PAGE_LIMIT}`, options);
-    return res.items;
-  }
-  try {
-    const res = await fetchPaginatedBdItems(client, "/v0/beads/issues", `all=true&limit=${BD_PAGE_LIMIT}`, options);
-    return res.items;
-  } catch (err) {
-    if (!isCapabilityRejectError(err)) throw err;
-    const res = await fetchPaginatedBdItems(client, "/v0/beads/issues", `all=true&limit=${BD_LEGACY_PAGE_LIMIT}`, options);
-    return res.items;
-  }
-}
-
 export async function fetchAllReadyBeadsCompat(client, options = {}) {
   const cache = ensureBeadCache(client);
   const now = nowMonoMs(options?.nowMonoMs);

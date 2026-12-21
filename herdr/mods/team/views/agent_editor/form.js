@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { AGENT_SLUG_RE as SLUG_RE, HARNESSES } from "../../constants.js";
-import { btn, pill, checkboxRow, fieldLabel, inputBox, textareaBox, setField } from "../ui.js";
+import { pill, checkboxRow, fieldLabel, inputBox, textareaBox, setField } from "../ui.js";
 import { collectMachineChoices } from "../helpers.js";
 import { SEARCH_MIN_ITEMS, renderDropdown } from "../dropdown.js";
 import {
@@ -23,9 +23,6 @@ export const GROUP_NAMES = ["read", "edit", "command", "mcp"];
 
 export const edPill = (t, id, label, active, onClick, disabled = false, tooltip = "") =>
   pill(t, id, label, active, onClick, { disabled, tooltip });
-
-export const edBtn = (t, id, label, primary, disabled, onClick, danger = false, tooltip = "") =>
-  btn(t, id, label, { primary, disabled, danger, onClick, h: 28, tooltip });
 
 export function createAutoSaveBuckets() {
   return {

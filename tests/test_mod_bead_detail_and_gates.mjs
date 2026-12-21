@@ -533,9 +533,10 @@ test("57. TeamClient paginates /v0/beads/ready beyond 100 items and guards repea
         },
       };
     };
-    const repItems = await client.fetchAllBeads();
+    const { fetchPaginatedBdItems } = await import("../herdr/mods/team/client_beads.js");
+    const repRes = await fetchPaginatedBdItems(client, "/v0/beads/issues", "all=true&limit=1000");
     assert.equal(repeatCalls, 2);
-    assert.deepEqual(repItems.map((i) => i.id), ["rep-1", "rep-2"]);
+    assert.deepEqual(repRes.items.map((i) => i.id), ["rep-1", "rep-2"]);
 
     // Page cap stops at 50 pages even when cursors keep changing.
     let capCalls = 0;

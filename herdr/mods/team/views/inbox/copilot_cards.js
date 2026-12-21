@@ -2,7 +2,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { checking, shared, setShared } from "herdr";
+import { checking, setShared } from "herdr";
 import { SHARED_KEYS } from "../../constants.js";
 import { btn, isBusyKey, renderCopyBtn, renderMarkdownBox, runBusyKey, toggleExpandedKey, requestHubRefresh } from "../ui.js";
 import { formatShortTime, hasHubFeature } from "../helpers.js";

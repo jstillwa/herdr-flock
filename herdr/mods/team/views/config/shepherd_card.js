@@ -107,8 +107,7 @@ function renderShepherdHeaderActions(view, t, shepherdTerm) {
       statusPill(
         t,
         shepherdTerm ? `Online (${shepherdTerm.address})` : "Offline",
-        Boolean(shepherdTerm),
-        !shepherdTerm,
+        shepherdTerm ? "ok" : "neutral",
       ),
     )
     .child(

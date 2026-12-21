@@ -4,7 +4,6 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, TextareaState } from "gpui-base";
 import { checking } from "herdr";
 import { clearPendingOverlay, commitOverlayInState } from "../../client_optimistic.js";
-import { makeSleepOpts } from "../../client_transport.js";
 import { SENTINELS } from "../../constants.js";
 import { hasHubFeature } from "../helpers.js";
 import {
@@ -579,6 +578,19 @@ function renderDetailHeader(view, t, state, st, { activeTitle, selectedRunCount,
     );
 }
 
+function resolveActiveTitle(st) {
+  if (st.isNew) {
+    if (st.selectedKind === "rule") return "New Context Rule";
+    if (st.selectedKind === "webhook") return "New Webhook";
+    if (st.selectedKind === "chain") return "New Chain";
+    return st.autoKind === "wave" ? "New Wave" : "New Schedule";
+  }
+  if (st.selectedKind === "rule") return st.ruleNameVal || "Context Rule";
+  if (st.selectedKind === "webhook") return st.whNameVal || st.whSlugVal || "Webhook";
+  if (st.selectedKind === "chain") return st.chainNameVal || "Chain";
+  return st.nameVal || (st.autoKind === "wave" ? "Wave" : "Schedule");
+}
+
 export function renderAutomations(view, cx, t, rawState) {
   const state = projectOptimisticState(view?.client, rawState);
   const st = view.auto;
@@ -628,9 +640,7 @@ export function renderAutomations(view, cx, t, rawState) {
     }
   }
 
-  const activeTitle = st.isNew
-    ? (st.selectedKind === "rule" ? "New Context Rule" : (st.selectedKind === "webhook" ? "New Webhook" : (st.selectedKind === "chain" ? "New Chain" : (st.autoKind === "wave" ? "New Wave" : "New Schedule"))))
-    : (st.selectedKind === "rule" ? (st.ruleNameVal || "Context Rule") : (st.selectedKind === "webhook" ? (st.whNameVal || st.whSlugVal || "Webhook") : (st.selectedKind === "chain" ? (st.chainNameVal || "Chain") : (st.nameVal || (st.autoKind === "wave" ? "Wave" : "Schedule")))));
+  const activeTitle = resolveActiveTitle(st);
   const selectedRunCount = st.selectedKind === "schedule" && st.selectedId ? autoRuns.filter((r) => r.automation_id === st.selectedId).length : 0;
   const selectedWebhookEventCount = st.selectedKind === "webhook" && st.selectedId ? webhookEvents.filter((ev) => ev.webhook_id === st.selectedId).length : 0;
   const selectedChainRunCount = st.selectedKind === "chain" && st.selectedId ? chainRuns.filter((cr) => cr.chain_id === st.selectedId).length : 0;

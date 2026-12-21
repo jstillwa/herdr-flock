@@ -81,7 +81,7 @@ function whenTestFeedback(t, testError, testRes) {
     .bg((ok ? t.done : t.blocked) + "18")
     .border_1()
     .border_color((ok ? t.done : t.blocked) + "50")
-    .child(statusPill(t, ok ? "Probe OK" : "Probe Failed", ok))
+    .child(statusPill(t, ok ? "Probe OK" : "Probe Failed", ok ? "ok" : "error"))
     .child(div().text_size(11).text_color(bd.ok ? t.foreground : t.blocked).child(bdText))
     .child(div().text_size(11).text_color(hub.ok ? t.foreground : t.blocked).child(hubText))
     .child(div().text_size(11).text_color(mach.ok ? t.foreground : t.blocked).child(machText));
@@ -146,11 +146,11 @@ function renderBdServeStatusBox(t, cfg, state, bdCtx) {
     : (bdBackendRaw || (state.bdOnline ? "unknown" : "unavailable"));
   const bdVerText = formatVersionLabel(bdCtx?.bd_version, { synced, online: Boolean(state?.bdOnline) });
   const bdReachPill = synced
-    ? statusPill(t, state.bdOnline ? "Online" : "Offline", state.bdOnline)
-    : statusPill(t, "Checking...", false, true);
+    ? statusPill(t, state.bdOnline ? "Online" : "Offline", state.bdOnline ? "ok" : "error")
+    : statusPill(t, "Checking...", "neutral");
   const bdTokenPill = !synced && !tokenReady
-    ? statusPill(t, "checking...", false, true)
-    : statusPill(t, state.bdTokenLoaded ? "loaded" : "missing", state.bdTokenLoaded);
+    ? statusPill(t, "checking...", "neutral")
+    : statusPill(t, state.bdTokenLoaded ? "loaded" : "missing", state.bdTokenLoaded ? "ok" : "error");
 
   return v_flex()
     .id("config-status-bd")
@@ -255,11 +255,11 @@ function renderTeamHubStatusBox(view, t, cfg, state, hubSet, cfgSt) {
   const desktopEl = renderHubDesktopEl(t, state, idCtx);
 
   const hubReachPill = synced
-    ? statusPill(t, state.hubOnline ? "Online" : "Offline", state.hubOnline)
-    : statusPill(t, "Checking...", false, true);
+    ? statusPill(t, state.hubOnline ? "Online" : "Offline", state.hubOnline ? "ok" : "error")
+    : statusPill(t, "Checking...", "neutral");
   const hubTokenPill = !synced && !tokenReady
-    ? statusPill(t, "checking...", false, true)
-    : statusPill(t, state.hubTokenLoaded ? "loaded" : "missing", state.hubTokenLoaded);
+    ? statusPill(t, "checking...", "neutral")
+    : statusPill(t, state.hubTokenLoaded ? "loaded" : "missing", state.hubTokenLoaded ? "ok" : "error");
 
   return v_flex()
     .id("config-status-hub")

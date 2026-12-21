@@ -543,7 +543,7 @@ test("76. Summarized agent_state in snapshot: TeamClient, Memory, and Agent Edit
     assert.equal(found.scope, "global");
 
     // getAgentState populates full text, preserved across subsequent snapshots with same updated_at
-    const fetched = await tc.getAgentState("coder", "global");
+    const fetched = await tc.getAgentState("coder");
     assert.equal(fetched.memory_md, fullMemoryV1);
     await tc.applyHubSnapshot({
       api_version: 1,

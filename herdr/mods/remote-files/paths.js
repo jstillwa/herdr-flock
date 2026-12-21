@@ -101,7 +101,6 @@ export function joinPosix(base, rel) {
     const rest = normalizePosixPath(combined.slice(2));
     return rest === "." ? "~" : `~/${rest}`;
   }
-  if (combined.startsWith("/")) return normalizePosixPath(combined);
   return normalizePosixPath(combined);
 }
 

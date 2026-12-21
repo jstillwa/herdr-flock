@@ -1,7 +1,7 @@
 // Two-pane Inbox shell, data derivation, and bottom composer.
 
 import { div, svg } from "gpui-kit";
-import { InputState, ScrollHandle, v_flex, h_flex, Input } from "gpui-base";
+import { InputState, ScrollHandle, v_flex, h_flex } from "gpui-base";
 import {
   agents,
   terminals,

@@ -130,7 +130,6 @@ export async function hydrateAgentStateForEditor(view, ed, state, opts = {}, asy
     try {
       const fullRec = await view.client.getAgentState(
         targetSlug,
-        "global",
         makeSleepOpts(asyncCx),
       );
       if (

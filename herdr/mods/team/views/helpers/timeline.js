@@ -79,6 +79,27 @@ function buildActorResolver(state) {
   return { idCtx, runsById, runsByTerm, messagesById, profilesBySlug, normalizeKey, resolveLabel };
 }
 
+function resolveMessageSubEventMeta(subEvent, msgKind, fromActor, toActor, statusLabel) {
+  switch (subEvent) {
+    case "posted": {
+      const badge = msgKind === "dispatch" ? "Dispatch" : (msgKind === "report" ? "Report" : "Message");
+      return { badge, summary: `${fromActor} -> ${toActor} (${msgKind}, ${statusLabel})` };
+    }
+    case "delivered": {
+      const badge = msgKind === "dispatch" ? "Dispatch ack" : (msgKind === "report" ? "Report delivered" : "Delivered");
+      return { badge, summary: `Delivered ${msgKind} to ${toActor}` };
+    }
+    case "failed":
+      return { badge: "Delivery failed", summary: `Failed ${msgKind} to ${toActor}` };
+    case "requeued":
+      return { badge: "Requeued", summary: `Requeued ${msgKind} for ${toActor}` };
+    case "claimed":
+      return { badge: "Claiming", summary: `Claiming: ${fromActor} -> ${toActor}` };
+    default:
+      return { badge: `Msg ${subEvent}`, summary: `Msg ${subEvent}: ${fromActor} -> ${toActor}` };
+  }
+}
+
 function formatRunEventThreadEntry(ev, resolver) {
   const p = payloadOf(ev);
   const run = ev.run_id ? resolver.runsById[ev.run_id] || null : null;
@@ -170,28 +191,7 @@ function formatRunEventThreadEntry(ev, resolver) {
       ? "blocked"
       : (msgKind === "dispatch" ? "dispatch" : (msgKind === "report" ? "report" : "message"));
 
-    let badge = `Msg ${subEvent}`;
-    if (subEvent === "posted") {
-      badge = msgKind === "dispatch" ? "Dispatch" : (msgKind === "report" ? "Report" : "Message");
-    } else if (subEvent === "delivered") {
-      badge = msgKind === "dispatch" ? "Dispatch ack" : (msgKind === "report" ? "Report delivered" : "Delivered");
-    } else if (subEvent === "failed") {
-      badge = "Delivery failed";
-    } else if (subEvent === "requeued") {
-      badge = "Requeued";
-    } else if (subEvent === "claimed") {
-      badge = "Claiming";
-    }
-
-    const summary = subEvent === "posted"
-      ? `${fromActor} -> ${toActor} (${msgKind}, ${p.status || msg?.status || "queued"})`
-      : subEvent === "delivered"
-        ? `Delivered ${msgKind} to ${toActor}`
-        : subEvent === "failed"
-          ? `Failed ${msgKind} to ${toActor}`
-          : subEvent === "requeued"
-            ? `Requeued ${msgKind} for ${toActor}`
-            : `${badge}: ${fromActor} -> ${toActor}`;
+    const { badge, summary } = resolveMessageSubEventMeta(subEvent, msgKind, fromActor, toActor, p.status || msg?.status || "queued");
 
     const detailParts = [];
     if (p.last_error || msg?.last_error) detailParts.push(`Error: ${p.last_error || msg?.last_error}`);

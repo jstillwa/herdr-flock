@@ -95,6 +95,17 @@ export function renderViewerHeader(view, t) {
     );
 }
 
+function resolveFileKindLabel(fileKind, filePath, isMd) {
+  if (fileKind === "text") {
+    return isMd ? "Markdown" : `Text (${languageForPath(filePath)})`;
+  }
+  if (fileKind === "binary") return "Binary";
+  if (fileKind === "large") return "Large file";
+  if (fileKind === "dir") return "Folder";
+  if (fileKind === "missing") return "Not found";
+  return "Remote";
+}
+
 export function renderViewerToolbar(view, t) {
   const isText = view.fileKind === "text";
   const isMd = isText && isMarkdownPath(view.path);
@@ -104,20 +115,7 @@ export function renderViewerToolbar(view, t) {
     !view.loading &&
     !busyTransfer &&
     (view.fileKind === "text" || view.fileKind === "binary" || view.fileKind === "large");
-  const kindLabel =
-    view.fileKind === "text"
-      ? isMd
-        ? "Markdown"
-        : `Text (${languageForPath(view.path)})`
-      : view.fileKind === "binary"
-        ? "Binary"
-        : view.fileKind === "large"
-          ? "Large file"
-          : view.fileKind === "dir"
-            ? "Folder"
-            : view.fileKind === "missing"
-              ? "Not found"
-              : "Remote";
+  const kindLabel = resolveFileKindLabel(view.fileKind, view.path, isMd);
 
   return h_flex()
     .id("rf-toolbar")

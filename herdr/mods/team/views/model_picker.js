@@ -1,7 +1,7 @@
 // Reusable searchable model discovery dropdown and harness-aware thinking dropdown.
 
 import { div, svg } from "gpui-kit";
-import { v_flex, h_flex, Popup, Input, InputState } from "gpui-base";
+import { v_flex, h_flex, Popup, Input } from "gpui-base";
 import { checking } from "herdr";
 import { runTeamCli } from "../client_transport.js";
 import { teamClientActions } from "../client_actions.js";

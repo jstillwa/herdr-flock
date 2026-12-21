@@ -5,16 +5,15 @@ import { v_flex, h_flex, InputState, TextareaState, Editor, EditorState } from "
 import { checking, theme, settings, run, shared, setShared, openOverlay } from "herdr";
 import { SHARED_KEYS } from "../../constants.js";
 import { makeSleepFn } from "../../client_transport.js";
-import { bindField, cancelBtn, setField, createAsyncHydrator } from "../ui.js";
+import { bindField, btn, cancelBtn, setField, createAsyncHydrator } from "../ui.js";
 import { iconPath } from "../helpers.js";
 import { collectAgentFolders, createDropdownSearchState } from "../dropdown.js";
 import { createModelPickerState } from "../model_picker.js";
 import {
   createAutoSaveBuckets, bucketForMode, markEditorEdited,
-  edBtn, buildProfileDataFromEditor, validateEditorFormData, renderAgentFormFields,
+  buildProfileDataFromEditor, validateEditorFormData, renderAgentFormFields,
 } from "./form.js";
 import {
-  makeStateLoadedKey, resolveStateScope, syncAgentStateEditors,
   getStateHydrationKey, hydrateAgentStateForEditor,
   scheduleStateEditorSync, saveAgentStateTab, renderAgentStateTab,
 } from "./state_tabs.js";
@@ -307,11 +306,15 @@ function renderEditorFooter(view, ed, t, state, opts, isStateTab, canSave, hubDo
   const autoSave = Boolean(opts.autoSave) && !ed.isNew;
   const cancelDisabled = Boolean(ed.busy || ed.converting);
   const openStudioBtn = () =>
-    edBtn(t, `${pfx}-ed-open-studio`, "Open Studio", false, false, () => {
-      setShared(SHARED_KEYS.VIEW, "agents");
-      setShared(SHARED_KEYS.STUDIO_TAB, "agents");
-      run("layout.select", { stack: "team-stage", child: "panel-stage" });
-    }, false, "Open Agents Studio panel");
+    btn(t, `${pfx}-ed-open-studio`, "Open Studio", {
+      h: 28,
+      tooltip: "Open Agents Studio panel",
+      onClick: () => {
+        setShared(SHARED_KEYS.VIEW, "agents");
+        setShared(SHARED_KEYS.STUDIO_TAB, "agents");
+        run("layout.select", { stack: "team-stage", child: "panel-stage" });
+      },
+    });
 
   const autoSaveLabel = ed.busy
     ? "Saving..."
@@ -339,13 +342,25 @@ function renderEditorFooter(view, ed, t, state, opts, isStateTab, canSave, hubDo
     )
     .when(!autoSave && isStateTab, (el) =>
       el
-        .child(edBtn(t, `${pfx}-ed-save-state`, ed.busy ? "Saving..." : "Save Memory", true, !canSave, (_e, evCx) => saveAgentStateTab(view, evCx, "memory", opts), false, "Save global role memory"))
+        .child(btn(t, `${pfx}-ed-save-state`, ed.busy ? "Saving..." : "Save Memory", {
+          primary: true,
+          disabled: !canSave,
+          h: 28,
+          tooltip: "Save global role memory",
+          onClick: (_e, evCx) => saveAgentStateTab(view, evCx, "memory", opts),
+        }))
         .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child("Global role memory (injected whole on spawn)"))
         .when(compact, (inner) => inner.child(openStudioBtn())),
     )
     .when(!autoSave && !isStateTab && compact, (el) =>
       el
-        .child(edBtn(t, `${pfx}-ed-save`, ed.busy ? "Saving..." : (ed.isNew ? "Create Profile" : "Save & Sync"), true, !canSave, (_e, evCx) => saveCurrentAgent(view, evCx, opts), false, ed.isNew ? "Create and sync agent profile" : "Save changes and sync to hub"))
+        .child(btn(t, `${pfx}-ed-save`, ed.busy ? "Saving..." : (ed.isNew ? "Create Profile" : "Save & Sync"), {
+          primary: true,
+          disabled: !canSave,
+          h: 28,
+          tooltip: ed.isNew ? "Create and sync agent profile" : "Save changes and sync to hub",
+          onClick: (_e, evCx) => saveCurrentAgent(view, evCx, opts),
+        }))
         .when(ed.isNew && !opts.hideFooterCancel, (inner) =>
           inner.child(
             cancelBtn(t, `${pfx}-ed-cancel`, {
@@ -363,7 +378,13 @@ function renderEditorFooter(view, ed, t, state, opts, isStateTab, canSave, hubDo
     )
     .when(!autoSave && !isStateTab && !compact, (el) =>
       el
-        .child(edBtn(t, `${pfx}-ed-save`, ed.busy ? "Saving..." : "Save & Sync", true, !canSave, (_e, evCx) => saveCurrentAgent(view, evCx, opts), false, "Save changes and sync to hub"))
+        .child(btn(t, `${pfx}-ed-save`, ed.busy ? "Saving..." : "Save & Sync", {
+          primary: true,
+          disabled: !canSave,
+          h: 28,
+          tooltip: "Save changes and sync to hub",
+          onClick: (_e, evCx) => saveCurrentAgent(view, evCx, opts),
+        }))
         .when(ed.isNew, (inner) =>
           inner.child(
             cancelBtn(t, `${pfx}-ed-cancel`, {
@@ -376,21 +397,37 @@ function renderEditorFooter(view, ed, t, state, opts, isStateTab, canSave, hubDo
             }),
           ),
         )
-        .child(edBtn(t, `${pfx}-ed-duplicate`, "Duplicate", false, ed.busy || ed.converting, (_e, evCx) => {
-          const data = buildProfileDataFromEditor(ed);
-          const baseSlug = (data.slug || "agent").replace(/-copy$/, "");
-          const nextSlug = `${baseSlug}-copy`.slice(0, 32);
-          loadAgentIntoEditor(view, { ...data, slug: nextSlug, name: nextSlug, display_name: `${data.display_name || baseSlug} Copy` }, true, opts);
-          ed.formDirty = true;
-          ed.status = `Cloned into unsaved '${nextSlug}'`;
-          evCx.notify();
-        }, false, "Clone this profile into a new unsaved agent"))
-        .child(edBtn(t, `${pfx}-ed-delete`, ed.confirmDelete ? "Confirm Delete?" : "Delete", false, ed.isNew || hubDown || ed.busy || ed.converting || !ed.slug, (_e, evCx) => deleteCurrentAgent(view, evCx, opts), ed.confirmDelete, ed.confirmDelete ? "Click again to permanently delete agent" : "Delete this agent profile"))
+        .child(btn(t, `${pfx}-ed-duplicate`, "Duplicate", {
+          disabled: ed.busy || ed.converting,
+          h: 28,
+          tooltip: "Clone this profile into a new unsaved agent",
+          onClick: (_e, evCx) => {
+            const data = buildProfileDataFromEditor(ed);
+            const baseSlug = (data.slug || "agent").replace(/-copy$/, "");
+            const nextSlug = `${baseSlug}-copy`.slice(0, 32);
+            loadAgentIntoEditor(view, { ...data, slug: nextSlug, name: nextSlug, display_name: `${data.display_name || baseSlug} Copy` }, true, opts);
+            ed.formDirty = true;
+            ed.status = `Cloned into unsaved '${nextSlug}'`;
+            evCx.notify();
+          },
+        }))
+        .child(btn(t, `${pfx}-ed-delete`, ed.confirmDelete ? "Confirm Delete?" : "Delete", {
+          disabled: ed.isNew || hubDown || ed.busy || ed.converting || !ed.slug,
+          danger: ed.confirmDelete,
+          h: 28,
+          tooltip: ed.confirmDelete ? "Click again to permanently delete agent" : "Delete this agent profile",
+          onClick: (_e, evCx) => deleteCurrentAgent(view, evCx, opts),
+        }))
         .child(div().flex_1())
-        .child(edBtn(t, `${pfx}-ed-spawn`, "Spawn", false, ed.isNew || hubDown || !ed.slug, () => openOverlay({
-          mod: "team", kind: "dialog", width: 580, height: 740,
-          props: { role: "overlay", overlayKind: "spawn-agent", agentSlug: ed.slug, machine: ed.defaultMachine || undefined },
-        }), false, "Open spawn dialog for this agent")),
+        .child(btn(t, `${pfx}-ed-spawn`, "Spawn", {
+          disabled: ed.isNew || hubDown || !ed.slug,
+          h: 28,
+          tooltip: "Open spawn dialog for this agent",
+          onClick: () => openOverlay({
+            mod: "team", kind: "dialog", width: 580, height: 740,
+            props: { role: "overlay", overlayKind: "spawn-agent", agentSlug: ed.slug, machine: ed.defaultMachine || undefined },
+          }),
+        })),
     );
 }
 

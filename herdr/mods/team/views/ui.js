@@ -26,6 +26,20 @@ export {
   runOptimisticSend,
 };
 
+function resolveBtnColors(t, { primary, active, disabled, danger, showSpinner }) {
+  if (danger) {
+    return { borderCol: t.blocked, bgCol: `${t.blocked}22`, fgCol: t.blocked };
+  }
+  if (primary) {
+    return { borderCol: t.solid, bgCol: t.solid, fgCol: t.solid_foreground };
+  }
+  const fgCol = disabled && !showSpinner ? t.dim : t.foreground;
+  if (active) {
+    return { borderCol: t.accent, bgCol: t.selected, fgCol };
+  }
+  return { borderCol: showSpinner ? t.working : t.border, bgCol: t.raised, fgCol };
+}
+
 export function btn(t, id, label, opts = {}) {
   const {
     primary = false, active = false, disabled = false, danger = false, onClick = null,
@@ -33,15 +47,7 @@ export function btn(t, id, label, opts = {}) {
     icon = null, loading = false, rounded = 6, stopMouseDown = false,
   } = opts;
   const showSpinner = Boolean(loading || icon === "spinner");
-  const borderCol = danger
-    ? t.blocked
-    : (primary ? t.solid : (active ? t.accent : (showSpinner ? t.working : t.border)));
-  const bgCol = danger
-    ? `${t.blocked}22`
-    : (primary ? t.solid : (active ? t.selected : t.raised));
-  const fgCol = danger
-    ? t.blocked
-    : (primary ? t.solid_foreground : (disabled && !showSpinner ? t.dim : t.foreground));
+  const { borderCol, bgCol, fgCol } = resolveBtnColors(t, { primary, active, disabled, danger, showSpinner });
   const effectiveIcon = showSpinner ? "spinner" : icon;
   const base = (h !== null || effectiveIcon)
     ? h_flex()

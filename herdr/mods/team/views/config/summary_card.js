@@ -166,15 +166,15 @@ export function runSaveSummary(view, evCx) {
 
 function summaryKeyStatusPill(t, keyStatus, enabled) {
   if (!enabled || keyStatus === "unconfigured" || !keyStatus) {
-    return statusPill(t, "Heuristic mode", true, true);
+    return statusPill(t, "Heuristic mode", "neutral");
   }
   if (keyStatus === "loaded") {
-    return statusPill(t, "Key loaded", true, false);
+    return statusPill(t, "Key loaded", "ok");
   }
   if (keyStatus === "env") {
-    return statusPill(t, "Key via env", true, true);
+    return statusPill(t, "Key via env", "neutral");
   }
-  return statusPill(t, "Key missing", false, false);
+  return statusPill(t, "Key missing", "error");
 }
 
 function summaryFieldCol(t, label, id, inp, focused, opts = {}) {
