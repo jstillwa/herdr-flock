@@ -263,34 +263,51 @@ test("43. refreshAll uses GET /snapshot with ETag/304 Not Modified, surfaces upg
     const savedAgent = await client.saveAgentProfile("coder", { data: { slug: "coder", model: "sonnet" } });
     assert.equal(savedAgent.slug, "coder");
     assert.equal(env.execCalls.length, 0, "saveAgentProfile must NOT spawn team agents sync");
-    assert.equal(env.writeTextFileCalls.length, 1);
+    const agentManifestPath = `${env.home}/.config/herdr-team/agents/.herdr-sync.json`;
+    const expectedAgentManifest = `${JSON.stringify({ version: 1, managed: ["coder.md"] }, null, 2)}\n`;
+    assert.equal(env.writeTextFileCalls.length, 2);
     assert.deepEqual(env.writeTextFileCalls[0], {
       path: agentPath,
       text: canonicalAgentMd,
       expected: "---\nslug: coder\n---\nOld body\n",
     });
+    assert.deepEqual(env.writeTextFileCalls[1], {
+      path: agentManifestPath,
+      text: expectedAgentManifest,
+      expected: null,
+    });
     assert.equal(env.files.get(agentPath), canonicalAgentMd);
+    assert.equal(env.files.get(agentManifestPath), expectedAgentManifest);
 
-    // Identical content skips writeTextFile
+    // Identical content and already-tracked manifest skip writeTextFile
     await client.saveAgentProfile("coder", { data: { slug: "coder", model: "sonnet" } });
-    assert.equal(env.writeTextFileCalls.length, 1, "identical on-disk content must skip writeTextFile");
+    assert.equal(env.writeTextFileCalls.length, 2, "identical on-disk content must skip writeTextFile");
 
-    // 7) saveTeamPreset writes canonical yaml via writeTextFile without spawning exec (creating new file with expected: null)
+    // 7) saveTeamPreset writes canonical yaml + sync manifest via writeTextFile without spawning exec
     const teamPath = `${env.home}/.config/herdr-team/teams/alpha-team.yaml`;
+    const teamManifestPath = `${env.home}/.config/herdr-team/teams/.herdr-sync.json`;
+    const expectedTeamManifest = `${JSON.stringify({ version: 1, managed: ["alpha-team.yaml"] }, null, 2)}\n`;
     const savedTeam = await client.saveTeamPreset({ slug: "alpha-team", name: "Alpha Team", members: [] });
     assert.equal(savedTeam.slug, "alpha-team");
     assert.equal(env.execCalls.length, 0, "saveTeamPreset must NOT spawn team teams sync");
-    assert.equal(env.writeTextFileCalls.length, 2);
-    assert.deepEqual(env.writeTextFileCalls[1], {
+    assert.equal(env.writeTextFileCalls.length, 4);
+    assert.deepEqual(env.writeTextFileCalls[2], {
       path: teamPath,
       text: "slug: alpha-team\nname: Alpha Team\nmembers: []\n",
       expected: null,
     });
+    assert.deepEqual(env.writeTextFileCalls[3], {
+      path: teamManifestPath,
+      text: expectedTeamManifest,
+      expected: null,
+    });
     assert.equal(env.files.get(teamPath), "slug: alpha-team\nname: Alpha Team\nmembers: []\n");
+    assert.equal(env.files.get(teamManifestPath), expectedTeamManifest);
 
     // 8) writeLocalMirrorFile retries once on concurrent modification and no-ops under checking()
     let failOnce = true;
     const origWrite = env.writeTextFileImpl;
+    const beforeRetryCalls = env.writeTextFileCalls.length;
     env.writeTextFileImpl = async (path, text, expected) => {
       if (failOnce) {
         failOnce = false;
@@ -301,12 +318,12 @@ test("43. refreshAll uses GET /snapshot with ETag/304 Not Modified, surfaces upg
     };
     await client.writeLocalMirrorFile(teamPath, "final-content");
     assert.equal(env.files.get(teamPath), "final-content");
-    assert.equal(env.writeTextFileCalls.length, 4);
+    assert.equal(env.writeTextFileCalls.length, beforeRetryCalls + 2);
 
     env.checking = true;
     await client.writeLocalMirrorFile(teamPath, "should-not-write");
     assert.equal(env.files.get(teamPath), "final-content");
-    assert.equal(env.writeTextFileCalls.length, 4);
+    assert.equal(env.writeTextFileCalls.length, beforeRetryCalls + 2);
     env.checking = false;
     env.writeTextFileImpl = origWrite;
 

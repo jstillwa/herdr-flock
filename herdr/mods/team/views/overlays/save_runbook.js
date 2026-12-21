@@ -3,6 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
 import { closeOverlay, props, checking, notify } from "herdr";
+import { AGENT_SLUG_RE } from "../../constants.js";
 import { makeSleepOpts } from "../../client_transport.js";
 import { btn, bindField, bumpDataVersion, fieldLabel, inputBox } from "../ui.js";
 import { createDropdownSearchState, renderDropdown } from "../dropdown.js";
@@ -173,7 +174,7 @@ export function initSaveRunbookOverlayState(p, _cx, view) {
 export function renderSaveRunbookOverlay(view, _cx, t, state, ov) {
   const ovId = props()?.overlay;
   const teams = state.teams || [];
-  const slugValid = /^[a-z0-9-]{1,32}$/.test(String(ov.slug || "").trim());
+  const slugValid = AGENT_SLUG_RE.test(String(ov.slug || "").trim());
   const canSave = ov.isEdit
     ? Boolean(slugValid && state.hubOnline && !ov.busy)
     : Boolean(ov.epicId && slugValid && state.hubOnline && state.bdOnline && !ov.busy);

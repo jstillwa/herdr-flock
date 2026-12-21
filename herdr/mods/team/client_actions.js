@@ -12,17 +12,15 @@ import { hubDurableRequest } from "./client_contracts.js";
 import { recordConfirmedBeadDelete } from "./client_beads.js";
 import { teamClientStudioActions } from "./client_actions_studio.js";
 import { teamClientInboxActions } from "./client_actions_inbox.js";
+import {
+  ALL_STAGE_LABELS,
+  STAGE_NEEDS_HUMAN,
+  STAGE_REVIEW,
+  isStageLabel,
+} from "./constants.js";
 import { applyBeadProjectMutation } from "./views/helpers/preflight.js";
 
-const STAGE_LABELS = ["stage:review", "stage:needs-human", "stage:failed"];
-const LEGACY_STAGE_LABELS = ["review", "needs-human", "failed"];
-const ALL_STAGE_LABELS = [...STAGE_LABELS, ...LEGACY_STAGE_LABELS];
 const MOVE_TARGET_COLUMNS = new Set(["Ready", "In Progress", "Awaiting merge", "Review", "Needs You", "Done"]);
-
-function isStageOrLegacyLabel(label) {
-  const clean = String(label || "").trim();
-  return clean.startsWith("stage:") || LEGACY_STAGE_LABELS.includes(clean);
-}
 
 function collectStageLabelsToRemove(labels, exclude = null) {
   if (!Array.isArray(labels)) {
@@ -32,7 +30,7 @@ function collectStageLabelsToRemove(labels, exclude = null) {
   const out = [];
   for (const raw of labels) {
     const lbl = String(raw || "").trim();
-    if (lbl && lbl !== exclude && isStageOrLegacyLabel(lbl) && !seen.has(lbl)) {
+    if (lbl && lbl !== exclude && isStageLabel(lbl) && !seen.has(lbl)) {
       seen.add(lbl);
       out.push(lbl);
     }
@@ -45,7 +43,7 @@ function mergeStageRemoval(beadLabels, exclude = null) {
   const out = [];
   for (const raw of [...(Array.isArray(beadLabels) ? beadLabels : []), ...ALL_STAGE_LABELS]) {
     const lbl = String(raw || "").trim();
-    if (lbl && lbl !== exclude && isStageOrLegacyLabel(lbl) && !seen.has(lbl)) {
+    if (lbl && lbl !== exclude && isStageLabel(lbl) && !seen.has(lbl)) {
       seen.add(lbl);
       out.push(lbl);
     }
@@ -209,13 +207,13 @@ export const teamClientActions = {
     if (targetCol === "Awaiting merge" || targetCol === "Review") {
       return this.updateBead(beadId, {
         status: "in_progress",
-        add_labels: ["stage:review"],
-        remove_labels: mergeStageRemoval(bead.labels, "stage:review"),
+        add_labels: [STAGE_REVIEW],
+        remove_labels: mergeStageRemoval(bead.labels, STAGE_REVIEW),
       }, opts);
     }
     return this.updateBead(beadId, {
-      add_labels: ["stage:needs-human"],
-      remove_labels: mergeStageRemoval(bead.labels, "stage:needs-human"),
+      add_labels: [STAGE_NEEDS_HUMAN],
+      remove_labels: mergeStageRemoval(bead.labels, STAGE_NEEDS_HUMAN),
     }, opts);
   },
 

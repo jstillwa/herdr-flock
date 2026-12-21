@@ -1,7 +1,7 @@
 // Machine, project, and offline-preflight collection helpers.
 
 import { machines, notify } from "herdr";
-import { SENTINELS } from "../../constants.js";
+import { PROJECT_SLUG_RE, SENTINELS } from "../../constants.js";
 import {
   clearPendingOverlay,
   commitOverlayInState,
@@ -10,7 +10,7 @@ import {
 } from "../../client_optimistic.js";
 import { isCanonicalMachine, routeForCanonicalMachine } from "./queue.js";
 
-export const PROJECT_SLUG_RE = /^[a-z0-9-]{1,64}$/;
+export { PROJECT_SLUG_RE };
 
 export function validateProjectSlug(project, { allowEmpty = false } = {}) {
   if (project === null || project === undefined) {

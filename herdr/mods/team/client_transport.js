@@ -1,8 +1,8 @@
 // Transport primitives (fetch with timeouts, snapshot fetch, CLI exec, mirror writes, git diff).
 
 import { home, readTextFile, writeTextFile, exec, hc, checking } from "herdr";
-import { hasHubFeature, isCanonicalMachine, routeForCanonicalMachine } from "./views/helpers/identity.js";
-import { isValidBranchName } from "./views/helpers/git.js";
+import { hasHubFeature } from "./views/helpers/identity.js";
+import { isValidBranchName, resolveRunExecTarget } from "./views/helpers/git_refs.js";
 import {
   SLOW_CLI_MS,
   SLOW_FETCH_MS,
@@ -551,28 +551,8 @@ export async function runHcJson(args, opts = {}) {
   return parsed;
 }
 
-function resolveDiffExecTarget(run, identityCtx = null, { requireWorktree = true } = {}) {
-  if (!run || (requireWorktree && !run.worktree) || (!requireWorktree && !run.worktree && !(run.repo && run.branch))) {
-    return { ok: false, on: null, error: requireWorktree ? "No worktree recorded for run" : "No worktree or branch recorded for run" };
-  }
-  if (run.identity_state === "unresolved") {
-    return { ok: false, on: null, error: "Run identity is unresolved; repair before inspecting worktree" };
-  }
-  if (isCanonicalMachine(run.machine)) {
-    const route = routeForCanonicalMachine(run.machine, identityCtx);
-    if (!route.ok) {
-      return { ok: false, on: null, error: route.error || `Machine ${run.machine} is unreachable` };
-    }
-    return { ok: true, on: route.on };
-  }
-  if (identityCtx) {
-    return { ok: false, on: null, error: `Run machine '${run.machine || "local"}' is unresolved` };
-  }
-  return { ok: true, on: !run.machine || run.machine === "local" ? null : run.machine };
-}
-
 export async function inspectRunDiff(run, identityCtx = null) {
-  const target = resolveDiffExecTarget(run, identityCtx);
+  const target = resolveRunExecTarget(run, identityCtx, { requireWorktree: true });
   if (!target.ok) {
     return {
       worktree: run?.worktree || "",
@@ -652,7 +632,7 @@ export async function inspectRunDiffHunks(run, identityCtx = null, { maxLines = 
   if (checking()) {
     return { ok: false, lines: [], truncated: false, error: "Skipped during check mode" };
   }
-  const target = resolveDiffExecTarget(run, identityCtx);
+  const target = resolveRunExecTarget(run, identityCtx, { requireWorktree: true });
   if (!target.ok) {
     return { ok: false, lines: [], truncated: false, error: target.error };
   }
@@ -702,7 +682,7 @@ export async function inspectRunDiffBundle(run, identityCtx = null, { maxBytes =
   if (checking()) {
     return { ok: false, rawDiff: "", statusPorcelain: "", truncated: false, error: "Skipped during check mode" };
   }
-  const target = resolveDiffExecTarget(run, identityCtx, { requireWorktree: false });
+  const target = resolveRunExecTarget(run, identityCtx, { requireWorktree: false });
   if (!target.ok) {
     return { ok: false, rawDiff: "", statusPorcelain: "", truncated: false, error: target.error };
   }
@@ -774,11 +754,11 @@ export async function inspectRunDiffBundle(run, identityCtx = null, { maxBytes =
     }
   }
 
-  if (lastError && !rawDiff && !statusPorcelain) {
+  if (lastError && !rawDiff) {
     return {
       ok: false,
       rawDiff: "",
-      statusPorcelain: "",
+      statusPorcelain,
       truncated: false,
       error: lastError,
     };

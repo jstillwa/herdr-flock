@@ -162,7 +162,6 @@ FUNCTION_SIZE_ALLOWLIST: dict[tuple[str, str], int] = {
     ("herdr/mods/team/views/helpers/omnibar_commands.js", "buildOmnibarSuggestions"): 182,
     ("herdr/mods/team/views/automations/rule_form.js", "renderRuleSettings"): 180,
     ("herdr/mods/team/views/overlays/create_temp.js", "renderLaunchCard"): 179,
-    ("herdr/mods/team/views/helpers/git_diff.js", "parseUnifiedDiff"): 177,
     ("herdr/mods/team/views/helpers/fleet_indexes.js", "buildFleetIndexes"): 192,
     ("herdr/mods/team/views/inbox/index.js", "initInboxState"): 176,
     ("scripts/screenshots/shots/work.mjs", "buildShot11Overview"): 176,

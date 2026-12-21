@@ -76,8 +76,19 @@ export function reloadReviewCockpit(view, cx) {
         if (!ov || ov.loadSeq !== seq) return;
         if (!bundle?.ok) {
           ov.diffError = bundle?.error || "Failed to load git diff";
-          ov.diffBundle = null;
-          ov.parsedDiff = null;
+          if (bundle?.statusPorcelain) {
+            const parsed = parseUnifiedDiff("", bundle.statusPorcelain);
+            ov.diffBundle = bundle;
+            ov.parsedDiff = parsed;
+            const fileExists = ov.selectedFile === "__all__" || parsed.files.some((f) => f.path === ov.selectedFile);
+            if (!fileExists) {
+              ov.selectedFile = parsed.files.length > 0 ? parsed.files[0].path : "__all__";
+              ov.selectedLine = null;
+            }
+          } else {
+            ov.diffBundle = null;
+            ov.parsedDiff = null;
+          }
         } else {
           const parsed = parseUnifiedDiff(bundle.rawDiff || "", bundle.statusPorcelain || "");
           ov.diffBundle = bundle;

@@ -305,8 +305,13 @@ export function createAsyncHydrator(getKey, applyFn) {
         if (res && typeof res.then === "function") {
           await res;
         }
-      } catch {
-        // Swallow hydration errors so pendingKey/notify still settle cleanly.
+      } catch (e) {
+        recordDiagEvent({
+          level: "error",
+          event: "hydrate_error",
+          target: String(key),
+          detail: String(e?.message || e || "Hydration failed"),
+        });
       } finally {
         if (mySeq === seq) {
           pendingKey = null;
@@ -327,6 +332,7 @@ function runWithLock(cx, target, opts, fn, lockOps) {
   const {
     errorKey = "error",
     statusKey = "status",
+    diagKey = "",
     isActive = null,
     onStart = null,
     onFinally = null,
@@ -356,7 +362,8 @@ function runWithLock(cx, target, opts, fn, lockOps) {
       recordDiagEvent({
         level: "error",
         event: "ui_action_error",
-        target: errorKey || "",
+        target: diagKey || errorKey || "",
+        command: diagKey || "",
         detail: errMsg,
       });
       if (errorKey && (!isActive || isActive())) {
@@ -395,7 +402,8 @@ export function runBusy(cx, target, opts, fn) {
     opts = {};
   }
   const busyKey = opts?.busyKey || "busy";
-  return runWithLock(cx, target, opts, fn, {
+  const diagKey = opts?.diagKey || busyKey;
+  return runWithLock(cx, target, { ...opts, diagKey }, fn, {
     acquire: () => {
       if (target[busyKey]) return false;
       target[busyKey] = true;
@@ -428,8 +436,9 @@ export function runBusyKey(cx, target, itemKey, opts, fn) {
   }
   if (!itemKey) return false;
   const setKey = opts?.setKey || "busyKeys";
+  const diagKey = opts?.diagKey || String(itemKey);
   let set = null;
-  return runWithLock(cx, target, opts, fn, {
+  return runWithLock(cx, target, { ...opts, diagKey }, fn, {
     acquire: () => {
       set = getBusySet(target, setKey);
       if (!set || set.has(itemKey)) return false;

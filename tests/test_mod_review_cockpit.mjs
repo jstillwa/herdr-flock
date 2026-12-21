@@ -521,3 +521,121 @@ test("4. C-187: Cockpit keys merge queue lookup by exact linkedRun.id instead of
   const tree3 = renderWithGuard(env, () => panelsMod.renderOverlay(ovView, env.createCx(), env.theme, noRunState));
   assert.equal(collectText(findById(tree3, "ov-cockpit-queue-merge")).join(""), "Retry Queue");
 });
+
+test("parseUnifiedDiff tracks hunk line counts so ---/+++/rename/@@ content lines never corrupt headers (C-197)", () => {
+  const sqlDiff = [
+    "diff --git a/schema.sql b/schema.sql",
+    "index 1111111..2222222 100644",
+    "--- a/schema.sql",
+    "+++ b/schema.sql",
+    "@@ -1,3 +1,3 @@",
+    " SELECT 1;",
+    "--- old comment",
+    "+++ new_expr",
+    "rename to x",
+    "@@ -10 +10,2 @@",
+    "-old_single",
+    "+new_one",
+    "+new_two",
+    "\\ No newline at end of file",
+  ].join("\n");
+  const parsed = helpersMod.parseUnifiedDiff(sqlDiff, "");
+  assert.equal(parsed.files.length, 1);
+  const f = parsed.files[0];
+  assert.equal(f.path, "schema.sql");
+  assert.equal(f.oldPath, "schema.sql");
+  assert.equal(f.status, "M");
+  assert.equal(f.insertions, 3);
+  assert.equal(f.deletions, 2);
+  assert.equal(f.hunks.length, 2);
+  assert.deepEqual(
+    f.hunks[0].lines.map((l) => [l.kind, l.oldLine, l.newLine, l.text]),
+    [
+      ["ctx", 1, 1, "SELECT 1;"],
+      ["del", 2, null, "-- old comment"],
+      ["add", null, 2, "++ new_expr"],
+      ["ctx", 3, 3, "rename to x"],
+    ],
+  );
+  assert.deepEqual(
+    f.hunks[1].lines.map((l) => [l.kind, l.oldLine, l.newLine, l.text]),
+    [
+      ["del", 10, null, "old_single"],
+      ["add", null, 10, "new_one"],
+      ["add", null, 11, "new_two"],
+      ["meta", null, null, "\\ No newline at end of file"],
+    ],
+  );
+
+  // Content line starting with "@@ " inside an active hunk stays content instead of splitting the hunk.
+  const nestedHeaderDiff = [
+    "diff --git a/doc.md b/doc.md",
+    "--- a/doc.md",
+    "+++ b/doc.md",
+    "@@ -1,2 +1,2 @@",
+    " intro",
+    "@@ -9,9 +9,9 @@ literal",
+  ].join("\n");
+  const parsed2 = helpersMod.parseUnifiedDiff(nestedHeaderDiff, "");
+  assert.equal(parsed2.files[0].hunks.length, 1);
+  assert.equal(parsed2.files[0].hunks[0].lines.length, 2);
+  assert.equal(parsed2.files[0].hunks[0].lines[1].text, "@@ -9,9 +9,9 @@ literal");
+});
+
+test("inspectRunDiffBundle and reloadReviewCockpit surface git diff failure even when statusPorcelain is non-empty (C-198)", async () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = makeBaseIdentityCtx();
+  const { reloadReviewCockpit } = await import("../herdr/mods/team/views/overlays/review_cockpit_actions.js");
+  env.execImpl = async (_cmd, args) => {
+    if (args[0] === "status") {
+      return { code: 0, stdout: " M a.js\n", stderr: "" };
+    }
+    if (args[0] === "diff") {
+      return { code: 128, stdout: "", stderr: "fatal: bad object" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const run = { id: "r-dirty", worktree: "/tmp/wt", machine: "core:A-local", base_commit: "deadbeef" };
+  const bundle = await transportMod.inspectRunDiffBundle(run, idCtx);
+  assert.equal(bundle.ok, false);
+  assert.equal(bundle.statusPorcelain, " M a.js");
+  assert.match(bundle.error, /bad object/);
+
+  const state = makeBaseState({ runs: [run], beads: [{ id: "b-1", title: "Dirty", status: "in_progress" }] });
+  const ovView = createView(env, "overlay", { overlay: "ov-1", overlayKind: "review-cockpit", beadId: "b-1", runId: "r-dirty" }, state);
+  ovView.overlayState = { kind: "review-cockpit", beadId: "b-1", runId: "r-dirty", selectedFile: "__all__", loadSeq: 0 };
+  reloadReviewCockpit(ovView, env.createCx());
+  await env.flushSpawns();
+  assert.match(ovView.overlayState.diffError, /bad object/);
+  assert.equal(ovView.overlayState.parsedDiff?.files?.length, 1);
+  assert.equal(ovView.overlayState.parsedDiff.files[0].path, "a.js");
+  assert.equal(ovView.overlayState.parsedDiff.files[0].dirty, true);
+});
+
+test("resolveRunExecTarget agrees between diff and merge on empty run.machine (F-088)", async () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = makeBaseIdentityCtx();
+  const run = { id: "r-empty-mach", worktree: "/tmp/wt", repo: "/tmp/repo", branch: "feat/x", machine: "" };
+
+  const diffWithCtx = await transportMod.inspectRunDiff(run, idCtx);
+  const previewWithCtx = await helpersMod.previewBranchMerge(run, idCtx);
+  const mergeWithCtx = await helpersMod.mergeBranch(run, "", idCtx);
+  assert.match(diffWithCtx.error, /unresolved/i);
+  assert.equal(previewWithCtx.ok, false);
+  assert.match(previewWithCtx.error, /unresolved/i);
+  assert.equal(mergeWithCtx.ok, false);
+  assert.match(mergeWithCtx.error, /unresolved/i);
+
+  const seenOns = [];
+  env.execImpl = async (_cmd, args, opts) => {
+    seenOns.push(opts?.on);
+    if (args[0] === "rev-parse") return { code: 0, stdout: "main\n", stderr: "" };
+    if (args[0] === "rev-list") return { code: 0, stdout: "1\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const diffNoCtx = await transportMod.inspectRunDiff(run, null);
+  const previewNoCtx = await helpersMod.previewBranchMerge(run, null);
+  assert.equal(diffNoCtx.error, "");
+  assert.equal(previewNoCtx.ok, true);
+  assert.ok(seenOns.length >= 2 && seenOns.every((on) => on === null), "both diff and merge must run locally when identityCtx is absent");
+});

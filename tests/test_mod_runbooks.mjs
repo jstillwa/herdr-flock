@@ -512,3 +512,50 @@ test("6. previewRunbook and launchRunbook canonicalize local machine and reject 
     globalThis.fetch = origFetch;
   }
 });
+
+test("7. saveRunbook validates hub-returned slug before mirror write and deleteRunbook syncs local runbooks (F-084, C-235)", async () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = makeBaseIdentityCtx("dev-box-01");
+  const view = createView(env, "panel", {
+    hubOnline: true,
+    bdOnline: true,
+    hubFeatures: ["snapshot", "runbooks"],
+    identityStatus: "ready",
+    identityContext: idCtx,
+    runbooks: [],
+  });
+
+  const origFetch = globalThis.fetch;
+  let nextSlug = "../escape";
+  globalThis.fetch = async (_url, init = {}) => {
+    if (init.method === "DELETE") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ deleted: true }) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ slug: nextSlug, name: "RB", yaml: "slug: rb\n" }),
+    };
+  };
+  env.execImpl = async () => ({ code: 0, stdout: JSON.stringify({ synced: [], removed: ["good-rb"] }), stderr: "" });
+  try {
+    await assert.rejects(
+      () => view.client.saveRunbook({ slug: "good-rb", name: "RB" }),
+      /Invalid runbook slug '\.\.\/escape'/,
+    );
+    assert.equal(env.writeTextFileCalls.length, 0, "unsafe hub-returned slug must not write local mirror");
+    assert.equal(view.client.state.runbooks.length, 0, "unsafe hub-returned slug must not enter client state");
+
+    nextSlug = "good-rb";
+    await view.client.saveRunbook({ slug: "good-rb", name: "RB" });
+    const rbPath = `${env.home}/.config/herdr-team/runbooks/good-rb.yaml`;
+    const manifestPath = `${env.home}/.config/herdr-team/runbooks/.herdr-sync.json`;
+    assert.equal(env.files.get(rbPath), "slug: rb\n");
+    assert.deepEqual(JSON.parse(env.files.get(manifestPath)), { version: 1, managed: ["good-rb.yaml"] });
+
+    await view.client.deleteRunbook("good-rb");
+    assert.deepEqual(env.execCalls.map((c) => c.args), [["runbooks", "sync", "--json"]]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

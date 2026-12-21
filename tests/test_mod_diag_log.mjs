@@ -324,3 +324,46 @@ test("6. C-200: sanitizeDiagText redacts JSON-quoted, escaped-quote, single-quot
   assert.doesNotMatch(embeddedUrl, /SECVAL|qtok/);
   assert.deepEqual(JSON.parse(embeddedUrl), { url: "https://hooks.slack.com/[REDACTED_PATH]" });
 });
+
+test("7. runBusyKey and runBusy record operation/entity keys in ui_action_error (F-022)", async () => {
+  const env = resetHerdrTestEnv();
+  _resetDiagLogForTests();
+  const { runBusy, runBusyKey } = await import("../herdr/mods/team/views/ui.js");
+
+  const target = { askError: "", busy: false, busyKeys: new Set() };
+  const startedKey = runBusyKey(
+    env.createCx(),
+    target,
+    "detail:webhook:wh-42",
+    { errorKey: "askError" },
+    async () => {
+      throw new Error("kaboom");
+    },
+  );
+  assert.equal(startedKey, true);
+  await env.flushSpawns();
+  assert.equal(target.askError, "kaboom");
+
+  const ev1 = getRecentDiagEvents().find((e) => e.event === "ui_action_error");
+  assert.ok(ev1, "expected ui_action_error from runBusyKey");
+  assert.equal(ev1.command, "detail:webhook:wh-42");
+  assert.equal(ev1.target, "detail:webhook:wh-42");
+  assert.match(ev1.detail, /kaboom/);
+
+  _resetDiagLogForTests();
+  const busyTarget = { error: "", busy: false };
+  const startedBusy = runBusy(
+    env.createCx(),
+    busyTarget,
+    { busyKey: "saving", errorKey: "saveError" },
+    async () => {
+      throw new Error("save failed");
+    },
+  );
+  assert.equal(startedBusy, true);
+  await env.flushSpawns();
+  const ev2 = getRecentDiagEvents().find((e) => e.event === "ui_action_error");
+  assert.ok(ev2, "expected ui_action_error from runBusy");
+  assert.equal(ev2.command, "saving");
+  assert.equal(ev2.target, "saving");
+});

@@ -53,7 +53,10 @@ function markEditorDirty(ed, dirtyKey) {
 
 function bindFieldInput(ed, valKey, placeholder) {
   return bindField(ed, valKey, InputState.new({ placeholder, value: "" }), {
-    onDirty: (_next, st) => markEditorDirty(st, "formDirty"),
+    onDirty: (_next, st) => {
+      if (valKey === "extraArgsVal") st.extraArgsDirty = true;
+      markEditorDirty(st, "formDirty");
+    },
   });
 }
 
@@ -250,7 +253,7 @@ export function initAgentEditorState(owner, prefix = "agent", opts = {}) {
     folderMenuOpen: false,
     machineMenuOpen: false,
     modelVal: "", roleVal: "", maxHopsVal: "20", editRegexVal: "",
-    editDescVal: "", extraArgsVal: "", descriptionVal: "", whenToUseVal: "", roleDefVal: "",
+    editDescVal: "", extraArgsVal: "", extraArgsOrig: [], extraArgsDirty: false, descriptionVal: "", whenToUseVal: "", roleDefVal: "",
     bodyVal: "", customInstrVal: "", rawMarkdownVal: "",
   };
   const fields = [

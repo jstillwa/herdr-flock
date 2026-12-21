@@ -1,13 +1,11 @@
 // Clone agent and clone-team actions for agent context menus.
 
 import { checking, closeOverlay, notify, run, shared, setShared } from "herdr";
-import { SHARED_KEYS } from "../../constants.js";
+import { AGENT_SLUG_RE as SAFE_SLUG_RE, SHARED_KEYS } from "../../constants.js";
 import { runBusyKey, requestHubRefresh } from "../ui.js";
 import { indexBy } from "../helpers.js";
 import { resolveDefaultRepoForMachine } from "./shell.js";
 import { submitAddTeamAgent } from "./add_team_agent.js";
-
-const SAFE_SLUG_RE = /^[a-z0-9-]{1,32}$/;
 
 function sanitizeSlugStem(raw, fallback = "team") {
   const cleaned = String(raw || "")

@@ -589,6 +589,8 @@ test("71. Async races, render allocations, dropdown folder search, hydrator pres
     await env.flushSpawns();
     assert.equal(auView.auto.status, "Saved schedule", "background re-hydration must preserve st.status");
 
+    const { _resetDiagLogForTests, getRecentDiagEvents } = await import("../herdr/mods/team/diag_log.js");
+    _resetDiagLogForTests();
     const throwingHydrator = uiMod.createAsyncHydrator(
       (k) => k,
       () => {
@@ -598,6 +600,11 @@ test("71. Async races, render allocations, dropdown folder search, hydrator pres
     throwingHydrator(env.createCx(), "k1");
     await env.flushSpawns();
     assert.equal(throwingHydrator.isPending(), false);
+    const hydrateErr = getRecentDiagEvents().find((e) => e.event === "hydrate_error");
+    assert.ok(hydrateErr, "createAsyncHydrator must record hydrate_error instead of swallowing silently");
+    assert.equal(hydrateErr.level, "error");
+    assert.equal(hydrateErr.target, "k1");
+    assert.match(hydrateErr.detail, /boom/);
   }
 
   // 7. Room composer shows Switch to Steer only for send delivery errors, never offline/cancel errors

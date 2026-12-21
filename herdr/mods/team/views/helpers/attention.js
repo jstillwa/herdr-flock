@@ -1,7 +1,7 @@
 // Attention Queue ranking, categorization, snooze filtering, and evidence summary helpers.
 
 import { shared } from "herdr";
-import { SHARED_KEYS } from "../../constants.js";
+import { NEEDS_HUMAN_LABELS, SHARED_KEYS } from "../../constants.js";
 import { isCanonicalTerminal, normalizeTerminalAddress } from "./queue.js";
 import { parseTsMs, formatAttentionAge } from "./time.js";
 
@@ -316,7 +316,7 @@ function defaultStalledRunIsHuman(run, bead) {
   if (String(run?.lead_addr || "").trim().toLowerCase() === "human") return true;
   if (String(bead?.assignee || "").trim().toLowerCase() === "human") return true;
   const labels = Array.isArray(bead?.labels) ? bead.labels : [];
-  return labels.includes("stage:needs-human") || labels.includes("needs-human");
+  return labels.some((l) => NEEDS_HUMAN_LABELS.has(l));
 }
 
 export function collectStalledQueueAttentionItems(

@@ -2,12 +2,10 @@
 
 import { h_flex, InputState } from "gpui-base";
 import { checking, shared } from "herdr";
-import { SHARED_KEYS } from "../../constants.js";
+import { AGENT_SLUG_RE as SLUG_RE, SHARED_KEYS } from "../../constants.js";
 import { setField, runBusy, requestHubRefresh } from "../ui.js";
 import { collectMachineChoices } from "../helpers.js";
 import { renderTeamsListPane, renderTeamEditorPane } from "./team_form.js";
-
-const SLUG_RE = /^[a-z0-9-]{1,32}$/;
 
 export function ensureMemberRoleInput(st, idx) {
   if (st.memberRoleInputs[idx]) return st.memberRoleInputs[idx];

@@ -1,6 +1,11 @@
 // Bead classification, run-indexing, and count helpers for the Herdr Team mod.
 
-import { SENTINELS } from "../../constants.js";
+import {
+  FAILED_LABELS,
+  NEEDS_HUMAN_LABELS,
+  REVIEW_LABELS,
+  SENTINELS,
+} from "../../constants.js";
 import { isShellTerminal } from "../shells/data.js";
 import { collectAttentionItems } from "./attention.js";
 import {
@@ -34,9 +39,6 @@ export const BOARD_COLUMNS = [
   "Backlog / Blocked by deps",
 ];
 
-const NEEDS_HUMAN_LABELS = new Set(["stage:needs-human", "needs-human"]);
-const FAILED_LABELS = new Set(["stage:failed", "failed"]);
-const REVIEW_LABELS = new Set(["stage:review", "review"]);
 const NEEDS_YOU_RUN_STATUSES = new Set(["launch_stalled", "exited_unreported"]);
 const ACTIVE_RUN_STATUSES = new Set([
   "starting",

@@ -75,3 +75,23 @@ export const TARGET_MODES = Object.freeze([
   Object.freeze({ id: "shepherd_digest", label: "Digest" }),
   Object.freeze({ id: "shepherd_memory_upkeep", label: "Memory Upkeep" }),
 ]);
+
+export const AGENT_SLUG_RE = /^[a-z0-9-]{1,32}$/;
+export const PROJECT_SLUG_RE = /^[a-z0-9-]{1,64}$/;
+
+export const STAGE_REVIEW = "stage:review";
+export const STAGE_FAILED = "stage:failed";
+export const STAGE_NEEDS_HUMAN = "stage:needs-human";
+export const STAGE_LABELS = Object.freeze([STAGE_REVIEW, STAGE_FAILED, STAGE_NEEDS_HUMAN]);
+export const LEGACY_STAGE_LABELS = Object.freeze(["review", "failed", "needs-human"]);
+export const ALL_STAGE_LABELS = Object.freeze([...STAGE_LABELS, ...LEGACY_STAGE_LABELS]);
+export const ALL_STAGE_LABELS_SET = new Set(ALL_STAGE_LABELS);
+export const NEEDS_HUMAN_LABELS = new Set([STAGE_NEEDS_HUMAN, "needs-human"]);
+export const FAILED_LABELS = new Set([STAGE_FAILED, "failed"]);
+export const REVIEW_LABELS = new Set([STAGE_REVIEW, "review"]);
+const LEGACY_STAGE_LABELS_SET = new Set(LEGACY_STAGE_LABELS);
+
+export function isStageLabel(label) {
+  const clean = String(label || "").trim();
+  return clean.startsWith("stage:") || LEGACY_STAGE_LABELS_SET.has(clean);
+}

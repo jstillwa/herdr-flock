@@ -2,7 +2,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { HARNESSES } from "../../constants.js";
+import { AGENT_SLUG_RE as SLUG_RE, HARNESSES } from "../../constants.js";
 import { btn, pill, checkboxRow, fieldLabel, inputBox, textareaBox, setField } from "../ui.js";
 import { collectMachineChoices } from "../helpers.js";
 import { SEARCH_MIN_ITEMS, renderDropdown } from "../dropdown.js";
@@ -15,7 +15,7 @@ import {
 
 export { thinkingLevelsForHarness };
 
-export const SLUG_RE = /^[a-z0-9-]{1,32}$/;
+export { SLUG_RE };
 const AGENT_FOLDER_RE = /^[A-Za-z0-9 _&./-]{0,48}$/;
 export const VALID_THINKING_LEVELS = ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
 export const KEEP_MODES = ["on_dirty", "always"];
@@ -132,14 +132,92 @@ export function buildGroupsFromEditor(ed) {
   return groups;
 }
 
+export function formatArgvText(args) {
+  if (!Array.isArray(args) || args.length === 0) return "";
+  return args.map((raw) => {
+    const token = String(raw ?? "");
+    if (token.length > 0 && /^[^\s"'\\]+$/.test(token)) return token;
+    return `"${token.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  }).join(" ");
+}
+
+export function parseArgvText(text) {
+  const src = String(text ?? "");
+  const args = [];
+  let cur = "";
+  let inToken = false;
+  let quote = "";
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (quote === "'") {
+      if (ch === "'") quote = "";
+      else cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = "";
+        continue;
+      }
+      if (ch === "\\") {
+        if (i + 1 >= src.length) {
+          return { ok: false, error: "Extra args has a trailing backslash" };
+        }
+        const next = src[i + 1];
+        if (next === "\\" || next === '"') {
+          cur += next;
+        } else {
+          cur += ch + next;
+        }
+        i += 1;
+        continue;
+      }
+      cur += ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        args.push(cur);
+        cur = "";
+        inToken = false;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 >= src.length) {
+        return { ok: false, error: "Extra args has a trailing backslash" };
+      }
+      cur += src[i + 1];
+      i += 1;
+      inToken = true;
+      continue;
+    }
+    cur += ch;
+    inToken = true;
+  }
+  if (quote) {
+    return { ok: false, error: "Extra args has an unclosed quote" };
+  }
+  if (inToken) args.push(cur);
+  return { ok: true, args };
+}
+
 export function buildProfileDataFromEditor(ed) {
   const slug = (ed.isNew ? ed.slugVal : ed.slug).trim();
   const displayName = (ed.displayNameVal || "").trim() || slug;
   const maxHopsNum = Number((ed.maxHopsVal || "20").trim());
-  const extraArgs = (ed.extraArgsVal || "")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
+  let extraArgs;
+  if (!ed.extraArgsDirty && Array.isArray(ed.extraArgsOrig)) {
+    extraArgs = [...ed.extraArgsOrig];
+  } else {
+    const parsedArgs = parseArgvText(ed.extraArgsVal || "");
+    extraArgs = parsedArgs.ok ? parsedArgs.args : [];
+  }
 
   return {
     slug,
@@ -193,6 +271,13 @@ export function validateEditorFormData(ed, opts = {}) {
   const folderCheck = validateAgentFolder(data.folder);
   if (!folderCheck.ok) {
     return { ok: false, error: folderCheck.error };
+  }
+  if (ed.extraArgsDirty || !Array.isArray(ed.extraArgsOrig)) {
+    const parsedArgs = parseArgvText(ed.extraArgsVal || "");
+    if (!parsedArgs.ok) {
+      return { ok: false, error: parsedArgs.error };
+    }
+    data.extra_args = parsedArgs.args;
   }
   data.folder = folderCheck.value;
   return { ok: true, data };
@@ -520,7 +605,7 @@ export function renderAgentFormFields(ed, t, opts = {}) {
     .child(renderAgentIdentityFields(ed, t, { hideFolder, existingFolders }))
     .child(renderAgentHarnessModelFields(ed, t, opts))
     .child(renderAgentRuntimeFields(ed, t, { hideDefaultMachine, machineChoices }))
-    .child(fieldBox(t, "EXTRA ARGS (SPACE-SEPARATED)", inputBox(t, `${pfx}-ed-extra-args`, ed.extraArgsInput, { height: 28 })))
+    .child(fieldBox(t, "EXTRA ARGS (SHELL-QUOTED)", inputBox(t, `${pfx}-ed-extra-args`, ed.extraArgsInput, { height: 28 })))
     .child(fieldBox(t, "DESCRIPTION", inputBox(t, `${pfx}-ed-desc-input`, ed.descriptionInput)))
     .child(fieldBox(t, "WHEN TO USE", textareaBox(t, `${pfx}-ed-when-input`, ed.whenToUseInput, 2)))
     .child(fieldBox(t, "ROLE DEFINITION", textareaBox(t, `${pfx}-ed-roledef-input`, ed.roleDefInput, 3)))

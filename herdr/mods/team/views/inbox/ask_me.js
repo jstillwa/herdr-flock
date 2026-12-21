@@ -3,6 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input } from "gpui-base";
 import { checking, run } from "herdr";
+import { NEEDS_HUMAN_LABELS } from "../../constants.js";
 import { clearPendingOverlay, commitOverlayInState } from "../../client_optimistic.js";
 import { beadProjectSlug, hasNeedsHumanLabel } from "../helpers/beads.js";
 import { focusAgentInRoom, getIdentityContext, truncateText } from "../helpers.js";
@@ -65,7 +66,7 @@ function buildAnswerEntities(view, q, answerText, chosenIndices) {
         ? {
             ...b,
             labels: (Array.isArray(b.labels) ? b.labels : []).filter(
-              (lbl) => lbl !== "stage:needs-human" && lbl !== "needs-human",
+              (lbl) => !NEEDS_HUMAN_LABELS.has(lbl),
             ),
           }
         : b),
@@ -106,7 +107,7 @@ function scheduleAnswerBdFallback(view, q, answerText, sleepOpts) {
     bdTasks.push(
       view.client.updateBead(
         q.bead_id,
-        { remove_labels: ["stage:needs-human", "needs-human"] },
+        { remove_labels: Array.from(NEEDS_HUMAN_LABELS) },
         sleepOpts,
       ),
     );
