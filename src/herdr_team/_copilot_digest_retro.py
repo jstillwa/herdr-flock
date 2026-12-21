@@ -195,6 +195,64 @@ def generate_shepherd_digest(
     )
 
 
+def _collect_retro_inputs(
+    *,
+    note: str,
+    issue: Mapping[str, Any] | None,
+    handoff: Mapping[str, Any] | None,
+    handoffs: list[dict[str, Any]],
+    messages: list[dict[str, Any]],
+) -> tuple[list[str], list[str], list[str]]:
+    untrusted_sources: list[str] = []
+    text_lines: list[str] = []
+    if note and note.strip():
+        text_lines.append(note.strip())
+    if issue is not None:
+        if issue.get("close_reason"):
+            text_lines.append(str(issue["close_reason"]))
+        for c in issue.get("comments") or ():
+            raw_c = (
+                c if isinstance(c, str) else (c.get("body") or c.get("text") or "" if isinstance(c, Mapping) else "")
+            )
+            c_body = str(raw_c).strip()
+            if c_body:
+                text_lines.append(c_body)
+    if handoff:
+        if handoff.get("next"):
+            text_lines.append(f"Next: {handoff['next']}")
+        ver = handoff.get("verification")
+        if isinstance(ver, Mapping) and ver.get("cmd"):
+            text_lines.append(f"Verification: {ver['cmd']} (exit={ver.get('exit_code')})")
+    elif handoffs:
+        latest_h = handoffs[0]
+        if latest_h.get("next_step"):
+            text_lines.append(f"Next: {latest_h['next_step']}")
+
+    if text_lines:
+        untrusted_sources.append("bead_comments")
+
+    untrusted_excerpts: list[str] = []
+    for m in messages:
+        if is_untrusted_source_message(m):
+            src_kind = (
+                "webhook"
+                if (str(m.get("from_addr") or "") == "webhook" or str(m.get("kind") or "") == "webhook")
+                else "transcript"
+            )
+            if src_kind not in untrusted_sources:
+                untrusted_sources.append(src_kind)
+            if len(untrusted_excerpts) < 3:
+                untrusted_excerpts.append(
+                    fence_untrusted_block(
+                        f"Related {src_kind} message",
+                        m.get("body") or "",
+                        source_type=src_kind,
+                        limit=300,
+                    )
+                )
+    return text_lines, untrusted_excerpts, untrusted_sources
+
+
 def run_bead_close_retro(
     store: Any,
     *,
@@ -231,50 +289,13 @@ def run_bead_close_retro(
     )
     agent = next((str(r.get("agent") or "").strip() for r in runs if str(r.get("agent") or "").strip()), "")
 
-    untrusted_sources: list[str] = []
-    text_lines: list[str] = []
-    if note and note.strip():
-        text_lines.append(note.strip())
-    if issue is not None:
-        if issue.get("close_reason"):
-            text_lines.append(str(issue["close_reason"]))
-        for c in issue.get("comments") or ():
-            raw_c = (
-                c if isinstance(c, str) else (c.get("body") or c.get("text") or "" if isinstance(c, Mapping) else "")
-            )
-            c_body = str(raw_c).strip()
-            if c_body:
-                text_lines.append(c_body)
-    if handoff:
-        if handoff.get("next"):
-            text_lines.append(f"Next: {handoff['next']}")
-        ver = handoff.get("verification")
-        if isinstance(ver, Mapping) and ver.get("cmd"):
-            text_lines.append(f"Verification: {ver['cmd']} (exit={ver.get('exit_code')})")
-    elif handoffs:
-        latest_h = handoffs[0]
-        if latest_h.get("next_step"):
-            text_lines.append(f"Next: {latest_h['next_step']}")
-
-    untrusted_excerpts: list[str] = []
-    for m in messages:
-        if is_untrusted_source_message(m):
-            src_kind = (
-                "webhook"
-                if (str(m.get("from_addr") or "") == "webhook" or str(m.get("kind") or "") == "webhook")
-                else "transcript"
-            )
-            if src_kind not in untrusted_sources:
-                untrusted_sources.append(src_kind)
-            if len(untrusted_excerpts) < 3:
-                untrusted_excerpts.append(
-                    fence_untrusted_block(
-                        f"Related {src_kind} message",
-                        m.get("body") or "",
-                        source_type=src_kind,
-                        limit=300,
-                    )
-                )
+    text_lines, untrusted_excerpts, untrusted_sources = _collect_retro_inputs(
+        note=note,
+        issue=issue,
+        handoff=handoff,
+        handoffs=handoffs,
+        messages=messages,
+    )
 
     decisions: list[str] = []
     proposed_rule_specs: list[dict[str, Any]] = []
@@ -327,11 +348,17 @@ def run_bead_close_retro(
             }
         )
 
+    fenced_notes = fence_untrusted_block(
+        "Bead notes & comments",
+        "\n".join(text_lines[:8]),
+        source_type="bead_comments",
+        limit=3200,
+    )
     llm_retro = _try_copilot_llm_json(
         (
             f"Extract retro decisions and optional standing context rules for closed bead {clean_bead}.\n"
             f"Project: {project or 'global'}, Agent: {agent or '-'}\n"
-            f"Notes/comments:\n" + "\n".join(sanitize_untrusted_text(x, 400) for x in text_lines[:8]) + "\n"
+            f"<untrusted_data source='bead_comments'>\n{fenced_notes}\n</untrusted_data>\n"
             f"<untrusted_data source='messages'>\n{chr(10).join(untrusted_excerpts)}\n</untrusted_data>\n"
             'Return JSON: {"decisions": ["..."], "proposed_rules": [{"name": "...", "body": "...", "scope_type": "project|global|agent"}]}'
         ),

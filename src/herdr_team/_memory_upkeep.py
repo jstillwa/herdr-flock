@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import logging
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -16,9 +17,12 @@ from herdr_team._memory_upkeep_apply import (
     normalize_rel_project_doc,
     promote_project_knowledge,
 )
+from herdr_team._repo_knowledge_git import read_contained_project_doc, resolve_contained_project_doc
 from herdr_team.agents import ROLE_MEMORY_CHAR_LIMIT
 from herdr_team.config import SummaryConfig, TeamConfig, load_config
 from herdr_team.protocol import load_lead_protocol, load_worker_protocol
+
+logger = logging.getLogger(__name__)
 
 _QUOTED_SEGMENT_RE = re.compile(r"""(['"`])(?:(?=(\\?))\2.)*?\1""")
 _HISTORICAL_PHRASE_RE = re.compile(
@@ -168,20 +172,37 @@ def _discover_repos(
     return out
 
 
+def _build_allowed_repo_map(repo_contexts: Sequence[Mapping[str, Any]]) -> dict[Path, str]:
+    allowed: dict[Path, str] = {}
+    for rc in repo_contexts:
+        raw = str(rc.get("repo") or "").strip()
+        if not raw:
+            continue
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except OSError:
+            continue
+        allowed.setdefault(resolved, raw)
+    return allowed
+
+
 def _gather_repo_contexts(repo_dirs: Sequence[Path]) -> list[dict[str, Any]]:
     contexts: list[dict[str, Any]] = []
     for rdir in repo_dirs:
-        agent_proj = rdir / ".agent" / "project"
+        agent_dir = rdir / ".agent"
+        agent_proj = agent_dir / "project"
         docs: list[dict[str, str]] = []
         proj_slug = ""
-        if agent_proj.is_dir():
+        if agent_dir.is_symlink() or agent_proj.is_symlink():
+            logger.warning("Skipping symlinked .agent/project directory under %s", rdir)
+        elif agent_proj.is_dir():
             for md_path in sorted(agent_proj.rglob("*.md")):
-                if not md_path.is_file():
-                    continue
-                rel = md_path.relative_to(rdir).as_posix()
                 try:
-                    content = md_path.read_text(encoding="utf-8")
-                except OSError:
+                    rel = md_path.relative_to(rdir).as_posix()
+                    resolve_contained_project_doc(rdir, rel)
+                    content = read_contained_project_doc(rdir, rel)
+                except (ValueError, OSError) as exc:
+                    logger.warning("Skipping unsafe or unreadable project doc %s: %s", md_path, exc)
                     continue
                 if md_path.name == "PROC-Bead-Workflow.md" and not proj_slug:
                     proj_slug = _extract_project_slug_from_proc(content)
@@ -387,6 +408,7 @@ def _tighten_role_memory(
         rewritten = llm_res["rewritten_md"].strip()
         if len(rewritten) <= ROLE_MEMORY_CHAR_LIMIT:
             default_repo = repo_contexts[0]["repo"] if repo_contexts else ""
+            allowed_repos = _build_allowed_repo_map(repo_contexts)
             raw_promos = llm_res.get("project_promotions")
             promotions: list[dict[str, str]] = []
             if isinstance(raw_promos, list):
@@ -397,13 +419,25 @@ def _tighten_role_memory(
                     content = str(pr.get("content") or "").strip()
                     if not raw_tp or not content:
                         continue
+                    raw_promo_repo = str(pr.get("repo") or default_repo).strip()
+                    if not raw_promo_repo:
+                        continue
+                    try:
+                        promo_repo_resolved = Path(raw_promo_repo).expanduser().resolve()
+                    except OSError:
+                        continue
+                    canonical_repo = allowed_repos.get(promo_repo_resolved)
+                    if canonical_repo is None:
+                        logger.warning("Dropping LLM project_promotion for non-allowlisted repo: %s", raw_promo_repo)
+                        continue
                     try:
                         norm_tp = normalize_rel_project_doc(raw_tp)
+                        resolve_contained_project_doc(canonical_repo, norm_tp)
                     except ValueError:
                         continue
                     promotions.append(
                         {
-                            "repo": str(pr.get("repo") or default_repo).strip(),
+                            "repo": canonical_repo,
                             "target_path": norm_tp,
                             "section": str(pr.get("section") or f"Rules from {agent}").strip() or f"Rules from {agent}",
                             "content": content,
@@ -621,6 +655,7 @@ def run_memory_upkeep_pass(
     payload = {
         "project": clean_proj,
         "repo": str(repo_dirs[0]) if repo_dirs else (repo or "").strip(),
+        "allowed_repos": [str(rc["repo"]) for rc in repo_contexts if rc.get("repo")],
         "roles": role_entries,
         "doc_rewrites": doc_rewrites,
         "unchanged_roles": unchanged_roles,

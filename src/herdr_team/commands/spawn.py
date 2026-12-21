@@ -136,6 +136,7 @@ class _SpawnPreflight:
     task_text: str | None
     extra_clean: str
     resume_session: str = ""
+    untrusted_sections: tuple[str, ...] = ()
 
 
 def _coerce_spawn_request(request: SpawnRequest | None, kwargs: dict[str, Any]) -> SpawnRequest:
@@ -350,6 +351,7 @@ def _prepare_spawn_preflight(req: SpawnRequest, ctx: _SpawnCtx) -> _SpawnPreflig
     bead_title = ""
     bead_labels: list[str] = []
     use_worktree = False
+    bead_state_sections: list[str] = []
     if ctx.bead_id:
         if req.bd_client is None:
             raise ValueError("bd_client is required when bead_id is provided")
@@ -376,7 +378,7 @@ def _prepare_spawn_preflight(req: SpawnRequest, ctx: _SpawnCtx) -> _SpawnPreflig
             latest_handoff=latest_handoff,
         )
         if bead_state_section:
-            eff_extra_sections.append(bead_state_section)
+            bead_state_sections.append(bead_state_section)
 
     extra_clean = (req.task_extra or "").strip()
     resume_session_clean = (req.resume_session or "").strip()
@@ -400,6 +402,7 @@ def _prepare_spawn_preflight(req: SpawnRequest, ctx: _SpawnCtx) -> _SpawnPreflig
         task_text=task_text,
         extra_clean=extra_clean,
         resume_session=resume_session_clean,
+        untrusted_sections=tuple(bead_state_sections),
     )
 
 
@@ -461,6 +464,7 @@ def _build_spawn_launch_argv(
         ctx.profile,
         env_header=f"{env_header}\n\n{_format_herdr_runtime_override(is_lead=ctx.is_lead)}",
         extra_sections=final_extra_sections,
+        untrusted_sections=preflight.untrusted_sections,
     )
     return build_harness_argv(
         ctx.profile,

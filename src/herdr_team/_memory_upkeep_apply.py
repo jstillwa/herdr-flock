@@ -5,11 +5,16 @@ from __future__ import annotations
 import logging
 import posixpath
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from herdr_team._repo_knowledge_git import commit_allowed_files
+from herdr_team._repo_knowledge_git import (
+    commit_allowed_files,
+    read_contained_project_doc,
+    resolve_contained_project_doc,
+    write_contained_project_doc,
+)
 from herdr_team._repo_knowledge_md import update_project_agents_index
 from herdr_team._worktree_probe import GIT_STATUS_PORCELAIN_ALL
 from herdr_team.agents import validate_agent_slug
@@ -58,6 +63,36 @@ def _run_git(repo_dir: Path, args: list[str]) -> subprocess.CompletedProcess[str
     )
 
 
+def _is_repo_allowlisted(repo_dir: Path, allowed_repos: Sequence[str] | None) -> bool:
+    if allowed_repos is None:
+        return True
+    try:
+        resolved_target = repo_dir.resolve()
+    except OSError:
+        return False
+    for raw in allowed_repos:
+        clean = str(raw or "").strip()
+        if not clean:
+            continue
+        try:
+            if resolved_target == Path(clean).expanduser().resolve():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _extract_allowed_repos(proposal: Mapping[str, Any]) -> list[str]:
+    payload_obj = proposal.get("payload")
+    if not isinstance(payload_obj, Mapping):
+        return []
+    raw_list = payload_obj.get("allowed_repos")
+    if isinstance(raw_list, (list, tuple)):
+        return [str(r).strip() for r in raw_list if str(r or "").strip()]
+    fallback_repo = str(payload_obj.get("repo") or "").strip()
+    return [fallback_repo] if fallback_repo else []
+
+
 def promote_project_knowledge(
     promotion: Mapping[str, Any],
     *,
@@ -65,6 +100,7 @@ def promote_project_knowledge(
     project: str = "",
     integration_branch: str = "",
     bead_id: str = "",
+    allowed_repos: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Write project-specific knowledge into `.agent/project/` and commit alone, or hold if unsafe/contradictory."""
     raw_repo = str(promotion.get("repo") or "").strip()
@@ -84,6 +120,8 @@ def promote_project_knowledge(
         return {"status": "held", "reason": "missing_repo_path", "target_path": rel_path}
 
     repo_dir = Path(raw_repo).expanduser()
+    if not _is_repo_allowlisted(repo_dir, allowed_repos):
+        return {"status": "held", "reason": "repo_not_allowlisted", "target_path": rel_path, "repo": raw_repo}
     if not repo_dir.is_dir():
         return {"status": "held", "reason": "repo_not_found", "target_path": rel_path, "repo": raw_repo}
 
@@ -106,9 +144,8 @@ def promote_project_knowledge(
             "repo": str(repo_dir),
         }
 
-    abs_target = (repo_dir / rel_path).resolve()
     try:
-        abs_target.relative_to((repo_dir / ".agent" / "project").resolve())
+        abs_target = resolve_contained_project_doc(repo_dir, rel_path)
     except ValueError:
         return {"status": "held", "reason": "path_escapes_agent_project", "target_path": rel_path}
 
@@ -117,7 +154,10 @@ def promote_project_knowledge(
         new_text = f"# {Path(rel_path).stem}\n\n## {section}\n\n{content}\n"
         prev_doc: str | None = None
     else:
-        existing_text = abs_target.read_text(encoding="utf-8")
+        try:
+            existing_text = read_contained_project_doc(repo_dir, rel_path)
+        except (ValueError, OSError):
+            return {"status": "held", "reason": "path_escapes_agent_project", "target_path": rel_path}
         if content in existing_text:
             return {"status": "unchanged", "target_path": rel_path, "repo": str(repo_dir)}
         section_header = f"## {section}"
@@ -153,7 +193,7 @@ def promote_project_knowledge(
     files_to_write: dict[str, str] = {rel_path: new_text}
     previous_contents: dict[str, str | None] = {rel_path: prev_doc}
     idx_path = repo_dir / "PROJECT_AGENTS.md"
-    if is_new_file and idx_path.is_file():
+    if is_new_file and not idx_path.is_symlink() and idx_path.is_file():
         old_idx = idx_path.read_text(encoding="utf-8")
         new_idx, idx_changed = update_project_agents_index(old_idx, doc_path=rel_path, purpose=summary)
         if idx_changed:
@@ -178,22 +218,25 @@ def promote_project_knowledge(
     }
 
 
-def _apply_doc_rewrite(entry: Mapping[str, Any], *, integration_branch: str = "") -> dict[str, Any]:
+def _apply_doc_rewrite(
+    entry: Mapping[str, Any],
+    *,
+    integration_branch: str = "",
+    allowed_repos: Sequence[str] | None = None,
+) -> dict[str, Any]:
     raw_repo = str(entry.get("repo") or "").strip()
     raw_path = str(entry.get("path") or "").strip()
     rel_path = normalize_rel_project_doc(raw_path)
     if not raw_repo:
         raise ValueError("missing_repo_path")
     repo_dir = Path(raw_repo).expanduser()
-    abs_target = (repo_dir / rel_path).resolve()
-    try:
-        abs_target.relative_to((repo_dir / ".agent" / "project").resolve())
-    except ValueError as exc:
-        raise ValueError("path_escapes_agent_project") from exc
+    if not _is_repo_allowlisted(repo_dir, allowed_repos):
+        raise ValueError("repo_not_allowlisted")
+    abs_target = resolve_contained_project_doc(repo_dir, rel_path)
     if not abs_target.is_file():
         raise ValueError(f"doc_not_found: {rel_path}")
 
-    current = abs_target.read_text(encoding="utf-8")
+    current = read_contained_project_doc(repo_dir, rel_path)
     expected_orig = str(entry.get("original_md") or "")
     if expected_orig and current != expected_orig:
         raise ValueError(f"doc_modified_since_proposal: {rel_path}")
@@ -216,7 +259,7 @@ def _apply_doc_rewrite(entry: Mapping[str, Any], *, integration_branch: str = ""
             committed_sha = full_sha[:12]
             return {"path": rel_path, "repo": str(repo_dir), "commit": committed_sha}
 
-    abs_target.write_text(proposed_md, encoding="utf-8")
+    write_contained_project_doc(repo_dir, rel_path, proposed_md)
     return {"path": rel_path, "repo": str(repo_dir), "commit": committed_sha}
 
 
@@ -259,6 +302,7 @@ def apply_memory_upkeep_item(
     entry = dict(claim_payload["item"])
     proposal = dict(claim_payload["proposal"])
     proj = str(proposal.get("project") or (proposal.get("payload") or {}).get("project") or "").strip()
+    allowed_repos = _extract_allowed_repos(proposal)
     now_iso = _utc_iso()
 
     if clean_type == "role":
@@ -272,6 +316,7 @@ def apply_memory_upkeep_item(
                     store=store,
                     project=proj,
                     integration_branch=integration_branch,
+                    allowed_repos=allowed_repos,
                 )
                 for promo in (entry.get("project_promotions") or ())
                 if isinstance(promo, Mapping)
@@ -299,7 +344,11 @@ def apply_memory_upkeep_item(
         return "ok", fin or claim_payload
 
     try:
-        doc_res = _apply_doc_rewrite(entry, integration_branch=integration_branch)
+        doc_res = _apply_doc_rewrite(
+            entry,
+            integration_branch=integration_branch,
+            allowed_repos=allowed_repos,
+        )
     except Exception as exc:
         logger.warning("Failed to apply doc rewrite %s: %s", clean_key, exc)
         fin = store.finish_memory_upkeep_item(
