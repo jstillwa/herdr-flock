@@ -413,6 +413,157 @@ def _migration_36_snapshot_query_indexes(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_runbook_runs_created ON runbook_runs(created_at DESC)")
 
 
+def _dedupe_active_runs(conn: sqlite3.Connection, now: str) -> None:
+    dup_beads = conn.execute(
+        """
+        SELECT bead_id
+        FROM runs
+        WHERE status IN ('starting', 'running') AND bead_id != ''
+        GROUP BY bead_id
+        HAVING COUNT(*) > 1
+        """
+    ).fetchall()
+    for row in dup_beads:
+        active_rows = conn.execute(
+            """
+            SELECT id
+            FROM runs
+            WHERE bead_id = ? AND status IN ('starting', 'running')
+            ORDER BY
+                CASE status WHEN 'running' THEN 0 ELSE 1 END,
+                updated_at DESC,
+                started_at DESC,
+                rowid DESC
+            """,
+            (str(row[0]),),
+        ).fetchall()
+        for stale in active_rows[1:]:
+            conn.execute(
+                """
+                UPDATE runs
+                SET status = 'aborted',
+                    outcome = COALESCE(outcome, 'superseded_by_migration_v37'),
+                    ended_at = COALESCE(ended_at, ?),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now, now, str(stale[0])),
+            )
+
+
+def _cancel_duplicate_merge_rows(conn: sqlite3.Connection, stale_ids: list[str], now: str) -> None:
+    for item_id in stale_ids:
+        conn.execute(
+            """
+            UPDATE merge_queue
+            SET status = 'cancelled',
+                phase = 'cancelled',
+                claim_token = '',
+                claimed_at = NULL,
+                error_code = CASE WHEN error_code = '' THEN 'superseded_duplicate' ELSE error_code END,
+                error = CASE
+                    WHEN error = '' THEN 'Cancelled duplicate active entry during schema migration v37'
+                    ELSE error
+                END,
+                completed_at = COALESCE(completed_at, ?),
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (now, now, item_id),
+        )
+
+
+def _dedupe_active_merge_queue(conn: sqlite3.Connection, now: str) -> None:
+    dup_branches = conn.execute(
+        """
+        SELECT repo_key, branch
+        FROM merge_queue
+        WHERE status IN ('queued', 'processing')
+        GROUP BY repo_key, branch
+        HAVING COUNT(*) > 1
+        """
+    ).fetchall()
+    for row in dup_branches:
+        rows = conn.execute(
+            """
+            SELECT id
+            FROM merge_queue
+            WHERE repo_key = ? AND branch = ? AND status IN ('queued', 'processing')
+            ORDER BY
+                CASE status WHEN 'processing' THEN 0 ELSE 1 END,
+                updated_at DESC,
+                COALESCE(claimed_at, '') DESC,
+                created_at ASC,
+                rowid DESC
+            """,
+            (str(row[0]), str(row[1])),
+        ).fetchall()
+        _cancel_duplicate_merge_rows(conn, [str(r[0]) for r in rows[1:]], now)
+
+    dup_beads = conn.execute(
+        """
+        SELECT bead_id
+        FROM merge_queue
+        WHERE status IN ('queued', 'processing') AND bead_id != ''
+        GROUP BY bead_id
+        HAVING COUNT(*) > 1
+        """
+    ).fetchall()
+    for row in dup_beads:
+        rows = conn.execute(
+            """
+            SELECT id
+            FROM merge_queue
+            WHERE bead_id = ? AND status IN ('queued', 'processing')
+            ORDER BY
+                CASE status WHEN 'processing' THEN 0 ELSE 1 END,
+                updated_at DESC,
+                COALESCE(claimed_at, '') DESC,
+                created_at ASC,
+                rowid DESC
+            """,
+            (str(row[0]),),
+        ).fetchall()
+        _cancel_duplicate_merge_rows(conn, [str(r[0]) for r in rows[1:]], now)
+
+
+def _migration_37_active_uniques_and_wave_columns(conn: sqlite3.Connection) -> None:
+    now = _utc_iso()
+    auto_cols = _table_columns(conn, "automations")
+    _add_column_if_missing(conn, "automations", "no_worktree", "INTEGER NOT NULL DEFAULT 0", auto_cols)
+
+    we_cols = _table_columns(conn, "webhook_events")
+    _add_column_if_missing(conn, "webhook_events", "ci_info_json", "TEXT NOT NULL DEFAULT ''", we_cols)
+
+    mq_cols = _table_columns(conn, "merge_queue")
+    _add_column_if_missing(conn, "merge_queue", "require_checked_out_base", "INTEGER NOT NULL DEFAULT 0", mq_cols)
+
+    _dedupe_active_runs(conn, now)
+    _dedupe_active_merge_queue(conn, now)
+
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_runs_active_bead
+        ON runs(bead_id)
+        WHERE status IN ('starting', 'running') AND bead_id != ''
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_merge_queue_active_branch
+        ON merge_queue(repo_key, branch)
+        WHERE status IN ('queued', 'processing')
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_merge_queue_active_bead
+        ON merge_queue(bead_id)
+        WHERE status IN ('queued', 'processing') AND bead_id != ''
+        """
+    )
+
+
 MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migration_1_base_schema),
     (2, _migration_2_runs_watchdog_columns),
@@ -450,6 +601,7 @@ MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (34, _migration_34_lead_triage_and_stop_reason),
     (35, _migration_35_run_notified_request_msg_id),
     (36, _migration_36_snapshot_query_indexes),
+    (37, _migration_37_active_uniques_and_wave_columns),
 ]
 
 LATEST_SCHEMA_VERSION: int = MIGRATIONS[-1][0]
@@ -540,6 +692,7 @@ __all__ = [
     "_migration_34_lead_triage_and_stop_reason",
     "_migration_35_run_notified_request_msg_id",
     "_migration_36_snapshot_query_indexes",
+    "_migration_37_active_uniques_and_wave_columns",
     "_table_columns",
     "run_migrations",
 ]

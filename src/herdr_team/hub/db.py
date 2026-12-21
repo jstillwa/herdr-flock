@@ -11,6 +11,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from types import TracebackType
 from typing import Any
 
 from herdr_team.config import RuntimeSettings, parse_runtime_settings_rows
@@ -101,6 +102,37 @@ def _ensure_private_sqlite_files(db_path: Path) -> None:
                     raise PermissionError(f"Failed to enforce 0600 mode on hub database file: {path}")
 
 
+class _TxGuardedLock:
+    """Wrapper over a non-reentrant threading.Lock that fails fast on same-thread tx() re-entry."""
+
+    def __init__(self, db: HubDatabase, raw_lock: threading.Lock) -> None:
+        self._db = db
+        self._raw_lock = raw_lock
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if blocking:
+            self._db._assert_not_in_tx("lock")
+        return self._raw_lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._raw_lock.release()
+
+    def locked(self) -> bool:
+        return self._raw_lock.locked()
+
+    def __enter__(self) -> bool:
+        self._db._assert_not_in_tx("lock")
+        return self._raw_lock.__enter__()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self._raw_lock.__exit__(exc_type, exc_val, exc_tb)
+
+
 class HubDatabase:
     """Thread-safe SQLite WAL connection, locking, transactions, and revision tracking."""
 
@@ -128,6 +160,7 @@ class HubDatabase:
         self.webhook_admission_limit = max(0, int(webhook_admission_limit))
         self.webhook_admission_window_sec = max(0.0, float(webhook_admission_window_sec))
         self._lock = threading.Lock()
+        self._guarded_lock = _TxGuardedLock(self, self._lock)
         self._revision = 0
         self._persisted_boot_revision = 0
         self._closed = False
@@ -153,8 +186,8 @@ class HubDatabase:
         return self._conn
 
     @property
-    def lock(self) -> threading.Lock:
-        return self._lock
+    def lock(self) -> _TxGuardedLock:
+        return self._guarded_lock
 
     @property
     def is_closed(self) -> bool:
@@ -175,7 +208,12 @@ class HubDatabase:
             return self._tx_conn
         return None
 
+    def _assert_not_in_tx(self, op: str) -> None:
+        if self._tx_tid == threading.get_ident():
+            raise RuntimeError(f"Re-entrant HubDatabase.{op}() detected on thread already inside tx()")
+
     def close(self) -> None:
+        self._assert_not_in_tx("close")
         with self._lock:
             self._closed = True
             self._conn.close()
@@ -219,6 +257,7 @@ class HubDatabase:
         return self._revision
 
     def bump_revision(self) -> int:
+        self._assert_not_in_tx("bump_revision")
         with self._lock:
             prev_revision = self._revision
             prev_boot_revision = self._persisted_boot_revision
@@ -233,6 +272,7 @@ class HubDatabase:
 
     @contextmanager
     def tx(self, *, bump_revision: bool = True) -> Iterator[sqlite3.Connection]:
+        self._assert_not_in_tx("tx")
         notify = False
         with self._lock:
             prev_revision = self._revision
@@ -318,5 +358,6 @@ class HubDatabase:
         return parse_runtime_settings_rows(rows, max_concurrent_runs_default=self.max_concurrent_runs)
 
     def read_runtime_settings(self) -> RuntimeSettings:
+        self._assert_not_in_tx("read_runtime_settings")
         with self._lock:
             return self.read_runtime_settings_locked()
