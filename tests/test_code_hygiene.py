@@ -730,3 +730,12 @@ def test_ruff_lint_and_format_gate() -> None:
         timeout=60,
     )
     assert fmt_proc.returncode == 0, f"ruff format --check failed:\n{fmt_proc.stdout}\n{fmt_proc.stderr}"
+
+
+def test_reviewer_profile_matches_worker_protocol() -> None:
+    """C-143: starter reviewer profile must not instruct completing beads, matching WORKER-PROTOCOL.md."""
+    reviewer_md = (REPO_ROOT / "agents" / "reviewer.md").read_text(encoding="utf-8")
+    protocol_md = (REPO_ROOT / "src" / "herdr_team" / "protocol" / "WORKER-PROTOCOL.md").read_text(encoding="utf-8")
+    assert "instead of claiming or completing the bead" in protocol_md
+    assert "team complete" not in reviewer_md
+    assert "team send lead" in reviewer_md

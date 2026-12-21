@@ -212,8 +212,10 @@ class RealisticHcRunner:
             on_machine = ""
             term_name = ""
             run_cwd = ""
-            i = 0
+            i = 2
             while i < len(argv):
+                if argv[i] == "--":
+                    break
                 if argv[i] == "--label" and i + 1 < len(argv):
                     k, _, v = argv[i + 1].partition("=")
                     labels[k] = v

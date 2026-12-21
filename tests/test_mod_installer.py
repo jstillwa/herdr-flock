@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import tarfile
@@ -433,3 +434,65 @@ def test_validate_tar_members_streams_and_aborts_at_member_limit(tmp_path: Path)
     with pytest.raises(ValueError, match="exceeds member limit"):
         _validate_tar_members(_member_stream(), tmp_path.resolve())
     assert consumed == _MAX_TAR_MEMBERS + 1
+
+
+def test_install_mods_rolls_back_mods_and_layouts_on_mid_install_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C-172: failing mid-install restores backed-up mods/layouts and removes newly created mods."""
+    import herdr_team._mod_installer as mod_inst
+
+    herdr_home = tmp_path / "herdr-home"
+    backup_root = tmp_path / "backups"
+    old_src = _make_source_tree(tmp_path / "src_old", version="0.1.0")
+    mod_inst.install_mods_from_source(old_src, herdr_home=herdr_home, backup_root=backup_root, run_check=False)
+
+    # Record original bytes of pre-existing mods and layouts, and remove remote-files to test new-mod cleanup.
+    shutil.rmtree(herdr_home / "mods" / "remote-files")
+    custom_layout = herdr_home / "layouts" / "custom.json"
+    custom_orig = '{"name": "custom", "link_handlers": ["existing"]}\n'
+    custom_layout.write_text(custom_orig, encoding="utf-8")
+    pf_orig = (herdr_home / "mods" / "port-forward" / "link.js").read_text(encoding="utf-8")
+    team_layout_orig = (herdr_home / "layouts" / "team.json").read_text(encoding="utf-8")
+
+    new_src = _make_source_tree(tmp_path / "src_new", version="0.2.0")
+    (new_src / "herdr" / "mods" / "port-forward" / "link.js").write_text("// new pf\n", encoding="utf-8")
+    (new_src / "herdr" / "layouts" / "team.json").write_text('{"name": "team", "v": 2}\n', encoding="utf-8")
+
+    # 1. Fail while installing 2nd mod (remote-files) -> port-forward restored, remote-files removed
+    real_install_single = mod_inst._install_single_mod
+
+    def boom_second(src_mod: Path, dest_mod: Path, **kw: Any) -> None:
+        if src_mod.name == "remote-files":
+            dest_mod.mkdir(parents=True, exist_ok=True)
+            (dest_mod / "partial.js").write_text("// partial\n", encoding="utf-8")
+            raise OSError("disk full on remote-files")
+        real_install_single(src_mod, dest_mod, **kw)
+
+    monkeypatch.setattr(mod_inst, "_install_single_mod", boom_second)
+    with pytest.raises(OSError, match="disk full on remote-files"):
+        mod_inst.install_mods_from_source(new_src, herdr_home=herdr_home, backup_root=backup_root, run_check=False)
+
+    assert (herdr_home / "mods" / "port-forward" / "link.js").read_text(encoding="utf-8") == pf_orig
+    assert not (herdr_home / "mods" / "remote-files").exists()
+    assert custom_layout.read_text(encoding="utf-8") == custom_orig
+    assert (herdr_home / "layouts" / "team.json").read_text(encoding="utf-8") == team_layout_orig
+
+    # 2. Fail mid-layout sync after team.json was written -> mods AND all layouts restored byte-for-byte
+    monkeypatch.setattr(mod_inst, "_install_single_mod", real_install_single)
+    real_atomic_text = mod_inst.atomic_write_text
+
+    def boom_layout_write(path: Path, text: str, **kw: Any) -> Any:
+        if Path(path) == custom_layout:
+            raise OSError("layout write failed")
+        return real_atomic_text(path, text, **kw)
+
+    monkeypatch.setattr(mod_inst, "atomic_write_text", boom_layout_write)
+    with pytest.raises(OSError, match="layout write failed"):
+        mod_inst.install_mods_from_source(new_src, herdr_home=herdr_home, backup_root=backup_root, run_check=False)
+
+    assert (herdr_home / "mods" / "port-forward" / "link.js").read_text(encoding="utf-8") == pf_orig
+    assert not (herdr_home / "mods" / "remote-files").exists()
+    assert custom_layout.read_text(encoding="utf-8") == custom_orig
+    assert (herdr_home / "layouts" / "team.json").read_text(encoding="utf-8") == team_layout_orig

@@ -35,8 +35,16 @@ done
 OS_NAME="${HERDR_DRAIN_OS:-$(uname -s)}"
 NO_LOAD="${HERDR_DRAIN_NO_LOAD:-0}"
 
-if ! [[ "${INTERVAL}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-  echo "error: invalid --interval '${INTERVAL}' (expected positive number)" >&2
+validate_interval() {
+  local val="$1"
+  if ! [[ "${val}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    return 1
+  fi
+  LC_ALL=C awk -v v="${val}" -v min="0.5" 'BEGIN { n = v + 0; exit !(n >= min && n < 1e308 && n == n) }'
+}
+
+if ! validate_interval "${INTERVAL}"; then
+  echo "error: invalid --interval '${INTERVAL}' (expected finite number >= 0.5)" >&2
   exit 2
 fi
 

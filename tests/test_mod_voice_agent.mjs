@@ -845,3 +845,90 @@ test("talk() startup cancel, close(), and rapid restart never orphan ffmpeg (C-1
   assert.equal(view.mic, "idle");
   assert.equal(listenCalls.filter((c) => c[0] === "cancel" && c[2] === s4).length, 2);
 });
+
+test("Global mute blocks Read all, mid-readLast, and mid-pollSelection playback (F-024)", async () => {
+  let resolveExtract = null;
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    window: { platform: "macos", titlebar: "none", buttons: true, maximized: false, fullscreen: false, active: true, visible: true },
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    hcImpl: async (args) => {
+      if (args[0] === "read") {
+        return { code: 0, stdout: "Some assistant output", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    execImpl: async (_cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("read_last.py")) {
+        return new Promise((resolve) => { resolveExtract = resolve; });
+      }
+      if (args?.[0]?.endsWith("clipread.py")) {
+        return { code: 0, stdout: JSON.stringify({ primary: "", clipboard: "copied from screen" }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  // 1. Read all refuses when muted and preserves summarized: true and current playback
+  view.lastReply = { terminal: "remote-1/t2", text: "Full text reply.", summarized: true };
+  env.sharedMap.set("voice-agent.muted", true);
+  view.readAll(env.createCx());
+  await env.flushSpawns();
+  assert.equal(view.current, null);
+  assert.equal(view.jobs.length, 0);
+  assert.deepEqual(view.held, {});
+  assert.equal(view.lastReply.summarized, true);
+  assert.match(view.heard?.text || "", /muted/i);
+
+  // 2. Read all still works for disabled agents when unmuted (bypassRouting is separate from mute)
+  env.sharedMap.set("voice-agent.muted", false);
+  assert.equal(view.isEnabled("remote-1/t2"), false);
+  view.readAll(env.createCx());
+  await env.flushSpawns();
+  assert.equal(view.lastReply.summarized, false);
+  assert.equal(view.current?.terminal, "remote-1/t2");
+  view.current = null;
+  view.jobs = [];
+
+  // 3. Muting mid-readLast suppresses playback (TOCTOU)
+  view.readLast(env.createCx());
+  for (let i = 0; i < 10 && !resolveExtract; i += 1) await Promise.resolve();
+  assert.ok(resolveExtract);
+  env.sharedMap.set("voice-agent.muted", true);
+  resolveExtract({ code: 0, stdout: JSON.stringify({ summary: "Late.", full: "Late full." }), stderr: "" });
+  await env.flushSpawns();
+  assert.equal(view.current, null);
+  assert.equal(view.jobs.length, 0);
+  assert.deepEqual(view.held, {});
+  assert.match(view.heard?.text || "", /muted/i);
+
+  // 4. Muting mid-pollSelection suppresses playback (TOCTOU)
+  env.sharedMap.set("voice-agent.muted", false);
+  view.current = null;
+  view.jobs = [];
+  view.lastSpoken = "";
+  view.wasActive = true;
+  view.clipLast = { primary: "", clipboard: "before" };
+  let releaseTerm;
+  view.inTerminal = () => new Promise((r) => { releaseTerm = r; });
+  const p2 = view.pollSelection(env.createCx());
+  for (let i = 0; i < 10 && !releaseTerm; i += 1) await Promise.resolve();
+  assert.ok(releaseTerm);
+  env.sharedMap.set("voice-agent.muted", true);
+  releaseTerm(true);
+  await p2;
+  await env.flushSpawns();
+  assert.equal(view.current, null);
+  assert.equal(view.jobs.length, 0);
+  assert.equal(view.lastSpoken, "");
+});

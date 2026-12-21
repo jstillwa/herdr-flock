@@ -219,7 +219,7 @@ fi
 say "this Desktop: install mods"
 run "$SCRIPT_DIR/install_mod.sh"
 # herdr-app check writes these into the source tree; keep it clean.
-find herdr \( -name gpui-kit.d.ts -o -name jsconfig.json \) -type f -delete
+run find herdr \( -name gpui-kit.d.ts -o -name jsconfig.json \) -type f -delete
 
 if [[ $SKIP_DESKTOPS == 0 && -n "$DESKTOPS" ]]; then
   for entry in $DESKTOPS; do

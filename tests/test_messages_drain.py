@@ -837,3 +837,98 @@ def test_install_drain_service_ps1_runner_logging_and_uninstall(tmp_path: Path) 
         check=False,
     )
     assert res_bad.returncode == 2
+
+
+@pytest.mark.parametrize(
+    ("interval_raw", "expected_ok"),
+    [
+        ("abc", False),
+        ("0", False),
+        ("0.0", False),
+        ("0.1", False),
+        ("0.49", False),
+        ("-1", False),
+        ("inf", False),
+        ("nan", False),
+        ("9" * 400, False),
+        ("0.5", True),
+        ("0.50", True),
+        ("5", True),
+    ],
+)
+def test_install_drain_interval_parity_matrix(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    interval_raw: str,
+    expected_ok: bool,
+) -> None:
+    """F-028: POSIX (Darwin + Linux), PowerShell, and drain CLI enforce the exact >= 0.5 finite contract."""
+    from herdr_team.commands.messages import _MIN_DRAIN_INTERVAL_SEC
+
+    assert _MIN_DRAIN_INTERVAL_SEC == 0.5
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_team = fake_bin / "team"
+    _write_exec(fake_team, "#!/usr/bin/env bash\nexit 0\n")
+
+    # 1. CLI parity (anchored to _MIN_DRAIN_INTERVAL_SEC)
+    cli_cfg = TeamConfig(hub_url="http://127.0.0.1:8421", hub_token_file=str(tmp_path / "missing-tok"))
+    try:
+        cli_rc = cli.main(["messages", "drain", "--watch", "--interval", interval_raw, "--json"], cfg=cli_cfg)
+    except SystemExit as exc:
+        cli_rc = int(exc.code) if isinstance(exc.code, int) else 2
+    cli_captured = capsys.readouterr()
+    cli_out = f"{cli_captured.out}\n{cli_captured.err}".lower()
+    if expected_ok:
+        # Watch fails only later on missing token/config, not interval validation.
+        assert "invalid_interval" not in cli_out
+        assert "invalid --interval" not in cli_out
+    else:
+        assert cli_rc in (1, 2)
+        assert ("invalid_interval" in cli_out) or ("--interval" in cli_out)
+
+    # 2. POSIX installer parity across Darwin and Linux with zero writes on invalid values
+    for os_name in ("Darwin", "Linux"):
+        home_dir = tmp_path / f"home-{os_name}"
+        home_dir.mkdir(exist_ok=True)
+        env = {
+            **os.environ,
+            "HOME": str(home_dir),
+            "XDG_CONFIG_HOME": str(home_dir / ".config"),
+            "HERDR_DRAIN_OS": os_name,
+            "HERDR_DRAIN_NO_LOAD": "1",
+            "HERDR_TEAM_BIN": str(fake_team),
+        }
+        res_sh = _run_drain_sh(["--interval", interval_raw], env=env, prepend_dirs=(fake_bin,))
+        if expected_ok:
+            assert res_sh.returncode == 0, f"{os_name} {interval_raw!r}: {res_sh.stderr}"
+        else:
+            assert res_sh.returncode == 2, f"{os_name} {interval_raw!r}: rc={res_sh.returncode} out={res_sh.stdout}"
+            assert list(home_dir.rglob("*")) == []
+
+    # 3. PowerShell installer parity when pwsh is available
+    pwsh_bin = shutil.which("pwsh")
+    if pwsh_bin:
+        ps_home = tmp_path / "home-ps"
+        ps_data = tmp_path / "data-ps"
+        ps_home.mkdir()
+        env_ps = {
+            **os.environ,
+            "HOME": str(ps_home),
+            "LOCALAPPDATA": str(ps_data),
+            "HERDR_TEAM_BIN": str(fake_team),
+            "HERDR_DRAIN_NO_LOAD": "1",
+        }
+        res_ps = subprocess.run(
+            [pwsh_bin, "-NoProfile", "-File", str(INSTALL_DRAIN_PS1), "-Interval", interval_raw, "-NoRegister"],
+            env=env_ps,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if expected_ok:
+            assert res_ps.returncode == 0, f"pwsh {interval_raw!r}: {res_ps.stderr}"
+        else:
+            assert res_ps.returncode == 2, f"pwsh {interval_raw!r}: rc={res_ps.returncode}"
+            assert not ps_data.exists()

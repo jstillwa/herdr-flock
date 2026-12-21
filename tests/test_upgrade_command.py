@@ -1558,3 +1558,159 @@ def test_normalize_releases_fails_closed_on_invalid_sha256sums_asset(tmp_path: P
     )
     assert [r["tag_name"] for r in second["releases"]] == ["v0.2.0"]
     assert "SHA256SUMS" in second["last_error"]
+
+
+def test_upgrade_dry_run_hub_unreachable_does_not_write_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """C-178: team upgrade --dry-run never creates or mutates update-cache.json when hub is unreachable."""
+    import herdr_team.updates as updates_mod
+
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    herdr_home = tmp_path / "herdr-home"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("HERDR_APP_HOME", str(herdr_home))
+    _install_fake_local_mod(herdr_home, version="0.2.0")
+    cache_path = home_dir / ".local" / "state" / "herdr-team" / "update-cache.json"
+
+    _patch_upgrade_symbols(
+        monkeypatch,
+        cli_info={
+            "mode": "uv_tool",
+            "repo_root": "",
+            "version": "0.2.0",
+            "git_sha": "aaaa111",
+            "dirty": False,
+            "branch": "",
+        },
+    )
+
+    def _unreachable_get(_url: str, _headers: dict[str, str]) -> tuple[int, dict[str, str], str]:
+        raise OSError("network unreachable")
+
+    monkeypatch.setattr(updates_mod, "_default_http_get", _unreachable_get)
+    hub, _ = _make_mock_hub_client(offline=True)
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        # 1. With --ref v0.3.0: dry-run skips update fetch entirely and creates no cache file
+        rc_ref = cli.main(["upgrade", "--client", "--dry-run", "--ref", "v0.3.0", "--json"], cfg=cfg, hub_client=hub)
+        assert rc_ref == 0
+        out_ref = json.loads(capsys.readouterr().out)
+        assert out_ref["dry_run"] is True
+        assert not cache_path.exists()
+
+        # 2. Without --ref: fetch runs with persist_cache=False and still creates no cache file
+        rc_no_ref = cli.main(["upgrade", "--client", "--dry-run", "--json"], cfg=cfg, hub_client=hub)
+        assert rc_no_ref != 0  # no cached release found
+        capsys.readouterr()
+        assert not cache_path.exists()
+
+        # 3. Existing stale cache file is never modified during --dry-run
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        stale = '{"repo":"jstillwa/herdr-flock","checked_at":"2020-01-01T00:00:00Z","releases":[],"main":{}}\n'
+        cache_path.write_text(stale, encoding="utf-8")
+        cli.main(["upgrade", "--client", "--dry-run", "--json"], cfg=cfg, hub_client=hub)
+        capsys.readouterr()
+        assert cache_path.read_text(encoding="utf-8") == stale
+    finally:
+        hub.close()
+
+
+def test_handoff_windows_upgrade_locks_and_uses_per_run_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C-173: concurrent Windows handoffs lock upgrade.lock and write immutable per-run handoff directories."""
+    import fcntl
+    import os as _os
+
+    from herdr_team._upgrade_client import _handoff_windows_upgrade
+
+    home_dir = tmp_path / "home"
+    herdr_home = tmp_path / "herdr-home"
+    status_path = home_dir / ".local" / "state" / "herdr-team" / "upgrade-status.json"
+    spawned: list[list[str]] = []
+
+    class _FakeProc:
+        pid = 4242
+
+    def _fake_popen(argv: list[str], **_kw: Any) -> _FakeProc:
+        spawned.append(list(argv))
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    base_kw: dict[str, Any] = {
+        "src_dir": tmp_path / "src",
+        "staged_dir": None,
+        "editable": False,
+        "herdr_home": herdr_home,
+        "home_dir": home_dir,
+        "status_path": status_path,
+        "target_ref": "v0.3.0",
+        "channel": "releases",
+        "meta": {"version": "0.3.0"},
+        "steps": [],
+    }
+    r1 = _handoff_windows_upgrade(**base_kw)
+    r2 = _handoff_windows_upgrade(**{**base_kw, "target_ref": "v0.3.1", "steps": []})
+    assert r1["ok"] is True and r2["ok"] is True
+    assert r1["handoff_config"] != r2["handoff_config"]
+    assert r1["helper_script"] != r2["helper_script"]
+    assert Path(r1["handoff_config"]).is_file() and Path(r2["handoff_config"]).is_file()
+    assert json.loads(Path(r1["handoff_config"]).read_text(encoding="utf-8"))["target_ref"] == "v0.3.0"
+    assert json.loads(Path(r2["handoff_config"]).read_text(encoding="utf-8"))["target_ref"] == "v0.3.1"
+
+    # Holding upgrade.lock blocks a concurrent handoff without overwriting upgrade-status.json
+    prev_status = status_path.read_text(encoding="utf-8")
+    lock_path = status_path.parent / "upgrade.lock"
+    fd = _os.open(str(lock_path), _os.O_CREAT | _os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        r_blocked = _handoff_windows_upgrade(**{**base_kw, "target_ref": "v9.9.9", "steps": []})
+        assert r_blocked["ok"] is False
+        assert r_blocked["error"] == "upgrade_in_progress"
+        assert len(spawned) == 2
+        assert status_path.read_text(encoding="utf-8") == prev_status
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        _os.close(fd)
+
+
+def test_windows_handoff_drain_process_filter_is_scoped() -> None:
+    """C-174: Test-IsHerdrDrainProcess kills only uv-tool / drain --watch / drain-runner processes."""
+    import re
+    import shutil
+
+    from herdr_team._upgrade_client import _WINDOWS_HANDOFF_PS1
+
+    pwsh = shutil.which("pwsh")
+    if pwsh is None:
+        pytest.skip("pwsh not installed")
+    match = re.search(r"(function Test-IsHerdrDrainProcess.*?\n\})", _WINDOWS_HANDOFF_PS1, re.DOTALL)
+    assert match is not None
+    ps_script = (
+        match.group(1)
+        + """
+$uv = 'C:\\Users\\u\\AppData\\Roaming\\uv\\tools\\herdr-team'
+$bin = 'C:\\Users\\u\\.local\\bin'
+$cases = @(
+  @{ n='team.exe'; e='C:\\Users\\u\\AppData\\Roaming\\uv\\tools\\herdr-team\\Scripts\\team.exe'; c='team.exe status'; want=$true },
+  @{ n='team.exe'; e='C:\\Users\\u\\.local\\bin\\team.exe'; c='team.exe messages drain --watch'; want=$true },
+  @{ n='team.exe'; e='C:\\Users\\u\\.local\\bin\\team.exe'; c='team.exe status'; want=$false },
+  @{ n='team.exe'; e='C:\\other\\team.exe'; c='team.exe messages drain --watch'; want=$false },
+  @{ n='python.exe'; e='C:\\Users\\u\\AppData\\Roaming\\uv\\tools\\herdr-team-other\\python.exe'; c='python.exe'; want=$false },
+  @{ n='Code.exe'; e='C:\\VSCode\\Code.exe'; c='Code.exe drain-runner.ps1'; want=$false },
+  @{ n='pwsh.exe'; e='C:\\pwsh\\pwsh.exe'; c='pwsh.exe -c "pytest -k messages drain"'; want=$false },
+  @{ n='powershell.exe'; e='C:\\ps\\powershell.exe'; c='powershell.exe -NoProfile -File "C:\\Users\\u\\AppData\\Local\\herdr-team\\drain-runner.ps1"'; want=$true }
+)
+foreach ($tc in $cases) {
+  $got = Test-IsHerdrDrainProcess $tc.n $tc.e $tc.c $uv $bin
+  if ($got -ne $tc.want) { Write-Error "Mismatch for $($tc.n) / $($tc.c): got=$got want=$($tc.want)"; exit 1 }
+}
+"""
+    )
+    proc = subprocess.run([pwsh, "-NoProfile", "-Command", ps_script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

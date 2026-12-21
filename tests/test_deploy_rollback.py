@@ -1288,3 +1288,53 @@ def test_deploy_desktop_ps1_fails_closed_and_preserves_bundle(tmp_path: Path) ->
     )
     assert r_doc.returncode == 23, f"stdout={r_doc.stdout}\nstderr={r_doc.stderr}"
     assert "team.exe doctor failed" in r_doc.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="bash deploy script is POSIX only")
+def test_deploy_sh_dry_run_performs_no_local_or_remote_mutations(tmp_path: Path) -> None:
+    """F-026: scripts/deploy.sh --dry-run must guard find -delete under run() and invoke zero mutations."""
+    deploy_txt = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert "run find herdr \\( -name gpui-kit.d.ts -o -name jsconfig.json \\) -type f -delete" in deploy_txt
+
+    repo = tmp_path / "repo"
+    scripts = repo / "scripts"
+    mod_dir = repo / "herdr" / "mods" / "team"
+    deploy_dir = repo / "deploy"
+    scripts.mkdir(parents=True)
+    mod_dir.mkdir(parents=True)
+    deploy_dir.mkdir(parents=True)
+    shutil_mod = __import__("shutil")
+    shutil_mod.copy2(DEPLOY_SCRIPT, scripts / "deploy.sh")
+    (mod_dir / "gpui-kit.d.ts").write_text("sentinel-dts\n", encoding="utf-8")
+    (mod_dir / "jsconfig.json").write_text('{"sentinel": true}\n', encoding="utf-8")
+    (repo / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    env_file = deploy_dir / "fleet.env"
+    env_file.write_text('HUB_MACHINE="hub-1"\nHUB_URL="http://127.0.0.1:8421"\n', encoding="utf-8")
+
+    shim_log = tmp_path / "shim.log"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for tool in ("hc", "curl", "gh", "ssh", "scp"):
+        _make_executable(fake_bin / tool, f'#!/bin/sh\necho "{tool} $*" >> "{shim_log}"\nexit 99\n')
+    _make_executable(scripts / "install_mod.sh", f'#!/bin/sh\necho "install_mod $*" >> "{shim_log}"\nexit 99\n')
+
+    for args in (["init", "-b", "main"], ["config", "user.email", "t@e.com"], ["config", "user.name", "T"]):
+        subprocess.run(["git", *args], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "add", "LICENSE"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+    env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "HERDR_DEPLOY_ENV": str(env_file)}
+    res = subprocess.run(
+        ["bash", str(scripts / "deploy.sh"), "--dry-run"],
+        cwd=str(repo),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "[dry-run] find herdr" in res.stdout
+    assert (mod_dir / "gpui-kit.d.ts").read_text(encoding="utf-8") == "sentinel-dts\n"
+    assert (mod_dir / "jsconfig.json").read_text(encoding="utf-8") == '{"sentinel": true}\n'
+    assert not shim_log.exists(), f"Unexpected external commands ran: {shim_log.read_text(encoding='utf-8')}"

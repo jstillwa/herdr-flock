@@ -275,11 +275,10 @@ def validate_sums_url(url, repo):
 def safe_extract(tar_path, dest_dir):
     dest_res = dest_dir.resolve()
     with tarfile.open(tar_path, "r:*") as tf:
-        members = tf.getmembers()
-        if len(members) > MAX_TAR_MEMBERS:
-            raise ValueError(f"Archive exceeds {MAX_TAR_MEMBERS} members")
         validated, pre_bytes = [], 0
-        for m in members:
+        for count, m in enumerate(tf, 1):
+            if count > MAX_TAR_MEMBERS:
+                raise ValueError(f"Archive exceeds {MAX_TAR_MEMBERS} members")
             if m.issym() or m.islnk() or not (m.isreg() or m.isdir()):
                 raise ValueError(f"Disallowed archive entry type: {m.name}")
             if m.isreg():

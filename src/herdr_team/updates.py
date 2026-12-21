@@ -445,6 +445,7 @@ def fetch_github_updates(
     interval_hours: int = 6,
     http_get: HttpGetFn | None = None,
     now_ts: float | None = None,
+    persist_cache: bool = True,
 ) -> dict[str, Any]:
     """Fetch and cache GitHub releases and ``main`` commit metadata using conditional ETags."""
     clean_repo = validate_github_repo_slug(repo)
@@ -488,7 +489,8 @@ def fetch_github_updates(
     }
     if errors:
         payload["error_checked_at"] = utc_iso(now)
-    atomic_write_text(dest, json.dumps(payload, indent=2) + "\n", mode=0o600)
+    if persist_cache:
+        atomic_write_text(dest, json.dumps(payload, indent=2) + "\n", mode=0o600)
     return payload
 
 

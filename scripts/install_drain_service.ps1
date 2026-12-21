@@ -52,9 +52,11 @@ $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
 if (
     $Interval -notmatch '^[0-9]+([.][0-9]+)?$' -or
     -not [double]::TryParse($Interval, [System.Globalization.NumberStyles]::Float, $invCulture, [ref]$parsedInterval) -or
+    [double]::IsNaN($parsedInterval) -or
+    [double]::IsInfinity($parsedInterval) -or
     $parsedInterval -lt 0.5
 ) {
-    [Console]::Error.WriteLine("error: invalid -Interval '$Interval' (expected number >= 0.5)")
+    [Console]::Error.WriteLine("error: invalid -Interval '$Interval' (expected finite number >= 0.5)")
     exit 2
 }
 

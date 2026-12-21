@@ -25,7 +25,7 @@ from herdr_team.commands._common import CliContext, _make_hub_client, _print_out
 from herdr_team.config import TeamConfig
 from herdr_team.herdr import HerdrError
 from herdr_team.hub_client import HubClient
-from herdr_team.updates import evaluate_update_status, fetch_github_updates
+from herdr_team.updates import empty_updates_payload, evaluate_update_status, fetch_github_updates
 
 
 @contextmanager
@@ -54,6 +54,8 @@ def _probe_hub_and_fetch_updates(
     *,
     repo: str,
     force: bool,
+    persist_cache: bool = True,
+    fetch_updates: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     hub_info: dict[str, Any] = {"reachable": False, "version": "", "git_sha": ""}
     cached: dict[str, Any] | None = None
@@ -68,7 +70,7 @@ def _probe_hub_and_fetch_updates(
         except Exception:
             hub_info["reachable"] = False
 
-    if hub_client is not None and hub_info["reachable"]:
+    if hub_client is not None and hub_info["reachable"] and fetch_updates:
         try:
             if force:
                 check_fn = getattr(hub_client, "check_updates", None)
@@ -92,12 +94,16 @@ def _probe_hub_and_fetch_updates(
             cached = None
 
     if cached is None:
-        cached = fetch_github_updates(
-            repo=repo,
-            cache_path=_local_update_cache_path(),
-            force=force,
-            interval_hours=cfg.upgrade.check_interval_hours,
-        )
+        if fetch_updates:
+            cached = fetch_github_updates(
+                repo=repo,
+                cache_path=_local_update_cache_path(),
+                force=force,
+                interval_hours=cfg.upgrade.check_interval_hours,
+                persist_cache=persist_cache,
+            )
+        else:
+            cached = empty_updates_payload(repo)
     return hub_info, cached
 
 
@@ -334,7 +340,14 @@ def _cmd_upgrade(args: argparse.Namespace, ctx: CliContext) -> int:
 
     try:
         with _try_open_hub_client(ctx.cfg, ctx.hub_client) as hub:
-            hub_info, cached = _probe_hub_and_fetch_updates(ctx.cfg, hub, repo=repo, force=False)
+            hub_info, cached = _probe_hub_and_fetch_updates(
+                ctx.cfg,
+                hub,
+                repo=repo,
+                force=False,
+                persist_cache=not dry_run,
+                fetch_updates=not (dry_run and bool(explicit_ref)),
+            )
             versions_before = _snapshot_versions(cli_info, mod_info, hub_info)
             target_ref, git_sha, sha256_url = _resolve_target_from_cache(
                 cached,

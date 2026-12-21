@@ -306,9 +306,16 @@ export default class VoiceAgent extends View {
     });
   }
 
+  warnIfMuted(cx) {
+    if (!shared("voice-agent.muted")) return false;
+    this.flashHeard(cx, "Speech is muted \u2014 turn Speech on to listen", null, 5000);
+    return true;
+  }
+
   readAll(cx) {
     const last = this.lastReply;
     if (!last) return;
+    if (this.warnIfMuted(cx)) return;
     this.stop(cx, last.terminal);
     this.lastReply = { ...last, summarized: false };
     this.say(last.terminal, last.text, cx, false, true);
@@ -329,9 +336,7 @@ export default class VoiceAgent extends View {
   // hooks are installed or that agent is enabled for auto-read.
   readLast(cx) {
     if (this.readingLast || this.mic !== "idle") return;
-    if (shared("voice-agent.muted")) {
-      return this.flashHeard(cx, "Speech is muted \u2014 turn Speech on to listen", null, 5000);
-    }
+    if (this.warnIfMuted(cx)) return;
     const to = this.readTarget();
     if (!to) return this.flashHeard(cx, "No agent terminal to read from", null, 0);
     this.stop(cx);
@@ -346,6 +351,7 @@ export default class VoiceAgent extends View {
       if (!rawCapture.trim()) {
         const cached = this.lastReplies[to]?.text;
         this.readingLast = null;
+        if (this.warnIfMuted(cx)) return;
         if (!cached) return this.flashHeard(cx, `Nothing to read in ${to}`, null, 6000);
         const useSummary = (shared("voice-agent.mode") ?? "summary") === "summary" && cached.length > SHORT;
         this.lastReply = { terminal: to, text: cached, summarized: useSummary };
@@ -356,6 +362,7 @@ export default class VoiceAgent extends View {
       const extracted = await parseLastReply(this.py, BIN, rawCapture, READ_LAST_TIMEOUT_MS, `${DATA}/state`);
       if (this.readingLast !== to) return;
       this.readingLast = null;
+      if (this.warnIfMuted(cx)) return;
 
       if (!extracted.fullOrFallback) {
         return this.flashHeard(cx, "Couldn't find an assistant reply on screen", null, 6000);
@@ -373,19 +380,18 @@ export default class VoiceAgent extends View {
     cx.notify();
   }
 
-  // While muted globally, replies for enabled agents wait in `held` until unmuted.
-  // Disabled agents never queue or hold stale replies unless forced by an explicit user click.
-  say(terminal, text, cx, summary = false, force = false) {
-    if (!force && !this.isEnabled(terminal)) return;
+  // Global mute blocks every speech path; bypassRouting only overrides per-agent selection.
+  say(terminal, text, cx, summary = false, bypassRouting = false) {
+    if (!bypassRouting && !this.isEnabled(terminal)) return;
     const sentences = chunks(text.slice(0, MAX_CHARS));
     if (!sentences.length) return;
     if (terminal !== "selection") this.lastTerminal = terminal;
-    if (!force && shared("voice-agent.muted")) {
-      if (terminal !== "selection") this.held[terminal] = sentences;
+    if (shared("voice-agent.muted")) {
+      if (!bypassRouting && terminal !== "selection") this.held[terminal] = sentences;
       cx.notify();
       return;
     }
-    this.jobs.push({ terminal, sentences, summary, force });
+    this.jobs.push({ terminal, sentences, summary, bypassRouting });
     this.next(cx);
   }
 
@@ -398,7 +404,7 @@ export default class VoiceAgent extends View {
   next(cx) {
     while (!this.current && this.jobs.length) {
       const candidate = this.jobs[0];
-      if (!candidate.force && !this.isEnabled(candidate.terminal)) {
+      if (!candidate.bypassRouting && !this.isEnabled(candidate.terminal)) {
         this.jobs.shift();
         continue;
       }
@@ -648,6 +654,7 @@ export default class VoiceAgent extends View {
         this.clipLast[which] = text;
         if (first || !changed || !text || !ours || text === this.lastSpoken || shared("voice-agent.muted") || looksSecret(text)) continue;
         if (!(await this.inTerminal(text, cx))) continue;
+        if (shared("voice-agent.muted")) continue;
         this.lastSpoken = text;
         this.stop(cx, "selection");
         this.say("selection", text, cx, false, true);
