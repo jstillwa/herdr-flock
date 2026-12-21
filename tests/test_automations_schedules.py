@@ -512,7 +512,6 @@ def test_automation_persistent_temp_team_execution_and_runs_filter(tmp_path: Pat
             assert due_runs[0]["terminal"] == "dev-box-01/t-temp"
             assert cli_calls[-1] == [
                 "spawn",
-                "coder",
                 "--task",
                 "Clean repo",
                 "--on",
@@ -523,6 +522,8 @@ def test_automation_persistent_temp_team_execution_and_runs_filter(tmp_path: Pat
                 "proj-a",
                 "--bypass-permissions",
                 "--json",
+                "--",
+                "coder",
             ]
 
             # 5. Team target mode
@@ -552,7 +553,6 @@ def test_automation_persistent_temp_team_execution_and_runs_filter(tmp_path: Pat
             assert cli_calls[-1] == [
                 "teams",
                 "launch",
-                "core-dev",
                 "--task",
                 "Audit codebase",
                 "--on",
@@ -563,6 +563,8 @@ def test_automation_persistent_temp_team_execution_and_runs_filter(tmp_path: Pat
                 "proj-a",
                 "--bypass-permissions",
                 "--json",
+                "--",
+                "core-dev",
             ]
 
             # Filter runs by automation_id

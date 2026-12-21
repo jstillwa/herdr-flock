@@ -98,20 +98,20 @@ def test_migration_v15_quarantines_mixed_legacy_rows_excludes_and_repairs_atomic
                 lead_addr="t0",
             )
 
-            a_wildcard = old_store.create_automation(
-                name="wildcard",
-                agent="coder",
-                prompt="check",
-                machine="",
-                next_run_at="2020-01-01T00:00:00+00:00",
-            )
-            a_legacy = old_store.create_automation(
-                name="legacy-target",
-                agent="coder",
-                prompt="check",
-                machine="local",
-                next_run_at="2020-01-01T00:00:00+00:00",
-            )
+            # Seed v14 automations directly (table predates v37 no_worktree column).
+            ts_v14 = "2020-01-01T00:00:00+00:00"
+            a_wildcard = {"id": "auto-wildcard"}
+            a_legacy = {"id": "auto-legacy"}
+            with old_store.db.tx() as conn:
+                conn.executemany(
+                    "INSERT INTO automations "
+                    "(id, name, agent, machine, prompt, next_run_at, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (a_wildcard["id"], "wildcard", "coder", "", "check", ts_v14, ts_v14, ts_v14),
+                        (a_legacy["id"], "legacy-target", "coder", "local", "check", ts_v14, ts_v14, ts_v14),
+                    ],
+                )
             ar_legacy = old_store.record_automation_run(
                 automation_id=a_legacy["id"],
                 status="succeeded",
