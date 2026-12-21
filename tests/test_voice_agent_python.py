@@ -96,3 +96,59 @@ def test_say_voice_spec_parsing() -> None:
         "gemini-2.5-pro-preview-tts",
         "Charon",
     )
+
+
+def test_wake_phrases_prefix_strip_and_chime(tmp_path: Path) -> None:
+    ws = _load_mod("wake_setup")
+
+    expanded = ws.expand_wake_phrases("Hey Herdr, computer")
+    assert expanded == ["hey herder", "hey herdr", "computer"]
+
+    assert ws.strip_wake_prefix("Hey Herder, run the unit tests!", ["hey herdr"]) == "run the unit tests!"
+    assert ws.strip_wake_prefix("Hey Herdr: check git status", ["hey herdr"]) == "check git status"
+    assert ws.strip_wake_prefix("Computer, deploy to staging", ["hey herdr, computer"]) == "deploy to staging"
+    assert ws.strip_wake_prefix("Hey Herder.", ["hey herdr"]) == ""
+    assert ws.strip_wake_prefix("Run the tests please", ["hey herdr"]) == "Run the tests please"
+
+    chime_path = tmp_path / "chime.wav"
+    ws.ensure_chime_wav(str(chime_path))
+    assert chime_path.is_file()
+    with wave.open(str(chime_path), "rb") as w:
+        assert w.getnchannels() == 1
+        assert w.getsampwidth() == 2
+        assert w.getframerate() == 24000
+        assert w.getnframes() > 2000
+
+
+def test_wake_vad_endpointing_and_tts_pause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import struct
+
+    wake = _load_mod("wake")
+
+    loud = struct.pack("<h", 4000) * wake.CHUNK_SAMPLES
+    quiet = struct.pack("<h", 20) * wake.CHUNK_SAMPLES
+    assert wake.pcm_rms(loud) > 3500
+    assert wake.pcm_rms(quiet) < 50
+
+    # 3 loud chunks followed by 20 quiet chunks -> endpoints after SILENCE_CHUNKS (15)
+    seq = iter([loud] * 3 + [quiet] * 25)
+    captured = wake.capture_until_silence(lambda: next(seq, b""), [quiet], noise_rms=100.0, chime_grace_chunks=0)
+    # 1 preroll + 3 loud + 15 quiet = 19 chunks
+    assert len(captured) == 19 * wake.CHUNK_BYTES
+
+    # All silence -> no-speech timeout returns empty bytes
+    silent_seq = iter([quiet] * 60)
+    none_captured = wake.capture_until_silence(
+        lambda: next(silent_seq, b""), [quiet], noise_rms=100.0, chime_grace_chunks=0
+    )
+    assert none_captured == b""
+
+    # TTS echo pause check via state/now.json
+    now_path = tmp_path / "now.json"
+    monkeypatch.setattr(wake.say_mod, "NOW", str(now_path))
+    assert wake.is_tts_playing() is False
+    now_path.write_text(json.dumps({"job": "1", "pid": os.getpid(), "done": False}), encoding="utf-8")
+    assert wake.is_tts_playing() is True
+    now_path.write_text(json.dumps({"job": "1", "pid": os.getpid(), "done": True}), encoding="utf-8")
+    assert wake.is_tts_playing() is False

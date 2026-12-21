@@ -12,6 +12,8 @@ import base64
 import io
 import json
 import os
+import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,14 +25,23 @@ DEFAULT_SUMMARY_MODEL = "claude-haiku-4-5-20251001"
 GOOGLE_DIRECT_BASE = "https://generativelanguage.googleapis.com"
 
 
-def _data_dir() -> str:
+def data_dir() -> str:
     return os.environ.get(
         "HERDR_VOICE_HOME",
         os.path.expanduser("~/.local/share/herdr-voice-agent"),
     )
 
 
-def _read_json(path: str) -> dict | list | None:
+_data_dir = data_dir
+
+
+def popen_hidden() -> dict:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+def read_json(path: str) -> dict | list | None:
     if not os.path.isfile(path):
         return None
     try:
@@ -38,6 +49,19 @@ def _read_json(path: str) -> dict | list | None:
             return json.load(f)
     except (OSError, ValueError):
         return None
+
+
+_read_json = read_json
+
+
+def write_json_atomic(path: str, payload: dict) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    os.replace(tmp, path)
 
 
 def _read_dotenv_key(path: str, names: tuple[str, ...]) -> str | None:
@@ -212,7 +236,7 @@ def _post_json(url: str, body: dict, headers: dict[str, str], timeout: int = 25)
         raise RuntimeError(f"API HTTP {e.code}: {detail}") from e
 
 
-def _pcm_to_wav(
+def pcm_to_wav(
     pcm_bytes: bytes,
     sample_rate: int = 24000,
     channels: int = 1,
@@ -225,6 +249,9 @@ def _pcm_to_wav(
         w.setframerate(sample_rate)
         w.writeframes(pcm_bytes)
     return buf.getvalue()
+
+
+_pcm_to_wav = pcm_to_wav
 
 
 def _looks_like_mp3(data: bytes) -> bool:

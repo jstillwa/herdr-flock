@@ -619,3 +619,91 @@ test("Follow focused watches parked Room/Peek agent in terminals() and cancels m
   assert.equal(view.current.terminal, "remote-1/t99");
   assert.equal(view.current.sentences[0], "Room done.");
 });
+
+test("Wake toggle runs on-demand setup, starts daemon, delivers transcript via hc send, and stops on close", async () => {
+  let wakeJson = JSON.stringify({ state: "stopped", event_id: "stale-startup", kind: "transcript", text: "old" });
+  let wakeReady = false;
+
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    readTextFileImpl: async (p) => {
+      if (String(p).endsWith("wake.json")) return wakeJson;
+      return null;
+    },
+    hcImpl: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+    execImpl: async (cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("wake.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: wakeReady }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("wake.py") && args?.[1] === "--setup") {
+        wakeReady = true;
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("wake.py") && args?.[1] === "--start") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, pid: 4242 }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  // Startup must NOT send stale wake transcript
+  assert.equal(env.hcCalls.length, 0);
+
+  // Clicking Wake when not yet installed runs --setup then --start
+  const tree1 = view.render(env.createCx());
+  const wakeBtn = findById(tree1, "wake");
+  assert.ok(wakeBtn);
+  wakeBtn._handlers.click({}, env.createCx());
+  await env.flushSpawns();
+
+  assert.equal(env.sharedMap.get("voice-agent.wake"), true);
+  assert.equal(env.execCalls.some((c) => c.args?.[0]?.endsWith("wake.py") && c.args?.[1] === "--setup"), true);
+  assert.equal(env.execCalls.some((c) => c.args?.[0]?.endsWith("wake.py") && c.args?.[1] === "--start"), true);
+  assert.equal(view.wake.state, "listening");
+
+  // Incoming wake transcript event auto-sends to focused agent t1 and deduplicates repeat sync
+  wakeJson = JSON.stringify({
+    state: "listening",
+    event_id: "ev-101",
+    kind: "transcript",
+    keyword: "HEY_HERDER",
+    text: "run the tests",
+  });
+  await view.wake.sync(env.createCx());
+  await view.wake.sync(env.createCx());
+  const sends = env.hcCalls.filter((c) => c.args[0] === "send");
+  assert.equal(sends.length, 1);
+  assert.deepEqual(sends[0].args, ["send", "--json", "t1", "run the tests"]);
+  assert.equal(view.heard?.text, "run the tests");
+  assert.equal(view.heard?.to, "t1");
+
+  // Updating phrase in Voices restarts wake daemon with new phrase on sync
+  const voicesView = new VoiceAgentVoices();
+  voicesView.init({}, env.createCx());
+  await env.flushSpawns();
+  const vTree = voicesView.render(env.createCx());
+  const compPreset = findById(vTree, "wake-preset-computer");
+  assert.ok(compPreset);
+  compPreset._handlers.click({}, env.createCx());
+  assert.equal(env.sharedMap.get("voice-agent.wake_phrase"), "computer");
+
+  await view.wake.sync(env.createCx());
+  const starts = env.execCalls.filter((c) => c.args?.[0]?.endsWith("wake.py") && c.args?.[1] === "--start");
+  assert.equal(starts.length, 2);
+  assert.equal(starts[1].args.includes("computer"), true);
+
+  // Closing the mod stops the wake daemon cleanly
+  await view.close();
+  assert.equal(env.execCalls.some((c) => c.args?.[0]?.endsWith("wake.py") && c.args?.[1] === "--stop"), true);
+});
