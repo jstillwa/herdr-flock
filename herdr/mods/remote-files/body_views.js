@@ -46,8 +46,10 @@ export function renderViewerHeader(view, t) {
         onSelect: (name, cx) => {
           view.machineMenuOpen = false;
           if (name !== view.machine) {
-            view.machine = name;
-            view.loadRemote(cx, { pathOverride: view.pathInput?.value?.() || view.path });
+            view.loadRemote(cx, {
+              machineOverride: name,
+              pathOverride: view.pathInput?.value?.() || view.path,
+            });
           } else {
             cx?.notify?.();
           }
@@ -206,7 +208,7 @@ export function renderViewerToolbar(view, t) {
       el.child(
         actionBtn(t, "rf-save", view.saving ? "Saving..." : "Save", {
           primary: view.dirty,
-          disabled: !view.dirty || view.saving || busyTransfer,
+          disabled: !view.dirty || view.saving || view.loading || busyTransfer,
           h: 24,
           px: 10,
           textSize: 11,
@@ -337,7 +339,7 @@ export function renderViewerBody(view, t) {
       .justify_center()
       .gap(8)
       .child(div().text_size(14).text_color(t.accent).frames(SPIN, 100).child(SPIN[0]))
-      .child(div().text_size(12.5).text_color(t.muted).child(`Loading ${view.path} from ${view.machine}...`));
+      .child(div().text_size(12.5).text_color(t.muted).child(`Loading ${view.pendingLoad?.path || view.path} from ${view.pendingLoad?.machine || view.machine}...`));
   }
 
   if (view.fileKind === "error") {

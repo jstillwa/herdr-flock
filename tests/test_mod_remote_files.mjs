@@ -652,3 +652,536 @@ test("8. RemoteFilesView defaults to focused remote terminal cwd on palette open
   assert.equal(localView.pathInput.value(), "/home/user");
   await localView.close();
 });
+
+test("9. C-144: staged saveRemoteTextFile fails closed on stat failure or missing verified SHA-256", async () => {
+  const largeText = "x".repeat(transferMod.INLINE_EDIT_CHAR_LIMIT + 100);
+  const largeNext = "y".repeat(transferMod.INLINE_EDIT_CHAR_LIMIT + 100);
+  const writeCalls = [];
+
+  // (a) statRemoteFile fails (!st.ok)
+  const env = resetHerdrTestEnv({
+    hcImpl: async (args) => {
+      if (args[0] === "exec" && args.includes("rf-stat")) {
+        return { code: 1, stdout: "", stderr: "network unreachable" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    execImpl: async (cmd, args) => {
+      if (cmd === "sh" && args.includes("rf-write")) writeCalls.push(args);
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const statFail = await transferMod.saveRemoteTextFile("dev-box-01", "/srv/big.txt", largeNext, {
+    expectedText: largeText,
+    expectedSha256: "a".repeat(64),
+    stagePath: "/tmp/rf-stage-test-1",
+  });
+  assert.equal(statFail.ok, false);
+  assert.match(statFail.error, /network unreachable/);
+  assert.equal(env.writeTextFileCalls.length, 0);
+  assert.equal(writeCalls.length, 0);
+
+  // (b) existing file lacks expectedSha256 baseline even when expectedText is non-null
+  env.hcImpl = async (args) => {
+    if (args[0] === "exec" && args.includes("rf-stat")) {
+      return {
+        code: 0,
+        stdout: `PATH\t/srv/big.txt\0STATUS\tfile\0SIZE\t${largeText.length}\0`,
+        stderr: "",
+      };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const noBaseline = await transferMod.saveRemoteTextFile("dev-box-01", "/srv/big.txt", largeNext, {
+    expectedText: largeText,
+    expectedSha256: "",
+    stagePath: "/tmp/rf-stage-test-2",
+  });
+  assert.equal(noBaseline.ok, false);
+  assert.equal(noBaseline.conflict, true);
+  assert.equal(env.writeTextFileCalls.length, 0);
+  assert.equal(writeCalls.length, 0);
+
+  // (c) expectedSha256 is set but remote stat returns empty SHA256
+  env.hcImpl = async (args) => {
+    if (args[0] === "exec" && args.includes("rf-stat")) {
+      return {
+        code: 0,
+        stdout: `PATH\t/srv/big.txt\0STATUS\tfile\0SIZE\t${largeText.length}\0SHA256\t\0`,
+        stderr: "",
+      };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const emptyRemoteHash = await transferMod.saveRemoteTextFile("dev-box-01", "/srv/big.txt", largeNext, {
+    expectedText: largeText,
+    expectedSha256: "a".repeat(64),
+    stagePath: "/tmp/rf-stage-test-3",
+  });
+  assert.equal(emptyRemoteHash.ok, false);
+  assert.equal(emptyRemoteHash.conflict, true);
+  assert.equal(env.writeTextFileCalls.length, 0);
+  assert.equal(writeCalls.length, 0);
+});
+
+test("10. C-145: cancelling host switch with unsaved edits keeps view.machine on original host", async () => {
+  const editTargets = [];
+  let resolveBoxB = null;
+  const env = resetHerdrTestEnv({
+    props: { machine: "box-a", path: "/srv/doc.txt", overlay: "ov-c145" },
+    machines: [
+      { name: "box-a", layout: "ready" },
+      { name: "box-b", layout: "ready" },
+    ],
+    hcImpl: async (args) => {
+      if (args[0] === "exec" && args.includes("rf-stat")) {
+        const on = args[args.indexOf("--on") + 1];
+        const p = args[args.length - 2];
+        if (on === "box-b" && resolveBoxB) {
+          await resolveBoxB.promise;
+        }
+        return { code: 0, stdout: `PATH\t${p}\0STATUS\tfile\0SIZE\t2\0SHA256\t${"a".repeat(64)}\0`, stderr: "" };
+      }
+      if (args[0] === "file" && args[1] === "read") {
+        const on = args[args.indexOf("--on") + 1];
+        return { code: 0, stdout: JSON.stringify({ first: 1, last: 1, lines: 1, text: on === "box-b" ? "B1" : "A1" }), stderr: "" };
+      }
+      if (args[0] === "file" && args[1] === "edit") {
+        editTargets.push(args[args.indexOf("--on") + 1]);
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const view = new RemoteFilesView();
+  view.init(env.props, env.createCx());
+  await env.flushSpawns();
+  assert.equal(view.machine, "box-a");
+
+  // Edit file so view is dirty
+  view.editorState.set_value("A2");
+  view.editorState._emit("change", {}, env.createCx());
+  assert.equal(view.dirty, true);
+
+  // Open machine popup and pick box-b -> prompts discard without mutating view.machine
+  let tree = renderWithGuard(env, () => view.render(env.createCx()));
+  findById(tree, "rf-machine-trigger")._handlers.click(null, env.createCx());
+  tree = renderWithGuard(env, () => view.render(env.createCx()));
+  findById(tree, "rf-machine-item-1")._handlers.click(null, env.createCx());
+  assert.equal(view.machine, "box-a");
+  assert.equal(view.pendingConfirm?.kind, "discard-edits");
+  assert.equal(view.pendingConfirm?.nextMachine, "box-b");
+
+  // Cancel -> Save targets box-a (never box-b)
+  tree = renderWithGuard(env, () => view.render(env.createCx()));
+  findById(tree, "rf-confirm-cancel")._handlers.click(null, env.createCx());
+  assert.equal(view.machine, "box-a");
+  assert.equal(view.pendingConfirm, null);
+
+  tree = renderWithGuard(env, () => view.render(env.createCx()));
+  findById(tree, "rf-save")._handlers.click(null, env.createCx());
+  await env.flushSpawns();
+  assert.deepEqual(editTargets, ["box-a"]);
+  assert.equal(view.dirty, false);
+
+  // Edit again, pick box-b, confirm discard -> machine stays box-a until box-b load completes
+  view.editorState.set_value("A3");
+  view.editorState._emit("change", {}, env.createCx());
+  let releaseBoxB;
+  resolveBoxB = { promise: new Promise((r) => { releaseBoxB = r; }) };
+
+  tree = renderWithGuard(env, () => view.render(env.createCx()));
+  findById(tree, "rf-machine-trigger")._handlers.click(null, env.createCx());
+  tree = renderWithGuard(env, () => view.render(env.createCx()));
+  findById(tree, "rf-machine-item-1")._handlers.click(null, env.createCx());
+  tree = renderWithGuard(env, () => view.render(env.createCx()));
+  findById(tree, "rf-confirm-discard")._handlers.click(null, env.createCx());
+  assert.equal(view.loading, true);
+  assert.equal(view.machine, "box-a");
+  assert.equal(view.pendingLoad?.machine, "box-b");
+
+  releaseBoxB();
+  await env.flushSpawns();
+  assert.equal(view.loading, false);
+  assert.equal(view.machine, "box-b");
+  assert.equal(view.loadedText, "B1");
+  await view.close();
+});
+
+test("11. C-146: save completion recomputes dirty against live editor buffer and guards same document", async () => {
+  let editDeferred = null;
+  let editStarted = null;
+  const shaV1 = "1".repeat(64);
+  const shaV2 = "2".repeat(64);
+  let statCount = 0;
+  const env = resetHerdrTestEnv({
+    props: { machine: "box-a", path: "/srv/note.txt", overlay: "ov-c146" },
+    machines: [{ name: "box-a", layout: "ready" }],
+    hcImpl: async (args) => {
+      if (args[0] === "exec" && args.includes("rf-stat")) {
+        statCount += 1;
+        const p = args[args.length - 2];
+        const sha = statCount >= 3 ? shaV2 : shaV1;
+        return { code: 0, stdout: `PATH\t${p}\0STATUS\tfile\0SIZE\t2\0SHA256\t${sha}\0`, stderr: "" };
+      }
+      if (args[0] === "file" && args[1] === "read") {
+        return { code: 0, stdout: JSON.stringify({ first: 1, last: 1, lines: 1, text: "v0" }), stderr: "" };
+      }
+      if (args[0] === "file" && args[1] === "edit") {
+        editStarted?.();
+        await editDeferred.promise;
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const view = new RemoteFilesView();
+  view.init(env.props, env.createCx());
+  await env.flushSpawns();
+
+  // Edit to v1 and start saving
+  let releaseEdit;
+  let markEditStarted;
+  editDeferred = { promise: new Promise((r) => { releaseEdit = r; }) };
+  const editReady = new Promise((r) => { markEditStarted = r; });
+  editStarted = markEditStarted;
+  view.editorState.set_value("v1");
+  view.editorState._emit("change", {}, env.createCx());
+  view.saveFile(env.createCx());
+  assert.equal(view.saving, true);
+  await editReady;
+
+  // User edits buffer to v2 while save of v1 is still in flight
+  view.editorState.set_value("v2");
+  view.editorState._emit("change", {}, env.createCx());
+  assert.equal(view.dirty, true);
+
+  // Resolve save of v1 -> loadedText is v1, dirty MUST stay true because buffer is v2
+  releaseEdit();
+  await env.flushSpawns();
+  assert.equal(view.saving, false);
+  assert.equal(view.loadedText, "v1");
+  assert.equal(view.sha256, shaV2);
+  assert.equal(view.editorState.value(), "v2");
+  assert.equal(view.dirty, true);
+
+  // If document reloads mid-save, stale save completion must not overwrite new doc metadata
+  let releaseEdit2;
+  editDeferred = { promise: new Promise((r) => { releaseEdit2 = r; }) };
+  const editReady2 = new Promise((r) => { markEditStarted = r; });
+  editStarted = markEditStarted;
+  const origHc = env.hcImpl;
+  env.hcImpl = async (args) => {
+    if (args[0] === "file" && args[1] === "read") {
+      return { code: 0, stdout: JSON.stringify({ first: 1, last: 1, lines: 1, text: "reloaded" }), stderr: "" };
+    }
+    return origHc(args);
+  };
+  view.saveFile(env.createCx());
+  await editReady2;
+  view.loadRemote(env.createCx(), { pathOverride: "/srv/note.txt", force: true });
+  await Promise.resolve();
+  await Promise.resolve();
+  releaseEdit2();
+  await env.flushSpawns();
+  assert.equal(view.loadedText, "reloaded");
+  assert.equal(view.dirty, false);
+  await view.close();
+});
+
+test("12. C-147: loadRemote keeps committed path/machine until load completes and blocks saveFile while loading", async () => {
+  let releaseSecondRead = null;
+  let editCalls = 0;
+  let readErr = false;
+  const env = resetHerdrTestEnv({
+    props: { machine: "box-a", path: "/srv/a.txt", overlay: "ov-c147" },
+    machines: [
+      { name: "box-a", layout: "ready" },
+      { name: "box-b", layout: "ready" },
+    ],
+    hcImpl: async (args) => {
+      if (args[0] === "exec" && args.includes("rf-stat")) {
+        const p = args[args.length - 2];
+        if (p === "/srv/b.txt" && releaseSecondRead) {
+          await releaseSecondRead.promise;
+        }
+        if (p === "/srv/b.txt" && readErr) {
+          return { code: 1, stdout: "", stderr: "permission denied" };
+        }
+        return { code: 0, stdout: `PATH\t${p}\0STATUS\tfile\0SIZE\t6\0SHA256\t${"f".repeat(64)}\0`, stderr: "" };
+      }
+      if (args[0] === "file" && args[1] === "read") {
+        const p = args[args.length - 1];
+        return { code: 0, stdout: JSON.stringify({ first: 1, last: 1, lines: 1, text: p === "/srv/b.txt" ? "file-B" : "file-A" }), stderr: "" };
+      }
+      if (args[0] === "file" && args[1] === "edit") {
+        editCalls += 1;
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const view = new RemoteFilesView();
+  view.init(env.props, env.createCx());
+  await env.flushSpawns();
+  assert.equal(view.path, "/srv/a.txt");
+  view.editorState.set_value("edited-A");
+  view.editorState._emit("change", {}, env.createCx());
+
+  // Start forced load to /srv/b.txt (pending)
+  let finishB;
+  releaseSecondRead = { promise: new Promise((r) => { finishB = r; }) };
+  readErr = true;
+  view.loadRemote(env.createCx(), { machineOverride: "box-b", pathOverride: "/srv/b.txt", force: true });
+  assert.equal(view.loading, true);
+  assert.equal(view.machine, "box-a");
+  assert.equal(view.path, "/srv/a.txt");
+  assert.deepEqual(view.pendingLoad, { machine: "box-b", path: "/srv/b.txt" });
+
+  // Loading body displays pending target; direct saveFile AND Cmd+S are blocked
+  const loadingTree = renderWithGuard(env, () => view.render(env.createCx()));
+  assert.match(collectText(loadingTree).join(" "), /Loading \/srv\/b\.txt from box-b/);
+  view.saveFile(env.createCx());
+  view.saveFile(env.createCx(), { forceOverwrite: true });
+  const root = findById(loadingTree, "remote-files-root");
+  root._handlers.key_down({ key: "s", modifiers: { control: true } }, env.createCx());
+  assert.equal(view.saving, false);
+  assert.equal(editCalls, 0);
+
+  // Error commits target so Retry targets box-b:/srv/b.txt and clears old buffer metadata
+  finishB();
+  await env.flushSpawns();
+  assert.equal(editCalls, 0);
+  assert.equal(view.loading, false);
+  assert.equal(view.fileKind, "error");
+  assert.equal(view.machine, "box-b");
+  assert.equal(view.path, "/srv/b.txt");
+  assert.equal(view.loadedText, null);
+  assert.equal(view.sha256, "");
+  assert.equal(view.dirty, false);
+  assert.match(view.errorMsg, /permission denied/);
+  await view.close();
+});
+
+test(
+  "13. C-148: atomic no-clobber finalize refuses to overwrite concurrently created files",
+  { skip: process.platform === "win32" ? "POSIX ln no-clobber requires POSIX filesystem" : false },
+  async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rf-noclobber-"));
+    try {
+      // (a) Real POSIX /bin/sh LOCAL_FINALIZE_SH tests
+      const tmp1 = path.join(tmpDir, "a.tmp");
+      const dest1 = path.join(tmpDir, "a.txt");
+      fs.writeFileSync(tmp1, "new-content");
+      fs.writeFileSync(dest1, "existing-content");
+      let caught = null;
+      try {
+        execFileSync("sh", ["-c", transferMod.LOCAL_FINALIZE_SH, "rf-mv", tmp1, dest1, "0"], {
+          encoding: "utf8",
+          stdio: "pipe",
+        });
+      } catch (e) {
+        caught = e;
+      }
+      assert.ok(caught, "Expected non-zero exit when destination already exists");
+      assert.equal(caught.status, 17);
+      assert.match(String(caught.stderr), /RF_EXISTS/);
+      assert.equal(fs.readFileSync(dest1, "utf8"), "existing-content");
+      assert.equal(fs.existsSync(tmp1), true);
+
+      // Dangling symlink also fails closed without clobbering
+      const tmpSym = path.join(tmpDir, "s.tmp");
+      const destSym = path.join(tmpDir, "dangling");
+      fs.writeFileSync(tmpSym, "payload");
+      fs.symlinkSync("/nonexistent-target-rf", destSym);
+      let symErr = null;
+      try {
+        execFileSync("sh", ["-c", transferMod.LOCAL_FINALIZE_SH, "rf-mv", tmpSym, destSym, "0"], {
+          encoding: "utf8",
+          stdio: "pipe",
+        });
+      } catch (e) {
+        symErr = e;
+      }
+      assert.ok(symErr);
+      assert.equal(symErr.status, 17);
+      assert.equal(fs.readlinkSync(destSym), "/nonexistent-target-rf");
+
+      // overwrite="1" replaces atomically
+      execFileSync("sh", ["-c", transferMod.LOCAL_FINALIZE_SH, "rf-mv", tmp1, dest1, "1"]);
+      assert.equal(fs.readFileSync(dest1, "utf8"), "new-content");
+      assert.equal(fs.existsSync(tmp1), false);
+
+      // Missing dest with overwrite="0" publishes and removes temp link
+      const tmpNew = path.join(tmpDir, "n.tmp");
+      const destNew = path.join(tmpDir, "n.txt");
+      fs.writeFileSync(tmpNew, "fresh");
+      execFileSync("sh", ["-c", transferMod.LOCAL_FINALIZE_SH, "rf-mv", tmpNew, destNew, "0"]);
+      assert.equal(fs.readFileSync(destNew, "utf8"), "fresh");
+      assert.equal(fs.existsSync(tmpNew), false);
+
+      // (b) downloadRemoteFile and uploadLocalFile pass "0" and map exit 17 to { ok: false, exists: true }
+      const sha = "a".repeat(64);
+      const dlRm = [];
+      const ulRm = [];
+      let dlOverwriteArg = null;
+      let ulOverwriteArg = null;
+      const env = resetHerdrTestEnv({
+        hcImpl: async (args) => {
+          if (args[0] === "exec" && args.includes("rf-stat")) {
+            const p = args[args.length - 2];
+            if (p.includes(".part.")) {
+              return { code: 0, stdout: `PATH\t${p}\0STATUS\tfile\0SIZE\t5\0SHA256\t${sha}\0`, stderr: "" };
+            }
+            if (p === "/srv/ul-dest.bin") {
+              return { code: 0, stdout: `PATH\t${p}\0STATUS\tmissing\0`, stderr: "" };
+            }
+            return { code: 0, stdout: `PATH\t${p}\0STATUS\tfile\0SIZE\t5\0SHA256\t${sha}\0`, stderr: "" };
+          }
+          if (args[0] === "exec" && args.includes("rf-ul-init")) {
+            return { code: 0, stdout: "/srv/ul-dest.bin.part.XYZ\n", stderr: "" };
+          }
+          if (args[0] === "exec" && args.includes("rf-ul-mv")) {
+            ulOverwriteArg = args[args.length - 1];
+            return { code: 17, stdout: "", stderr: "RF_EXISTS: destination already exists\n" };
+          }
+          if (args[0] === "exec" && args.includes("rm")) {
+            ulRm.push(args);
+            return { code: 0, stdout: "", stderr: "" };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+        execImpl: async (cmd, args) => {
+          if (cmd === "sh" && args.includes("rf-lstat")) {
+            const p = args[args.indexOf("rf-lstat") + 1];
+            if (p.includes(".part.") || p === "/tmp/local-src.bin") {
+              return { code: 0, stdout: `PATH\t${p}\0STATUS\tfile\0SIZE\t5\0SHA256\t${sha}\0`, stderr: "" };
+            }
+            return { code: 0, stdout: `PATH\t${p}\0STATUS\tmissing\0`, stderr: "" };
+          }
+          if (cmd === "sh" && args.includes("rf-dl-init")) {
+            return { code: 0, stdout: "/tmp/dl-dest.bin.part.XYZ\n", stderr: "" };
+          }
+          if (cmd === "sh" && args.includes("rf-dl-mv")) {
+            dlOverwriteArg = args[args.length - 1];
+            return { code: 17, stdout: "", stderr: "RF_EXISTS: destination already exists\n" };
+          }
+          if (cmd === "rm") {
+            dlRm.push(args);
+            return { code: 0, stdout: "", stderr: "" };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      });
+
+      const dlRes = await transferMod.downloadRemoteFile("box-a", "/srv/src.bin", "/tmp/dl-dest.bin", {
+        overwrite: false,
+      });
+      assert.equal(dlRes.ok, false);
+      assert.equal(dlRes.exists, true);
+      assert.equal(dlOverwriteArg, "0");
+      assert.equal(dlRm.length, 1);
+
+      const ulRes = await transferMod.uploadLocalFile("box-a", "/tmp/local-src.bin", "/srv/ul-dest.bin", {
+        overwrite: false,
+      });
+      assert.equal(ulRes.ok, false);
+      assert.equal(ulRes.exists, true);
+      assert.equal(ulOverwriteArg, "0");
+      assert.equal(ulRm.length, 1);
+      assert.ok(env.hcCalls.every((c) => !(c[0] === "exec" && c.includes("mv"))));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  },
+);
+
+test("14. C-149: cancellation during final SHA-256 verification prevents finalize and cleans temp file", async () => {
+  const sha = "b".repeat(64);
+
+  // Download cancelled during statLocalFile verification
+  let dlCancelled = false;
+  let dlMvCalls = 0;
+  const dlRmCalls = [];
+  const env = resetHerdrTestEnv({
+    hcImpl: async (args) => {
+      if (args[0] === "exec" && args.includes("rf-stat")) {
+        return { code: 0, stdout: `PATH\t/srv/a.bin\0STATUS\tfile\0SIZE\t5\0SHA256\t${sha}\0`, stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    execImpl: async (cmd, args) => {
+      if (cmd === "sh" && args.includes("rf-lstat")) {
+        const p = args[args.indexOf("rf-lstat") + 1];
+        if (p.includes(".part.")) {
+          dlCancelled = true;
+          return { code: 0, stdout: `PATH\t${p}\0STATUS\tfile\0SIZE\t5\0SHA256\t${sha}\0`, stderr: "" };
+        }
+        return { code: 0, stdout: `PATH\t${p}\0STATUS\tmissing\0`, stderr: "" };
+      }
+      if (cmd === "sh" && args.includes("rf-dl-init")) {
+        return { code: 0, stdout: "/tmp/a.bin.part.CAN\n", stderr: "" };
+      }
+      if (cmd === "sh" && args.includes("rf-dl-mv")) {
+        dlMvCalls += 1;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd === "rm") {
+        dlRmCalls.push(args);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const dlRes = await transferMod.downloadRemoteFile("box-a", "/srv/a.bin", "/tmp/a.bin", {
+    isCancelled: () => dlCancelled,
+  });
+  assert.equal(dlRes.ok, false);
+  assert.equal(dlRes.cancelled, true);
+  assert.equal(dlMvCalls, 0);
+  assert.equal(dlRmCalls.length, 1);
+
+  // Upload cancelled during statRemoteFile verification
+  let ulCancelled = false;
+  let ulMvCalls = 0;
+  const ulRmCalls = [];
+  env.hcImpl = async (args) => {
+    if (args[0] === "exec" && args.includes("rf-stat")) {
+      const p = args[args.length - 2];
+      if (p.includes(".part.")) {
+        ulCancelled = true;
+        return { code: 0, stdout: `PATH\t${p}\0STATUS\tfile\0SIZE\t5\0SHA256\t${sha}\0`, stderr: "" };
+      }
+      return { code: 0, stdout: `PATH\t${p}\0STATUS\tmissing\0`, stderr: "" };
+    }
+    if (args[0] === "exec" && args.includes("rf-ul-init")) {
+      return { code: 0, stdout: "/srv/b.bin.part.CAN\n", stderr: "" };
+    }
+    if (args[0] === "exec" && args.includes("rf-ul-mv")) {
+      ulMvCalls += 1;
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    if (args[0] === "exec" && args.includes("rm")) {
+      ulRmCalls.push(args);
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  env.execImpl = async (cmd, args) => {
+    if (cmd === "sh" && args.includes("rf-lstat")) {
+      const p = args[args.indexOf("rf-lstat") + 1];
+      return { code: 0, stdout: `PATH\t${p}\0STATUS\tfile\0SIZE\t5\0SHA256\t${sha}\0`, stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const ulRes = await transferMod.uploadLocalFile("box-a", "/tmp/b.bin", "/srv/b.bin", {
+    isCancelled: () => ulCancelled,
+  });
+  assert.equal(ulRes.ok, false);
+  assert.equal(ulRes.cancelled, true);
+  assert.equal(ulMvCalls, 0);
+  assert.equal(ulRmCalls.length, 1);
+});
