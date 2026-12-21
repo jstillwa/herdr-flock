@@ -829,8 +829,8 @@ test("8. DATA_VERSION advances whenever background/detached work settles (succes
   assert.ok(verOf(envMq) > vAfterTick, "Merge Queue process settle must bump DATA_VERSION");
 });
 
-test("9. Custom onSuccess handlers (MQ Retry/Cancel, Automations toggle, Memory delete) clear pending overlays even when refreshHubAfterMutation fails/no-ops", async () => {
-  // 9a. Merge Queue Retry & Cancel clear overlays when refreshHubAfterMutation rejects or no-ops
+test("9. Custom onSuccess handlers (MQ Retry/Cancel, Automations toggle, Memory delete) clear pending overlays before requestHubRefresh fires", async () => {
+  // 9a. Merge Queue Retry & Cancel clear overlays before synchronous requestHubRefresh runs
   const envMq = resetHerdrTestEnv();
   const mqState = makeBaseState({
     hubFeatures: ["merge_queue"],
@@ -840,24 +840,31 @@ test("9. Custom onSuccess handlers (MQ Retry/Cancel, Automations toggle, Memory 
     ],
   });
   const mqView = createView("panel", { view: "config" }, mqState);
-  mqView.refreshHubAfterMutation = async () => { throw new Error("304 / deferred"); };
+  let mqRefreshCalls = 0;
+  mqView.requestHubRefresh = () => {
+    mqRefreshCalls += 1;
+    assert.equal(uiMod.hasPendingOverlay(mqView.client, "mergeQueue", "mq-r"), false, "Retry must clear overlay before refresh");
+    assert.equal(uiMod.hasPendingOverlay(mqView.client, "mergeQueue", "mq-c"), false, "Cancel must clear overlay before refresh");
+  };
   mqView.client.retryMergeQueue = async () => ({ id: "mq-r", branch: "feat/r", status: "queued", phase: "queued" });
   mqView.client.cancelMergeQueue = async () => ({ id: "mq-c", branch: "feat/c", status: "cancelled", phase: "cancelled" });
 
   let mqTree = renderWithGuard(envMq, () => configMod.renderConfig(mqView, envMq.createCx(), envMq.theme, mqState));
   findById(mqTree, "config-mq-retry-mq-r")._handlers.click({}, envMq.createCx());
   await envMq.flushSpawns();
-  assert.equal(uiMod.hasPendingOverlay(mqView.client, "mergeQueue", "mq-r"), false, "Retry must clear overlay even if refresh fails");
+  assert.equal(mqRefreshCalls, 1);
+  assert.equal(uiMod.hasPendingOverlay(mqView.client, "mergeQueue", "mq-r"), false, "Retry must clear overlay even when refresh is deferred");
   assert.equal(mqState.mergeQueue[0].status, "queued");
   mqTree = renderWithGuard(envMq, () => configMod.renderConfig(mqView, envMq.createCx(), envMq.theme, mqState));
   assert.ok(findById(mqTree, "config-mq-cancel-mq-r")._handlers.click, "unlocked Cancel button must be clickable after Retry settles");
 
   findById(mqTree, "config-mq-cancel-mq-c")._handlers.click({}, envMq.createCx());
   await envMq.flushSpawns();
-  assert.equal(uiMod.hasPendingOverlay(mqView.client, "mergeQueue", "mq-c"), false, "Cancel must clear overlay even if refresh fails");
+  assert.equal(mqRefreshCalls, 2);
+  assert.equal(uiMod.hasPendingOverlay(mqView.client, "mergeQueue", "mq-c"), false, "Cancel must clear overlay even when refresh is deferred");
   assert.equal(mqState.mergeQueue[1].status, "cancelled");
 
-  // 9b. Automations toggle clears overlay when refreshHubAfterMutation no-ops/rejects so toggle is immediately re-clickable
+  // 9b. Automations toggle clears overlay before requestHubRefresh so toggle is immediately re-clickable
   const envAuto = resetHerdrTestEnv();
   const autoState = makeBaseState({
     automations: [
@@ -865,12 +872,17 @@ test("9. Custom onSuccess handlers (MQ Retry/Cancel, Automations toggle, Memory 
     ],
   });
   const autoView = createView("panel", { view: "automations" }, autoState);
-  autoView.refreshHubAfterMutation = () => Promise.resolve(null);
+  let autoRefreshCalls = 0;
+  autoView.requestHubRefresh = () => {
+    autoRefreshCalls += 1;
+    assert.equal(uiMod.hasPendingOverlay(autoView.client, "automation", "a-clr"), false, "Automations toggle must clear overlay before refresh");
+  };
   autoView.client.updateAutomation = async (id, patch) => ({ ...autoState.automations[0], ...patch });
   let autoTree = renderWithGuard(envAuto, () => automationsMod.renderAutomations(autoView, envAuto.createCx(), envAuto.theme, autoState));
   await envAuto.flushSpawns();
   findById(autoTree, "auto-switch-sched-a-clr")._handlers.click({}, envAuto.createCx());
   await envAuto.flushSpawns();
+  assert.equal(autoRefreshCalls, 1);
   assert.equal(uiMod.hasPendingOverlay(autoView.client, "automation", "a-clr"), false, "Automations toggle must clear overlay on settle");
   assert.equal(autoState.automations[0].enabled, false);
   autoTree = renderWithGuard(envAuto, () => automationsMod.renderAutomations(autoView, envAuto.createCx(), envAuto.theme, autoState));
@@ -883,7 +895,11 @@ test("9. Custom onSuccess handlers (MQ Retry/Cancel, Automations toggle, Memory 
     notes: [{ id: "n-clr", agent: "coder", kind: "note", title: "Note", body: "b" }],
   });
   const memView = createView("panel", { view: "memory" }, memState);
-  memView.refreshHubAfterMutation = async () => { throw new Error("hub deferred"); };
+  let memRefreshCalls = 0;
+  memView.requestHubRefresh = () => {
+    memRefreshCalls += 1;
+    assert.equal(uiMod.hasPendingOverlay(memView.client, "note", "n-clr"), false, "hub note delete must clear overlay before refresh");
+  };
   memView.client.deleteMemory = async () => ({});
   memView.client.deleteNote = async () => ({});
 
@@ -901,6 +917,7 @@ test("9. Custom onSuccess handlers (MQ Retry/Cancel, Automations toggle, Memory 
   memTree = renderWithGuard(envMem, () => memoryMod.renderMemory(memView, envMem.createCx(), envMem.theme, memState));
   findById(memTree, "mem-del-note-n-clr")._handlers.click({}, envMem.createCx());
   await envMem.flushSpawns();
+  assert.equal(memRefreshCalls, 1);
   assert.equal(uiMod.hasPendingOverlay(memView.client, "note", "n-clr"), false, "hub note delete must clear overlay");
 });
 

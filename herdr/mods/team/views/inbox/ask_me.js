@@ -7,7 +7,7 @@ import { clearPendingOverlay, commitOverlayInState } from "../../client_optimist
 import { beadProjectSlug, hasNeedsHumanLabel } from "../helpers/beads.js";
 import { focusAgentInRoom, getIdentityContext, truncateText } from "../helpers.js";
 import { resolveQuestionTerminalContext } from "./attention_evidence.js";
-import { btn, bumpDataVersion, hasPendingOverlay, renderCopyBtn, runOptimistic } from "../ui.js";
+import { btn, bumpDataVersion, hasPendingOverlay, renderCopyBtn, runOptimistic, requestHubRefresh } from "../ui.js";
 
 function getAskBusySet(ib) {
   if (!ib.askBusyQids) ib.askBusyQids = new Set();
@@ -192,11 +192,7 @@ export function submitQuestionAnswer(view, cx, q) {
       if (!result?.bd_sync_scheduled) {
         scheduleAnswerBdFallback(view, q, answerText, sleepOpts);
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (err, errMsg, registered) => {
       busySet.delete(q.id);
@@ -206,11 +202,7 @@ export function submitQuestionAnswer(view, cx, q) {
           commitOverlayInState(view.client, spec);
         }
         ib.askError = "This question has already been answered.";
-        if (typeof view.refreshHubAfterMutation === "function") {
-          void view.refreshHubAfterMutation().catch(() => null);
-        } else {
-          view.bumpRefresh({ hubOnly: true });
-        }
+        requestHubRefresh(view);
         return;
       }
       if (prevChosen.size > 0) ib.chosenByQid[q.id] = prevChosen;

@@ -4,7 +4,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { checking, terminals } from "herdr";
 import { SCHEDULE_KINDS } from "../../constants.js";
-import { btn, isBusyKey, pill, runBusyKey, toggleSwitch, checkboxRow, fieldLabel, inputBox, textareaBox, setField } from "../ui.js";
+import { btn, isBusyKey, pill, runBusyKey, toggleSwitch, checkboxRow, fieldLabel, inputBox, textareaBox, setField, requestHubRefresh } from "../ui.js";
 import { openBeadDetail, focusAgentInRoom, formatShortTime, getIdentityContext, hasHubFeature, isCanonicalMachine, isCanonicalTerminal, normalizeMachineId, routeForCanonicalTerminal } from "../helpers.js";
 import { hydrateTargetState, renderTargetSection } from "./target_section.js";
 
@@ -277,20 +277,12 @@ export function saveSchedule(view, cx, state) {
         ? await view.client.createAutomation(payload, sleepOpts)
         : await view.client.updateAutomation(targetId, payload, sleepOpts);
       if ((st.loadSeq || 0) !== myLoadSeq) {
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
         return;
       }
       loadScheduleIntoEditor(view, saved || payload, false, { preserveFeedback: true });
       st.status = `Saved schedule "${saved?.name || name}"`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }

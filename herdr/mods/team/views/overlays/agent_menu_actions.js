@@ -2,7 +2,7 @@
 
 import { checking, closeOverlay, notify, run, shared, setShared } from "herdr";
 import { SHARED_KEYS } from "../../constants.js";
-import { runBusyKey } from "../ui.js";
+import { runBusyKey, requestHubRefresh } from "../ui.js";
 import { indexBy } from "../helpers.js";
 import { resolveDefaultRepoForMachine } from "./shell.js";
 import { submitAddTeamAgent } from "./add_team_agent.js";
@@ -233,11 +233,7 @@ export function runCloneTeam(view, cx, target, ctx = {}) {
       setShared(SHARED_KEYS.VIEW, "agents");
       run("layout.select", { stack: "team-stage", child: "panel-stage" });
 
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else if (typeof view.bumpRefresh === "function") {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
 
       const mirrorNote = saved?._mirrorWarning
         ? ` (local mirror warning: ${saved._mirrorWarning})`

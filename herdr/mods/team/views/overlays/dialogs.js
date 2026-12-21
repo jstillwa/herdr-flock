@@ -11,7 +11,7 @@ import {
   updateStateForBeadColumn,
 } from "../../client_optimistic.js";
 import { SHARED_KEYS, SENTINELS } from "../../constants.js";
-import { btn, bindField, bumpDataVersion, fieldLabel, inputBox, runOptimistic } from "../ui.js";
+import { btn, bindField, bumpDataVersion, fieldLabel, inputBox, runOptimistic, requestHubRefresh } from "../ui.js";
 import {
   collectProjects,
   beadMatchesProject,
@@ -469,11 +469,7 @@ export function renderAskHumanOverlay(view, _cx, t, state, ov) {
               if (typeof view.refreshBeadAfterMutation === "function") {
                 await view.refreshBeadAfterMutation(beadId, makeSleepOpts(asyncCx)).catch(() => null);
               }
-              if (typeof view.refreshHubAfterMutation === "function") {
-                await view.refreshHubAfterMutation(makeSleepOpts(asyncCx)).catch(() => null);
-              } else {
-                view.bumpRefresh();
-              }
+              requestHubRefresh(view);
               if (ovId) {
                 closed = true;
                 closeOverlay(ovId);
@@ -636,11 +632,7 @@ export function renderAddMemoryOverlay(view, _cx, t, state, ov) {
                   kind: ov.memKind,
                   agent: ov.memAgent,
                 }, sleepOpts);
-                if (typeof view.refreshHubAfterMutation === "function") {
-                  await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-                } else {
-                  view.bumpRefresh();
-                }
+                requestHubRefresh(view);
               }
               if (ovId) {
                 closed = true;

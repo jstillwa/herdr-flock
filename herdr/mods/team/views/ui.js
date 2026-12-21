@@ -10,6 +10,7 @@ import {
   hasPendingOverlay,
   projectOptimisticEntity,
   projectOptimisticState,
+  requestHubRefresh,
   runOptimistic,
   runOptimisticSend,
 } from "../client_optimistic.js";
@@ -20,6 +21,7 @@ export {
   hasPendingOverlay,
   projectOptimisticEntity,
   projectOptimisticState,
+  requestHubRefresh,
   runOptimistic,
   runOptimisticSend,
 };

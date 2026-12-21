@@ -1,7 +1,7 @@
 // Two-way synchronization between Herdr space/tab labels and Flock agent card labels (team.title).
 
-import { agents, checking, machines, notify, panes, run, setShared, shared, spaces, terminals } from "herdr";
-import { SHARED_KEYS } from "../../constants.js";
+import { agents, checking, machines, notify, panes, run, spaces, terminals } from "herdr";
+import { bumpDataVersion } from "../../client_optimistic.js";
 import { makeSleepFn, runHc } from "../../client_transport.js";
 import {
   getIdentityContext,
@@ -554,8 +554,7 @@ export function maybeSyncWindowLabels(
         }
       }
       if (flockMutated) {
-        const nextVer = (Number(shared(SHARED_KEYS.DATA_VERSION)) || 0) + 1;
-        setShared(SHARED_KEYS.DATA_VERSION, nextVer);
+        bumpDataVersion();
       }
     } finally {
       syncState.inFlight = false;

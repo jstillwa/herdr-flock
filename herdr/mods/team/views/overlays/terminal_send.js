@@ -2,7 +2,7 @@
 
 import { checking, closeOverlay, notify, props, terminals } from "herdr";
 import { makeSleepOpts, parseJsonSafe, runHc } from "../../client_transport.js";
-import { bumpDataVersion } from "../ui.js";
+import { bumpDataVersion, requestHubRefresh } from "../ui.js";
 import {
   classifySendError,
   getIdentityContext,
@@ -239,11 +239,7 @@ export function sendRawToTargets(view, cx, targets, text, opts = {}) {
       const exclCount = excluded.length;
       const problemSummary = notifySendSummary(results, cleanText, sent, failed, exclCount);
 
-      if (typeof view.refreshHubAfterMutation === "function") {
-        void view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
       if ((opts.alwaysClose || (failed === 0 && exclCount === 0)) && ovId) {
         closed = true;
         closeOverlay(ovId);

@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState } from "gpui-base";
 import { checking, closeOverlay, notify, openOverlay, props, terminals } from "herdr";
-import { btn, bindField, bumpDataVersion } from "../ui.js";
+import { btn, bindField, bumpDataVersion, requestHubRefresh } from "../ui.js";
 import { partitionBulkTargets, truncateText } from "../helpers.js";
 import { overlayShell } from "./shell.js";
 import {
@@ -126,11 +126,7 @@ export function sendBatchViaTeamSend(view, cx, targets, text, opts = {}) {
         });
       }
 
-      if (typeof view.refreshHubAfterMutation === "function") {
-        void view.refreshHubAfterMutation().catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
       if (opts.alwaysClose && failedCount === 0 && exclCount === 0 && ovId) {
         closed = true;
         closeOverlay(ovId);
@@ -222,11 +218,7 @@ export function reassignBatchViaTeamAssign(view, cx, targets, beadId, opts = {})
           .map((r) => `${r.name}: ${r.detail}`)
           .join("; ");
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        void view.refreshHubAfterMutation().catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     } catch (e) {
       ov.error = String(e?.message || e);
     } finally {

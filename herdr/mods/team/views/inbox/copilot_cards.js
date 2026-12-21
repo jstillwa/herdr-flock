@@ -4,7 +4,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { checking, shared, setShared } from "herdr";
 import { SHARED_KEYS } from "../../constants.js";
-import { btn, isBusyKey, renderCopyBtn, renderMarkdownBox, runBusyKey, toggleExpandedKey } from "../ui.js";
+import { btn, isBusyKey, renderCopyBtn, renderMarkdownBox, runBusyKey, toggleExpandedKey, requestHubRefresh } from "../ui.js";
 import { formatShortTime, hasHubFeature } from "../helpers.js";
 
 export function approveProposalAction(view, evCx, state, proposal, opts = {}) {
@@ -33,11 +33,7 @@ export function approveProposalAction(view, evCx, state, proposal, opts = {}) {
       } else {
         ib.askStatus = `Approved Shepherd triage (${effAct}) for ${proposal.bead_id || proposal.run_id || proposal.id}`;
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }
@@ -59,11 +55,7 @@ export function rejectProposalAction(view, evCx, state, proposal, status = "dism
       ib.askStatus = status === "rejected"
         ? `Rejected proposal "${proposal.title}"`
         : `Dismissed proposal "${proposal.title}"`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }
@@ -82,11 +74,7 @@ export function triggerShepherdTriage(view, evCx, state, { runId = "", beadId = 
         sleepOpts,
       );
       ib.askStatus = `Shepherd proposed ${prop?.recommended_action || "triage"} for ${beadId || runId}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }
@@ -105,11 +93,7 @@ export function triggerShepherdDigest(view, evCx, state, project = "") {
         sleepOpts,
       );
       ib.askStatus = `Generated ${note?.title || "Shepherd Digest"}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }

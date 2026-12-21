@@ -4,7 +4,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, Input } from "gpui-base";
 import { checking, run } from "herdr";
 import { promptMatchesServer, settlePendingOverlay } from "../../client_optimistic.js";
-import { btn, hasPendingOverlay, renderCopyBtn, runOptimistic } from "../ui.js";
+import { btn, hasPendingOverlay, renderCopyBtn, runOptimistic, requestHubRefresh } from "../ui.js";
 import { focusAgentInRoom } from "../helpers.js";
 
 function buildAnswersPayload(structuredQuestions, addrSelections) {
@@ -302,11 +302,7 @@ function submitStructuredPromptAnswers(view, evCx, item, structured, answersPayl
       ib.promptStatus = result.data?.summary
         ? `Submitted answers to ${targetName}: ${result.data.summary}`
         : `Submitted ${payloadCopy.length} answer(s) to ${targetName}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       ib.promptBusyAddrs.delete(busyKey);

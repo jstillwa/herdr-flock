@@ -173,7 +173,6 @@ FUNCTION_SIZE_ALLOWLIST: dict[tuple[str, str], int] = {
     ("herdr/mods/team/views/overlays/load_team_members.js", "renderTeamRosterCard"): 159,
     ("herdr/mods/team/views/temps.js", "renderTempRunCard"): 156,
     ("herdr/mods/team/views/room/drawer_agent.js", "renderAgentBudgetCard"): 186,
-    ("herdr/mods/team/views/automations/schedule_form.js", "saveSchedule"): 155,
     ("herdr/mods/remote-files/body_views.js", "renderViewerToolbar"): 154,
     ("scripts/screenshots/shots/fixtures.mjs", "buildDemoBeads"): 154,
     ("herdr/mods/team/views/overlays/launch_probe.js", "retryLaunchFailure"): 151,

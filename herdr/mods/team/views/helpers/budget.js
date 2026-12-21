@@ -1,7 +1,7 @@
 // Per-agent budget radar (turns, runtime, hops/max_hops; tokens/context/cost pending usage parsers).
 
 import { checking, machines, notify } from "herdr";
-import { runOptimisticSend } from "../../client_optimistic.js";
+import { requestHubRefresh, runOptimisticSend } from "../../client_optimistic.js";
 import { isMachineOffline } from "./preflight.js";
 import { isCanonicalTerminal, normalizeTerminalAddress } from "./queue.js";
 import { parseTsMs, formatCompactRuntime, formatFullRuntime } from "./time.js";
@@ -310,11 +310,7 @@ export function sendBudgetSuggestion(view, cx, state, target, kind, opts = {}) {
       onResult?.({ ok: true, queued, status: statusText }, asyncCx);
       notify({ title: targetName, body: statusText, level: "success" });
       if (typeof opts?.onFinally === "function") opts.onFinally(asyncCx);
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh?.();
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       onResult?.({ ok: false, error: errMsg });

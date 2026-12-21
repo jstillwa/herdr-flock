@@ -20,6 +20,7 @@ import {
   projectOptimisticState,
   runBusyKey,
   runOptimistic,
+  requestHubRefresh,
 } from "../ui.js";
 import { createDropdownSearchState } from "../dropdown.js";
 import { createTargetState } from "./target_section.js";
@@ -222,13 +223,6 @@ function applyStarterTemplate(view, templateId, state) {
   }
 }
 
-function refreshHubOrBump(view, sleepOpts) {
-  if (typeof view.refreshHubAfterMutation === "function") {
-    return view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-  }
-  view.bumpRefresh?.();
-  return Promise.resolve(null);
-}
 
 function triggerRunNow(view, cx) {
   if (checking()) return;
@@ -246,13 +240,13 @@ function triggerRunNow(view, cx) {
     async (_asyncCx, sleepOpts) => {
       const ar = await view.client.runAutomation(targetId, sleepOpts);
       if ((st.loadSeq || 0) !== myLoadSeq) {
-        await refreshHubOrBump(view, sleepOpts);
+        requestHubRefresh(view);
         return;
       }
       const msg = ar?.status === "failed" ? `Run failed: ${ar.error || "error"}` : `Triggered run (${ar?.status || "ok"})`;
       if (ar?.status === "failed") st.error = msg;
       else st.status = msg;
-      await refreshHubOrBump(view, sleepOpts);
+      requestHubRefresh(view);
     },
   );
 }
@@ -283,7 +277,7 @@ function deleteSelected(view, cx, state) {
       else await view.client.deleteAutomation(targetId, sleepOpts);
 
       if ((st.loadSeq || 0) !== myLoadSeq || st.isNew || st.selectedKind !== targetKind || st.selectedId !== targetId) {
-        await refreshHubOrBump(view, sleepOpts);
+        requestHubRefresh(view);
         return;
       }
       if (st.prevSelectedKind === targetKind && st.prevSelectedId === targetId) {
@@ -301,7 +295,7 @@ function deleteSelected(view, cx, state) {
       else if (remWebhooks.length > 0) loadWebhookIntoEditor(view, remWebhooks[0], false, { preserveFeedback: true });
       else if (remChains.length > 0) loadChainIntoEditor(view, remChains[0], false, { preserveFeedback: true });
       st.status = `Deleted ${targetKind === "rule" ? "context rule" : (targetKind === "webhook" ? "webhook" : (targetKind === "chain" ? "chain" : "schedule"))}`;
-      await refreshHubOrBump(view, sleepOpts);
+      requestHubRefresh(view);
     },
   );
 }
@@ -494,7 +488,7 @@ function toggleItemEnabled(view, st, kind, item, evCx, hubDown) {
         }
         st.status = `${nextEnabled ? "Enabled" : "Paused"} ${meta.label} "${item.name || targetId}"`;
       }
-      await refreshHubOrBump(view, sleepOpts);
+      requestHubRefresh(view);
     },
   });
 }

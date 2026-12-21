@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { closeOverlay, checking, openOverlay } from "herdr";
-import { btn, fieldLabel, isBusyKey, runBusyKey } from "../ui.js";
+import { btn, fieldLabel, isBusyKey, runBusyKey, requestHubRefresh } from "../ui.js";
 import {
   focusAgentInRoom,
   openReviewCockpit,
@@ -360,11 +360,7 @@ export function renderFooterActions(view, ov, t, _state, {
                       throw new Error(merged.error);
                     }
                     ov.status = `Merged ${merged.branch} -> ${confirmInfo.currentBranch}. Click Done above to close ${beadId}.`;
-                    if (typeof view.refreshHubAfterMutation === "function") {
-                      await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-                    } else {
-                      view.bumpRefresh();
-                    }
+                    requestHubRefresh(view);
                   } catch (e) {
                     ov.confirmMergeBranch = "";
                     ov.confirmMergeInfo = null;

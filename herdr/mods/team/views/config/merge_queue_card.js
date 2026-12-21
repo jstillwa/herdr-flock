@@ -13,6 +13,7 @@ import {
   runBusyKey,
   runOptimistic,
   setField,
+  requestHubRefresh,
 } from "../ui.js";
 import { truncateText, formatMergeQueueStatusLabel, iconPath } from "../helpers.js";
 import { cfgFeedback, cfgInputWrap, labeledField, cardShell } from "./index.js";
@@ -53,11 +54,7 @@ function runProcessNext(view, evCx, cfgSt, activeTargetId = "") {
       } else {
         cfgSt.mqStatus = `Merge queue idle (${res?.reason || "empty"}).`;
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
   if (started && !checking() && evCx?.timer && typeof evCx.timer.every === "function") {
@@ -108,11 +105,7 @@ function runRetryItem(view, evCx, cfgSt, item) {
       }
       clearPendingOverlay(view.client, spec.entityType, spec.entityId, token);
       cfgSt.mqStatus = `Re-queued ${result?.branch || item.branch || itemId}.`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   });
 }
@@ -152,11 +145,7 @@ function runCancelItem(view, evCx, cfgSt, item) {
       }
       clearPendingOverlay(view.client, spec.entityType, spec.entityId, token);
       cfgSt.mqStatus = `Cancelled ${result?.branch || item.branch || itemId}.`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   });
 }
@@ -194,11 +183,7 @@ function saveRepoVerifyCmd(view, evCx, cfgSt, repoOverride = null, clear = false
       cfgSt.mqStatus = clear
         ? `Cleared verify command for ${repo}.`
         : `Saved verify command for ${repo}.`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }

@@ -12,6 +12,7 @@ import {
   offlineBanner,
   statusFeedbackBanner,
   panelHeader,
+  requestHubRefresh,
 } from "./ui.js";
 import {
   budgetToneColor,
@@ -91,11 +92,7 @@ function runTempsAction(view, tp, evCx, busyKey, args, onSuccess, failLabel) {
       return;
     }
     onSuccess(res);
-    if (typeof view.refreshHubAfterMutation === "function") {
-      await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-    } else {
-      view.bumpRefresh();
-    }
+    requestHubRefresh(view);
   });
 }
 
@@ -125,11 +122,7 @@ function cleanTempRun(view, tp, evCx, run) {
         tp.skippedDirtyCount = tp.skippedDirtyRunIds.length;
       }
       tp.status = `Cleaned worktree for ${run.id}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     } catch (e) {
       if (forceYes) tp.confirmForceCleanRunId = "";
       throw e;
@@ -547,11 +540,7 @@ function renderTempsHeaderActions(view, t, state, tp, cleanableWtCount) {
               tp.cleanAttempted = remaining.length > 0;
               tp.status = `Force cleaned ${cleaned} worktree(s) (${failed} failed)`;
               if (errors.length > 0) tp.error = errors.join("; ");
-              if (typeof view.refreshHubAfterMutation === "function") {
-                await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-              } else {
-                view.bumpRefresh();
-              }
+              requestHubRefresh(view);
             });
           },
         },

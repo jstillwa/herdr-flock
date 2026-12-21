@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { checking } from "herdr";
-import { btn, isBusyKey, renderCopyBtn, renderCopyableErrorBanner, runBusyKey } from "../ui.js";
+import { btn, isBusyKey, renderCopyBtn, renderCopyableErrorBanner, runBusyKey, requestHubRefresh } from "../ui.js";
 import { formatShortTime, hasHubFeature, truncateText } from "../helpers.js";
 
 export function handleWebhookDecision(view, evCx, state, ev, approve, whLabel) {
@@ -36,11 +36,7 @@ export function handleWebhookDecision(view, evCx, state, ev, approve, whLabel) {
         await view.client.rejectWebhookEvent(ev.id, sleepOpts);
         ib.askStatus = `Rejected webhook event ${ev.id}`;
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }

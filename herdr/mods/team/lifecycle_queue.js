@@ -1,7 +1,7 @@
 // Auto-reconcile, local FIFO queue drain, and terminal prompt inspection coordinators.
 
-import { checking, shared, setShared, terminals } from "herdr";
-import { SHARED_KEYS } from "./constants.js";
+import { checking, terminals } from "herdr";
+import { bumpDataVersion } from "./client_optimistic.js";
 import { parseJsonSafe, makeSleepFn, runHc } from "./client_transport.js";
 import { probeWatchedTerminalsOnce, buildLaunchFailureEntry } from "./views/overlays/shell.js";
 import { parseTsMs } from "./views/helpers/time.js";
@@ -392,8 +392,7 @@ export function maybeProbeRecentLaunches(view, cx) {
       }
       if (crashedEntries.length > 0) {
         view.client.recordLaunchFailures(crashedEntries);
-        const ver = (Number(shared(SHARED_KEYS.DATA_VERSION)) || 0) + 1;
-        setShared(SHARED_KEYS.DATA_VERSION, ver);
+        bumpDataVersion();
         view.bumpRefresh({ hubOnly: true });
       }
     } finally {

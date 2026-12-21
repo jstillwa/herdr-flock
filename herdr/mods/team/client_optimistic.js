@@ -92,6 +92,15 @@ export function bumpDataVersion() {
   setShared(SHARED_KEYS.DATA_VERSION, ver);
 }
 
+export function requestHubRefresh(view) {
+  if (checking() || !view) return;
+  if (typeof view.requestHubRefresh === "function") {
+    view.requestHubRefresh();
+  } else if (typeof view.bumpRefresh === "function") {
+    view.bumpRefresh({ hubOnly: true });
+  }
+}
+
 export function ensureOptimisticStore(client) {
   if (!client || typeof client !== "object") return null;
   if (!client._optimistic) {

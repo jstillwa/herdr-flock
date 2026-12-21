@@ -7,8 +7,10 @@ import { bindField, getBusySet, runBusyKey, runOptimistic } from "./views/ui.js"
 import {
   applyOptimisticBeadColumn,
   beadMatchesColumn,
+  bumpDataVersion,
   clearPendingOverlay,
   commitOverlayInState,
+  requestHubRefresh,
   spliceBeadIntoState,
   updateStateForBeadColumn,
 } from "./client_optimistic.js";
@@ -175,8 +177,7 @@ export function ensureEventStream(view, cx, opts = {}) {
   return view.client.ensureEventStream(cx, {
     ...opts,
     onChange: (_res, streamCx) => {
-      const ver = (Number(shared(SHARED_KEYS.DATA_VERSION)) || 0) + 1;
-      setShared(SHARED_KEYS.DATA_VERSION, ver);
+      bumpDataVersion();
       if (typeof streamCx?.notify === "function") streamCx.notify();
     },
   });
@@ -224,8 +225,7 @@ export function triggerRefresh(view, cx, force = false, opts = {}) {
           if (view.client && Number.isFinite(epoch) && epoch > 0) {
             view.client._lastDataVersionEpoch = epoch;
           }
-          const ver = (Number(shared(SHARED_KEYS.DATA_VERSION)) || 0) + 1;
-          setShared(SHARED_KEYS.DATA_VERSION, ver);
+          bumpDataVersion();
         }
       }
       if (view.role === "sidebar") {
@@ -353,11 +353,7 @@ export function completeActiveBead(view, cx, beadId, outcome) {
           commitOverlayInState(view.client, spec, token);
         }
         clearPendingOverlay(view.client, spec.entityType, spec.entityId, token);
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh?.();
-        }
+        requestHubRefresh(view);
       },
       onRollback: () => {
         view.drawerBusyKeys?.delete(reviewKey);
@@ -407,11 +403,7 @@ export function completeActiveBead(view, cx, beadId, outcome) {
       if (fresh && fresh.id && typeof view.client?.spliceBead === "function") {
         view.client.spliceBead(fresh);
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh?.();
-      }
+      requestHubRefresh(view);
     },
   );
 }
@@ -502,11 +494,7 @@ export function cleanRunWorktree(view, cx, runId, forceYes) {
       }
       view.confirmForceClean = false;
       view.drawerDiff = null;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh?.();
-      }
+      requestHubRefresh(view);
     },
   );
 }

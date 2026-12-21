@@ -351,10 +351,9 @@ export default class TeamMod extends View {
     return Promise.resolve(null);
   }
 
-  refreshHubAfterMutation(_opts = {}) {
-    if (checking()) return Promise.resolve(null);
+  requestHubRefresh() {
+    if (checking()) return;
     this.bumpRefresh({ hubOnly: true });
-    return Promise.resolve(null);
   }
 
   triggerRefresh(cx, force = false, opts = {}) {

@@ -6,7 +6,7 @@ import { checking, run, shared, setShared, terminals } from "herdr";
 import { SHARED_KEYS } from "../../constants.js";
 import { clearPendingOverlay, commitOverlayInState } from "../../client_optimistic.js";
 import { runHc } from "../../client_transport.js";
-import { btn, bumpDataVersion, getBusySet, hasPendingOverlay, isBusyKey, renderCopyBtn, renderCopyableErrorBanner, runOptimistic } from "../ui.js";
+import { btn, bumpDataVersion, getBusySet, hasPendingOverlay, isBusyKey, renderCopyBtn, renderCopyableErrorBanner, runOptimistic, requestHubRefresh } from "../ui.js";
 import { ensureHarnessModelsLoaded } from "../model_picker.js";
 import {
   focusAgentInRoom,
@@ -126,11 +126,7 @@ export function triggerInterruptAndDeliver(view, evCx, state, item) {
       }
       const label = r.agent || route.uiAddress || rid;
       ib.askStatus = `Sent interrupt to ${label}; normal delivery will deliver queued messages`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       busySet?.delete(`stalled:${rid}`);
@@ -249,11 +245,7 @@ export function triggerDismissStalledQueue(view, evCx, state, item) {
         clearPendingOverlay(view.client, spec.entityType, spec.entityId, token);
       }
       ib.askStatus = `Dismissed stall notice for ${r.agent || rid}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       busySet?.delete(`stalled:${rid}`);

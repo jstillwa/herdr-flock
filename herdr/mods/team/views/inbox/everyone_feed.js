@@ -16,6 +16,7 @@ import {
   renderMarkdownBox,
   runOptimistic,
   toggleExpandedKey,
+  requestHubRefresh,
 } from "../ui.js";
 import {
   iconPath,
@@ -82,11 +83,7 @@ function deliverQueuedMessage(view, evCx, state, m, toName, allTerms, idCtx) {
         clearPendingOverlay(view.client, spec.entityType, spec.entityId, token);
       }
       ib.composerStatus = `Delivered queued message to ${toName}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       busySet?.delete(m.id);
@@ -136,11 +133,7 @@ function cancelQueuedMessage(view, evCx, state, m, toName) {
         clearPendingOverlay(view.client, spec.entityType, spec.entityId, token);
       }
       ib.composerStatus = `Cancelled queued message to ${toName}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       busySet?.delete(m.id);

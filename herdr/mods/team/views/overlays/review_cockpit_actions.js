@@ -10,7 +10,7 @@ import {
   spliceBeadIntoState,
   updateStateForBeadColumn,
 } from "../../client_optimistic.js";
-import { bumpDataVersion, getBusySet, runBusyKey, runOptimistic } from "../ui.js";
+import { bumpDataVersion, getBusySet, runBusyKey, runOptimistic, requestHubRefresh } from "../ui.js";
 import {
   getIdentityContext,
   isCanonicalTerminal,
@@ -233,11 +233,7 @@ export function submitLineFeedback(view, evCx, state, bead, linkedRun, { request
       if (typeof view.refreshBeadAfterMutation === "function") {
         await view.refreshBeadAfterMutation(beadId, sleepOpts).catch(() => null);
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
     onRollback: () => {
       busySet?.delete(actionKey);
@@ -328,11 +324,7 @@ export function triggerCockpitMerge(view, evCx, ovId, linkedRun, { closeAfter = 
         if (closeAfter && ov.beadId && typeof view.refreshBeadAfterMutation === "function") {
           await view.refreshBeadAfterMutation(ov.beadId, sleepOpts).catch(() => null);
         }
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
         if (closeAfter) {
           if (data.closed === false) {
             reloadReviewCockpit(view, asyncCx);
@@ -402,11 +394,7 @@ export function triggerCockpitQueueAction(view, evCx, linkedRun, beadId, mqItem)
         );
         ov.status = `Queued ${res?.branch || linkedRun?.branch || targetId} -> ${res?.base_branch || "main"} in merge queue.`;
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }

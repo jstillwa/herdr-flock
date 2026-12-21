@@ -15,7 +15,7 @@ import {
   isCanonicalTerminal,
   sendBudgetSuggestion,
 } from "../helpers.js";
-import { btn, createAsyncHydrator, projectOptimisticState, runOptimisticSend } from "../ui.js";
+import { btn, createAsyncHydrator, projectOptimisticState, runOptimisticSend, requestHubRefresh } from "../ui.js";
 import { buildTeamSendArgs } from "../../client_contracts.js";
 import { getRoomContext, getActiveProjectFilter } from "./context.js";
 import {
@@ -271,11 +271,7 @@ export function submitRoomComposer(view, cx, state) {
           view.composerStatus = `Sent to ${targetName}`;
         }
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       const effKey = sendLock ? sendLock.currentKey() : targetKey;

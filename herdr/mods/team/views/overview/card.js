@@ -5,7 +5,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, focused, run, setShared, terminals } from "herdr";
 import { SHARED_KEYS } from "../../constants.js";
 import { makeSleepOpts, runHc } from "../../client_transport.js";
-import { btn, bumpDataVersion } from "../ui.js";
+import { btn, bumpDataVersion, requestHubRefresh } from "../ui.js";
 import {
   budgetToneColor,
   buildAgentTree,
@@ -175,11 +175,7 @@ function renderCardActionButtons(t, item, st, view, { compact = false } = {}) {
                   throw new Error((res.stderr || res.stdout || `hc kill exited ${res.code}`).trim());
                 }
                 removeOverviewItem(ov, item.address);
-                if (typeof view?.refreshHubAfterMutation === "function") {
-                  void view.refreshHubAfterMutation(makeSleepOpts(asyncCx)).catch(() => null);
-                } else {
-                  view?.bumpRefresh?.();
-                }
+                requestHubRefresh(view);
               } catch (e) {
                 ov.error = String(e?.detail || e?.message || e);
               } finally {

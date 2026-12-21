@@ -5,7 +5,7 @@ import { v_flex, h_flex, Input } from "gpui-base";
 import { checking, run } from "herdr";
 import { promptMatchesServer, settlePendingOverlay } from "../../client_optimistic.js";
 import { runHc } from "../../client_transport.js";
-import { btn, hasPendingOverlay, renderCopyBtn, runOptimistic } from "../ui.js";
+import { btn, hasPendingOverlay, renderCopyBtn, runOptimistic, requestHubRefresh } from "../ui.js";
 import {
   focusAgentInRoom,
   isMachineOffline,
@@ -125,11 +125,7 @@ export function sendPromptKey(view, cx, item, key, labelText) {
         settlePendingOverlay(view.client, spec.entityType, spec.entityId, token, { ttlMs: 10000 });
       }
       ib.promptStatus = `Sent "${labelText}" to ${item.displayName || addr}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       busySet.delete(targetKey);
@@ -239,11 +235,7 @@ export function submitPromptCustomReply(view, cx, item) {
         settlePendingOverlay(view.client, spec.entityType, spec.entityId, token, { ttlMs: 10000 });
       }
       ib.promptStatus = `Sent reply to ${item.displayName || addr}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       busySet.delete(targetKey);
