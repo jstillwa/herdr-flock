@@ -21,7 +21,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bifrost_common
 
-DATA = os.environ.get("HERDR_VOICE_HOME", os.path.expanduser("~/.local/share/herdr-voice-agent"))
+DATA = bifrost_common.data_dir()
 STATE = os.path.join(DATA, "state")
 MODELS = os.path.join(DATA, "models")
 WAV = os.path.join(STATE, "recording.wav")
@@ -133,7 +133,7 @@ def windows_audio_devices() -> list[str]:
         check=False,
         capture_output=True,
         text=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        **bifrost_common.popen_hidden(),
     )
     devices: list[str] = []
     for line in proc.stderr.splitlines():
@@ -158,57 +158,46 @@ def windows_microphone() -> str:
     return devices[0]
 
 
-def recorder() -> tuple[list[str], str | None]:
+def _capture_command(stream: bool) -> tuple[list[str], str | None]:
+    """Build cross-platform 16 kHz mono capture command (stdout PCM stream or WAV file)."""
     if sys.platform == "win32":
         dev_name = windows_microphone()
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "dshow",
-            "-i",
-            f"audio={dev_name}",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            "-c:a",
-            "pcm_s16le",
-            WAV,
-        ]
-        return cmd, dev_name
+        prefix = ["ffmpeg", "-loglevel", "error", "-f", "dshow", "-i", f"audio={dev_name}", "-ar", "16000", "-ac", "1"]
+        suffix = ["-f", "s16le", "pipe:1"] if stream else ["-y", "-c:a", "pcm_s16le", WAV]
+        return prefix + suffix, dev_name
     if sys.platform == "darwin":
         dev_idx, dev_name = macos_microphone()
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "avfoundation",
-            "-i",
-            f":{dev_idx}",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            "-c:a",
-            "pcm_s16le",
-            WAV,
-        ]
-        return cmd, dev_name
+        prefix = ["ffmpeg", "-loglevel", "error", "-f", "avfoundation", "-i", f":{dev_idx}", "-ar", "16000", "-ac", "1"]
+        suffix = ["-f", "s16le", "pipe:1"] if stream else ["-y", "-c:a", "pcm_s16le", WAV]
+        return prefix + suffix, dev_name
     mic = linux_microphone()
     if shutil.which("pw-record"):
-        cmd = ["pw-record", "--rate", "16000", "--channels", "1"] + (["--target", mic] if mic else []) + [WAV]
-    else:
-        cmd = (
-            ["parecord", "--rate=16000", "--channels=1", "--file-format=wav"]
-            + ([f"--device={mic}"] if mic else [])
-            + [WAV]
-        )
+        cmd = ["pw-record", "--rate", "16000", "--channels", "1"]
+        if stream:
+            cmd += ["--format", "s16"]
+        if mic:
+            cmd += ["--target", mic]
+        cmd.append("-" if stream else WAV)
+        return cmd, mic
+    if stream and not shutil.which("parecord"):
+        raise NoMicrophone("pw-record or parecord is required on Linux for streaming microphone input")
+    cmd = ["parecord", "--rate=16000", "--channels=1"] + (
+        ["--format=s16le", "--raw"] if stream else ["--file-format=wav"]
+    )
+    if mic:
+        cmd.append(f"--device={mic}")
+    if not stream:
+        cmd.append(WAV)
     return cmd, mic
+
+
+def pcm_stream_command() -> tuple[list[str], str | None]:
+    """Return (argv, mic_label) that streams 16 kHz mono s16le PCM to stdout."""
+    return _capture_command(stream=True)
+
+
+def recorder() -> tuple[list[str], str | None]:
+    return _capture_command(stream=False)
 
 
 def end_recording(sig: int) -> bool:
@@ -259,6 +248,31 @@ def start() -> None:
     print(json.dumps({"mic": mic_label}))
 
 
+def _transcribe_bifrost(wav_bytes: bytes, lang: str | None) -> str:
+    if len(wav_bytes) < 5000:
+        return ""
+    return bifrost_common.gemini_transcribe(wav_bytes, language=lang)
+
+
+def transcribe_wav_bytes(wav_bytes: bytes) -> str:
+    engine = os.environ.get("HERDR_VOICE_STT_ENGINE", "bifrost").lower()
+    lang = os.environ.get("HERDR_VOICE_LANGUAGE") or None
+    if engine == "whisper":
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tf.write(wav_bytes)
+            tmp_path = tf.name
+        try:
+            return transcribe_audio(tmp_path)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return _transcribe_bifrost(wav_bytes, lang)
+
+
 def transcribe_audio(wav_path: str) -> str:
     engine = os.environ.get("HERDR_VOICE_STT_ENGINE", "bifrost").lower()
     lang = os.environ.get("HERDR_VOICE_LANGUAGE") or None
@@ -271,10 +285,7 @@ def transcribe_audio(wav_path: str) -> str:
         return " ".join(s.text.strip() for s in segments).strip()
 
     with open(wav_path, "rb") as f:
-        wav_bytes = f.read()
-    if len(wav_bytes) < 5000:
-        return ""
-    return bifrost_common.gemini_transcribe(wav_bytes, language=lang)
+        return _transcribe_bifrost(f.read(), lang)
 
 
 def stop() -> None:
@@ -297,8 +308,10 @@ def stop() -> None:
 
 def cancel() -> None:
     end_recording(signal.SIGTERM)
-    if os.path.exists(WAV):
+    try:
         os.unlink(WAV)
+    except OSError:
+        pass
 
 
 def warmup() -> None:

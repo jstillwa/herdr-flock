@@ -4,6 +4,8 @@ import * as fs from "fs/promises";
 import { agents, checking, focused, panes, terminals, window, theme, exec, home, readTextFile, watchFolder, shared, setShared, nextCommand, props, closeOverlay, openOverlay } from "herdr";
 import { findPython, detach, ensureDirs, touchFile, removeFile, chunks, looksSecret, makeSleepFn, runHc, captureTerminal, parseLastReply, pickSpokenReply } from "./platform.js";
 import { createTurnWatcher, resolveFocusedAgent } from "./watcher.js";
+import { WakeController } from "./wake.js";
+import { renderBannerStatus } from "./banner.js";
 
 // Scripts and runtime state live in ~/.local/share/herdr-voice-agent:
 //   spool/<terminal>.json  replies from optional local Claude hooks ({kind: "say" | "stop", id, text})
@@ -43,6 +45,7 @@ export default class VoiceAgent extends View {
     this.lastReplies = {};   // terminal -> { text, raw, full } from latest hook reply
     this.pending = {};       // terminal -> reply id being summarized
     this.turnWatcher = createTurnWatcher();
+    this.wake = new WakeController(this, { dataDir: DATA, binDir: BIN });
     this.autoReading = {};   // terminal -> { token, extracting }
     this.lastHookAt = {};    // terminal -> ms timestamp of last local hook spool event
     this.lastAutoSpoken = {}; // terminal -> last extracted reply text to ignore status flicker
@@ -66,11 +69,15 @@ export default class VoiceAgent extends View {
       await this.beat();
       await this.loadPacks();
       await this.scan(cx, false); // what was waiting before Herdr started stays unsaid
+      await this.wake.bootstrap(cx);
       cx.spawn(async (cx) => {
         try {
           for (;;) {
             await watchFolder(`${DATA}/state`);
             await this.progress(cx);
+            if (shared("voice-agent.wake") || this.wake.state !== "stopped") {
+              await this.wake.sync(cx);
+            }
           }
         } catch {}
       });
@@ -85,6 +92,7 @@ export default class VoiceAgent extends View {
     cx.timer.every(1000, (cx) => {
       this.pollAgentTransitions(cx);
       if (this.current) cx.spawn(async (asyncCx) => this.progress(asyncCx));
+      if (shared("voice-agent.wake")) cx.spawn(async (asyncCx) => this.wake.sync(asyncCx, { configOnly: true }));
       if (shared("voice-agent.select") && !this.polling) cx.spawn(async (cx) => this.pollSelection(cx));
     });
     cx.spawn(async (cx) => {
@@ -95,6 +103,7 @@ export default class VoiceAgent extends View {
           else if (c === "mute") this.toggleMute(cx);
           else if (c === "select") this.toggleSelect(cx);
           else if (c === "talk") this.talk(cx);
+          else if (c === "wake") this.wake.toggle(cx);
           else if (c === "last") this.readLast(cx);
           else if (c === "full") this.readAll(cx);
           else if (c === "summary") this.toggleMode(cx);
@@ -108,6 +117,7 @@ export default class VoiceAgent extends View {
 
   async close() {
     await removeFile(this.py, `${DATA}/spool/.heartbeat`);
+    await this.wake.shutdown();
     if (this.current) await exec(this.py, [`${BIN}/say.py`, "--stop"]).catch(() => {});
     if (this.mic === "recording") await exec(this.py, [`${BIN}/listen.py`, "cancel"]).catch(() => {});
   }
@@ -311,17 +321,10 @@ export default class VoiceAgent extends View {
   readLast(cx) {
     if (this.readingLast || this.mic === "recording") return;
     if (shared("voice-agent.muted")) {
-      this.heard = { text: "Speech is muted \u2014 turn Speech on to listen", to: null };
-      cx.notify();
-      cx.timer.after(5000, (cx) => { this.heard = null; cx.notify(); });
-      return;
+      return this.flashHeard(cx, "Speech is muted \u2014 turn Speech on to listen", null, 5000);
     }
     const to = this.readTarget();
-    if (!to) {
-      this.heard = { text: "No agent terminal to read from", to: null };
-      cx.notify();
-      return;
-    }
+    if (!to) return this.flashHeard(cx, "No agent terminal to read from", null, 0);
     this.stop(cx);
     this.readingLast = to;
     this.heard = null;
@@ -334,12 +337,7 @@ export default class VoiceAgent extends View {
       if (!rawCapture.trim()) {
         const cached = this.lastReplies[to]?.text;
         this.readingLast = null;
-        if (!cached) {
-          this.heard = { text: `Nothing to read in ${to}`, to: null };
-          cx.notify();
-          cx.timer.after(6000, (cx) => { this.heard = null; cx.notify(); });
-          return;
-        }
+        if (!cached) return this.flashHeard(cx, `Nothing to read in ${to}`, null, 6000);
         const useSummary = (shared("voice-agent.mode") ?? "summary") === "summary" && cached.length > SHORT;
         this.lastReply = { terminal: to, text: cached, summarized: useSummary };
         this.say(to, cached, cx, false, true);
@@ -351,10 +349,7 @@ export default class VoiceAgent extends View {
       this.readingLast = null;
 
       if (!extracted.fullOrFallback) {
-        this.heard = { text: "Couldn't find an assistant reply on screen", to: null };
-        cx.notify();
-        cx.timer.after(6000, (cx) => { this.heard = null; cx.notify(); });
-        return;
+        return this.flashHeard(cx, "Couldn't find an assistant reply on screen", null, 6000);
       }
 
       const wantSummary = (shared("voice-agent.mode") ?? "summary") === "summary";
@@ -531,6 +526,34 @@ export default class VoiceAgent extends View {
     });
   }
 
+  flashHeard(cx, text, to = null, ms = 6000) {
+    this.heard = { text, to };
+    cx.notify();
+    if (ms > 0) cx.timer.after(ms, (c) => { this.heard = null; c.notify(); });
+  }
+
+  async deliverSpokenPrompt(cx, to, text, logMeta = {}) {
+    if (!to) {
+      this.flashHeard(cx, "No agent to talk to", null, 6000);
+      return;
+    }
+    const sent = await runHc(["send", "--json", to, text], {
+      timeoutMs: 10000,
+      sleep: makeSleepFn(cx),
+    }).catch((e) => ({ code: -1, stdout: "", stderr: String(e) }));
+    const failed = sent && sent.code !== 0;
+    this.log({
+      ...logMeta,
+      to,
+      text,
+      send: sent && { code: sent.code, stdout: sent.stdout.slice(-500), stderr: sent.stderr.slice(-500) },
+    });
+    const msg = failed
+      ? `Couldn't send "${text}": ${(sent.stderr || sent.stdout).trim().split("\n").pop()}`
+      : text;
+    this.flashHeard(cx, msg, failed ? null : to, 10000);
+  }
+
   send(cx) {
     this.mic = "transcribing";
     cx.notify();
@@ -538,17 +561,14 @@ export default class VoiceAgent extends View {
       const r = await exec(this.py, [`${BIN}/listen.py`, "stop"]).catch((e) => ({ code: -1, stdout: "", stderr: String(e) }));
       let text = "";
       try { text = JSON.parse(r?.stdout ?? "").text ?? ""; } catch { /* nothing heard */ }
-      let sent = null;
-      if (text) sent = await runHc(["send", "--json", this.micTarget, text], { timeoutMs: 10000, sleep: makeSleepFn(cx) }).catch((e) => ({ code: -1, stdout: "", stderr: String(e) }));
-      const failed = sent && sent.code !== 0;
-      this.log({ to: this.micTarget, text, listen: { code: r?.code, stderr: r?.stderr?.slice(-500) },
-        send: sent && { code: sent.code, stdout: sent.stdout.slice(-500), stderr: sent.stderr.slice(-500) } });
-      this.heard = !text ? { text: r?.code === 0 ? "Didn't catch that" : "Couldn't transcribe the recording", to: null }
-        : failed ? { text: `Couldn't send "${text}": ${(sent.stderr || sent.stdout).trim().split("\n").pop()}`, to: null }
-        : { text, to: this.micTarget };
+      const listenMeta = { listen: { code: r?.code, stderr: r?.stderr?.slice(-500) } };
       this.mic = "idle";
-      cx.notify();
-      cx.timer.after(10000, (cx) => { this.heard = null; cx.notify(); });
+      if (!text) {
+        this.log({ to: this.micTarget, text, ...listenMeta, send: null });
+        this.flashHeard(cx, r?.code === 0 ? "Didn't catch that" : "Couldn't transcribe the recording", null, 10000);
+        return;
+      }
+      await this.deliverSpokenPrompt(cx, this.micTarget, text, listenMeta);
     });
   }
 
@@ -671,56 +691,10 @@ export default class VoiceAgent extends View {
           ? "All agents off by default. Click to search and pick which agents speak"
           : `Speaking: ${enabled.map((a) => `${a.space_name} (${a.address})`).join(", ")}. Click to change`;
 
-    const line = (accent, name, text) => h_flex().flex_1().min_w(0).gap(8).items_center()
-      .when(Boolean(accent), (el) => el.child(accent))
-      .when(Boolean(name), (el) => el.child(div().flex_shrink_0().font_semibold().text_color(t.foreground).child(name)))
-      .child(div().min_w(0).truncate().text_color(t.foreground).child(text));
-    const bars = div().flex_shrink_0().text_color(t.accent).frames([
-      "\u2581\u2583\u2585\u2587",
-      "\u2583\u2585\u2587\u2585",
-      "\u2585\u2587\u2585\u2583",
-      "\u2587\u2585\u2583\u2581",
-      "\u2585\u2583\u2581\u2583",
-      "\u2583\u2581\u2583\u2585",
-    ], 140);
-    const spinFrames = ["\u25d0", "\u25d3", "\u25d1", "\u25d2"];
-    const dot = div().flex_shrink_0().size(8).rounded(4).bg(t.blocked).loop("opacity", { from: 0.3, to: 1, period: 900 });
-
     const cur = this.current;
-    const pendingFor = Object.keys(this.pending)[0];
-    const autoFor = Object.keys(this.autoReading).find((k) => this.autoReading[k]?.extracting);
     const summaries = (shared("voice-agent.mode") ?? "summary") === "summary";
-    const modelLabel = this.hasBifrost ? this.ttsModel() : "system voice";
-    let status;
-    if (!this.ready) status = line(null, null, "Voice helpers unavailable: check ~/.local/share/herdr-voice-agent/bin");
-    else if (this.mic === "recording") status = line(dot, `To ${who(this.micTarget)}`, "Listening\u2026 click Send when you're done");
-    else if (this.mic === "transcribing") status = line(div().flex_shrink_0().text_color(t.accent).frames(spinFrames, 120), null, "Turning your words into text\u2026");
-    else if (this.readingLast) status = line(div().flex_shrink_0().text_color(t.accent).frames(spinFrames, 120), who(this.readingLast), "Reading last response\u2026");
-    else if (cur) status = line(bars, `${who(cur.terminal)}${cur.summary ? " \u00b7 summary" : ""}`, cur.sentences[Math.max(0, cur.index)] ?? "");
-    else if (pendingFor) status = line(div().flex_shrink_0().text_color(t.accent).frames(spinFrames, 120), who(pendingFor), "Summarizing the reply\u2026");
-    else if (autoFor) status = line(div().flex_shrink_0().text_color(t.accent).frames(spinFrames, 120), who(autoFor), "Reading reply\u2026");
-    else if (this.heard) status = line(null, this.heard.to ? `You \u2192 ${who(this.heard.to)}` : null, this.heard.text);
-    else {
-      let idle;
-      if (waiting.length) {
-        idle = `Paused: ${waiting.map(who).join(", ")}. Turn speech back on to continue`;
-      } else if (muted) {
-        idle = "Speech muted: replies won't be read";
-      } else if (sc === "focused") {
-        idle = fAddr
-          ? `Following focused: ${who(fAddr)} (${fAddr}) \u00b7 ${modelLabel}`
-          : `Following focused: focus an agent terminal \u00b7 ${modelLabel}`;
-      } else if (sc === "all") {
-        idle = `Listening to all ${list.length} agents \u00b7 ${modelLabel}`;
-      } else if (enabled.length === 0) {
-        idle = `Agents off by default \u00b7 click Agents to pick who speaks, or Read last for ${who(this.readTarget() ?? "") || "current"}`;
-      } else {
-        const names = enabled.slice(0, 4).map((a) => `${a.space_name} (${a.address.split("/").pop()})`).join(", ");
-        const extra = enabled.length > 4 ? ` +${enabled.length - 4} more` : "";
-        idle = `Listening to ${names}${extra} \u00b7 ${modelLabel}`;
-      }
-      status = div().flex_1().min_w(0).truncate().text_color(waiting.length ? t.muted : t.dim).child(idle);
-    }
+    const status = renderBannerStatus(this, { t, muted, sc, list, fAddr, enabled, who, waiting });
+    const wk = this.wake.chip(t);
 
     const recording = this.mic === "recording";
     const floating = Boolean(props()?.overlay);
@@ -731,6 +705,8 @@ export default class VoiceAgent extends View {
       .child(chip("talk", recording, "mic", recording ? "Send" : "Talk",
         recording ? "Stop listening and send what you said" : `Say a prompt to ${who(this.target() ?? "") || "an agent"}`,
         (cx) => this.talk(cx), t.blocked))
+      .when(!recording, (el) => el.child(chip("wake", wk.on, wk.icon, wk.label, wk.tip,
+        (cx) => this.wake.toggle(cx), wk.color)))
       .when(recording, (el) => el.child(chip("cancel", false, "stop", "Cancel", "Throw this recording away", (cx) => this.cancelTalk(cx))))
       .when(!recording, (el) => el.child(chip(
         "read-last",
@@ -757,7 +733,7 @@ export default class VoiceAgent extends View {
       .child(chip("mode", summaries, "summary", summaries ? "Summaries" : "Full replies",
         summaries ? "Long replies are summarized before reading. Click to read them in full" : "Replies are read in full. Click to summarize long ones",
         (cx) => this.toggleMode(cx)))
-      .child(chip("voices", false, "voice", "Voices", "Pick Google Gemini TTS model, voices and speed",
+      .child(chip("voices", false, "voice", "Voices", "Pick Google Gemini TTS model, voices, speed, and wake word",
         () => openOverlay({ mod: "voice-agent-voices", kind: "dialog", width: 640, height: 0.78 })))
       .when(floating, (el) => el.child(div().id("close").flex_shrink_0().px(4).text_color(t.dim).cursor_pointer()
         .tooltip("Close (reopen: herdr-app do mod.open --name voice-agent)")
@@ -766,8 +742,9 @@ export default class VoiceAgent extends View {
         .on_click(() => closeOverlay(props().overlay))
         .child("\u2715")));
 
+    const active = Boolean(cur || recording || this.wake.state === "capturing");
     return v_flex().id("root").size_full().px(12).py(7).gap(6).justify_center().text_size(12)
-      .bg(cur || recording ? t.selected : t.chrome)
+      .bg(active ? t.selected : t.chrome)
       .when(!floating, (el) => el.border_t(1).border_color(t.border))
       .child(controls)
       .child(h_flex().h(20).px(2).items_center().text_size(13).child(status));

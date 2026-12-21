@@ -1,5 +1,5 @@
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex, Popup } from "gpui-base";
+import { h_flex, v_flex, Popup, InputState, Input } from "gpui-base";
 import * as fs from "fs/promises";
 import { agents, checking, spaces, window, theme, exec, home, watchFolder, shared, setShared, props, closeOverlay } from "herdr";
 
@@ -12,6 +12,15 @@ const BIN = `${DATA}/bin`;
 const ICON = (name) => `mods/voice-agent/${name}.svg`;
 const DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 const SPEEDS = [0.8, 0.9, 1, 1.15, 1.3];
+const WAKE_PRESETS = ["hey herdr", "hey flock", "computer", "hey jarvis"];
+const DEFAULT_WAKE_PHRASE = WAKE_PRESETS[0];
+const DEFAULT_WAKE_THRESHOLD = 0.25;
+const WAKE_THRESHOLDS = [
+  { id: "strict", val: 0.35, label: "Strict", tip: "Fewer false triggers; speak clearly" },
+  { id: "balanced", val: DEFAULT_WAKE_THRESHOLD, label: "Balanced", tip: "Recommended default sensitivity" },
+  { id: "sensitive", val: 0.15, label: "Sensitive", tip: "Easier to trigger from farther away" },
+];
+const savedWakePhrase = () => String(shared("voice-agent.wake_phrase") ?? DEFAULT_WAKE_PHRASE).trim() || DEFAULT_WAKE_PHRASE;
 
 const GEMINI_MODELS = [
   { id: "gemini-3.8-flash-lite-tts", label: "3.8 Flash Lite", note: "Fastest \u00b7 lowest cost" },
@@ -91,8 +100,20 @@ export default class VoiceAgentVoices extends View {
     this.targetOpen = false;
     this.packs = [];
     this.playing = null;
+    const savedWake = savedWakePhrase();
+    this.wakeDraft = savedWake;
+    this.wakeInput = InputState.new({ placeholder: "Custom wake phrase (e.g. hey herdr, computer)\u2026" });
+    this.wakeInput.set_value(savedWake);
 
     if (checking()) return;
+
+    this.wakeInput.on("change", (_e, cx) => {
+      this.wakeDraft = this.wakeInput.value();
+      cx.notify();
+    });
+    this.wakeInput.on("submit", (_e, cx) => {
+      this.saveWakePhrase(this.wakeInput.value(), cx);
+    });
 
     cx.spawn(async (cx) => {
       const cands = window()?.platform === "windows"
@@ -126,6 +147,42 @@ export default class VoiceAgentVoices extends View {
     if (id) voices[this.target] = id;
     else delete voices[this.target];
     setShared("voice-agent.voices", voices);
+  }
+
+  saveWakePhrase(raw, cx) {
+    const cleaned = String(raw ?? "").trim() || DEFAULT_WAKE_PHRASE;
+    this.wakeDraft = cleaned;
+    this.wakeInput.set_value(cleaned);
+    setShared("voice-agent.wake_phrase", cleaned);
+    if (cx) cx.notify();
+  }
+
+  renderWakeSection(t, heading, pill, button) {
+    const wakePhrase = savedWakePhrase();
+    const wakeThresh = Number(shared("voice-agent.wake_threshold") ?? DEFAULT_WAKE_THRESHOLD);
+    const bargeIn = Boolean(shared("voice-agent.wake_barge_in"));
+    const dirty = this.wakeDraft.trim() !== "" && this.wakeDraft.trim() !== wakePhrase;
+    return v_flex().gap(6)
+      .child(heading("Hands-free wake word (on-device)"))
+      .child(div().text_size(11.5).text_color(t.muted).child(
+        "Listens locally via sherpa-onnx (no audio leaves your machine until triggered). Comma-separate multiple phrases."))
+      .child(h_flex().gap(6).flex_wrap().children(WAKE_PRESETS.map((p) =>
+        pill(`wake-preset-${p.replace(/\s+/g, "-")}`, wakePhrase.toLowerCase() === p, p,
+          (cx) => this.saveWakePhrase(p, cx), `Use "${p}" as the wake word`))))
+      .child(h_flex().gap(8).items_center()
+        .child(h_flex().flex_1().h(30).px(8).items_center().rounded(7).border(1).border_color(t.input).bg(t.background)
+          .child(Input.new(this.wakeInput).flex_1().h_full().text_size(12).text_color(t.foreground)))
+        .child(button("wake-save", dirty ? "Apply" : "Saved", null, (cx) => this.saveWakePhrase(this.wakeDraft, cx), dirty)))
+      .child(h_flex().gap(6).items_center().flex_wrap()
+        .children(WAKE_THRESHOLDS.map((s) =>
+          pill(`wake-thresh-${s.id}`, Math.abs(wakeThresh - s.val) < 0.03, s.label,
+            () => setShared("voice-agent.wake_threshold", s.val), s.tip)))
+        .child(pill("wake-echo-pause", !bargeIn, "Pause while speaking",
+          () => setShared("voice-agent.wake_barge_in", false),
+          "Pause wake listening while TTS is speaking to prevent speaker self-triggers"))
+        .child(pill("wake-echo-barge", bargeIn, "Allow barge-in",
+          () => setShared("voice-agent.wake_barge_in", true),
+          "Keep listening while speaking so the wake word interrupts playback (best with headphones)")));
   }
 
   preview(id, cx) {
@@ -314,6 +371,7 @@ export default class VoiceAgentVoices extends View {
         .child(heading("Speed"))
         .child(h_flex().gap(6).children(SPEEDS.map((s) =>
           pill(`speed-${s}`, Math.abs(speed - s) < 0.01, `${s}\u00d7`, () => setShared("voice-agent.speed", s)))))
+        .child(this.renderWakeSection(t, heading, pill, button))
         .child(heading("Google Gemini voices (Bifrost)"))
         .children(GEMINI_VOICES.map((v) => voiceRow(`gemini:${v.name}`, v.about, v.name)))
         .when(this.packs.length > 0, (el) => el.child(heading("Local Piper voice packs")))

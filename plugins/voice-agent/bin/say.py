@@ -23,7 +23,7 @@ import wave
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bifrost_common
 
-DATA = os.environ.get("HERDR_VOICE_HOME", os.path.expanduser("~/.local/share/herdr-voice-agent"))
+DATA = bifrost_common.data_dir()
 STATE = os.path.join(DATA, "state")
 VOICES = os.path.join(DATA, "voices")
 NOW = os.path.join(STATE, "now.json")
@@ -33,17 +33,11 @@ player = None
 
 
 def write_now(status: dict) -> None:
-    os.makedirs(STATE, exist_ok=True)
-    tmp = NOW + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(status, f)
-    os.replace(tmp, NOW)
+    bifrost_common.write_json_atomic(NOW, status)
 
 
 def _popen_kwargs() -> dict:
-    if sys.platform == "win32":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
+    return bifrost_common.popen_hidden()
 
 
 def play_command(path: str, speed: float = 1.0) -> list[str]:

@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Setup, readiness checks, BPE keyword encoding, and chime helpers for wake.py."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import glob
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+import wave
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bifrost_common
+import listen
+
+DATA = bifrost_common.data_dir()
+STATE = os.path.join(DATA, "state")
+MODELS = os.path.join(DATA, "models")
+VENV = os.path.join(DATA, "venv")
+WAKE_PID = os.path.join(STATE, "wake.pid")
+WAKE_CHIME = os.path.join(STATE, "wake-chime.wav")
+
+DEFAULT_WAKE_PHRASE = "hey herdr"
+MODEL_NAME = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+MODEL_URL = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/{MODEL_NAME}.tar.bz2"
+
+
+def venv_python(venv_dir: str | None = None) -> str:
+    root = venv_dir or VENV
+    if sys.platform == "win32":
+        return os.path.join(root, "Scripts", "python.exe")
+    return os.path.join(root, "bin", "python")
+
+
+def model_dir(models_root: str | None = None) -> str:
+    return os.path.join(models_root or MODELS, MODEL_NAME)
+
+
+def _pick_onnx(mdir: str, prefix: str) -> str | None:
+    int8 = sorted(glob.glob(os.path.join(mdir, f"{prefix}*.int8.onnx")))
+    if int8:
+        return int8[0]
+    plain = sorted(glob.glob(os.path.join(mdir, f"{prefix}*.onnx")))
+    return plain[0] if plain else None
+
+
+def model_files(mdir: str | None = None) -> dict[str, str] | None:
+    root = mdir or model_dir()
+    tokens = os.path.join(root, "tokens.txt")
+    bpe = os.path.join(root, "bpe.model")
+    enc = _pick_onnx(root, "encoder")
+    dec = _pick_onnx(root, "decoder")
+    joi = _pick_onnx(root, "joiner")
+    if all(p and os.path.isfile(p) for p in (tokens, bpe, enc, dec, joi)):
+        return {
+            "tokens": tokens,
+            "bpe": bpe,
+            "encoder": enc or "",
+            "decoder": dec or "",
+            "joiner": joi or "",
+        }
+    return None
+
+
+def has_sherpa(py_path: str | None = None) -> bool:
+    exe = py_path or venv_python()
+    if not os.path.isfile(exe):
+        return False
+    try:
+        r = subprocess.run(
+            [exe, "-c", "import sherpa_onnx, sentencepiece"],
+            check=False,
+            capture_output=True,
+            timeout=10,
+            **bifrost_common.popen_hidden(),
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def is_pid_running(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def pid_alive(pid_path: str) -> int | None:
+    try:
+        with open(pid_path, encoding="utf-8") as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    return pid if is_pid_running(pid) else None
+
+
+def expand_wake_phrases(raw_phrase: str | None) -> list[str]:
+    """Split comma/newline wake phrases and add phonetic aliases (e.g. herdr -> herder)."""
+    raw = (raw_phrase or "").strip() or DEFAULT_WAKE_PHRASE
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(item: str) -> None:
+        cleaned = re.sub(r"[^A-Za-z0-9'\s]+", " ", item)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+
+    for part in re.split(r"[,;\n]+", raw):
+        base = part.strip()
+        if not base:
+            continue
+        if re.search(r"\bherdr\b", base, flags=re.IGNORECASE):
+            add(re.sub(r"\bherdr\b", "herder", base, flags=re.IGNORECASE))
+        add(base)
+
+    return out or ["hey herder", "hey herdr"]
+
+
+def strip_wake_prefix(text: str, phrases: list[str]) -> str:
+    """Strip a leading wake phrase (and trailing punctuation) from a transcribed command."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    expanded: list[str] = []
+    for p in phrases:
+        expanded.extend(expand_wake_phrases(p))
+    # Try longest phrases first so "hey herder" strips before a shorter prefix.
+    unique = sorted(set(expanded), key=len, reverse=True)
+    for phrase in unique:
+        words = [re.escape(w) for w in phrase.split() if w]
+        if not words:
+            continue
+        pat = r"^(?:[\"'(\[\s]*)" + r"[\s,.:;-]+".join(words) + r"(?:[\s,.:;!?-]+|$)"
+        m = re.match(pat, s, flags=re.IGNORECASE)
+        if m:
+            s = s[m.end() :].strip()
+            break
+    return s
+
+
+def write_keywords_file(phrases: list[str], mdir: str, out_path: str) -> list[str]:
+    """Encode phrases via SentencePiece BPE into a sherpa-onnx keywords.txt file."""
+    import sentencepiece as spm
+
+    files = model_files(mdir)
+    if not files:
+        raise FileNotFoundError(f"KWS model files not found in {mdir}")
+    sp = spm.SentencePieceProcessor()
+    sp.load(files["bpe"])
+    expanded = expand_wake_phrases(", ".join(phrases))
+    lines: list[str] = []
+    for phrase in expanded:
+        toks = sp.encode(phrase.upper(), out_type=str)
+        if not toks:
+            continue
+        tag = re.sub(r"\s+", "_", phrase.upper())
+        lines.append(f"{' '.join(toks)} @{tag}")
+    if not lines:
+        raise ValueError("No valid wake-word tokens could be generated")
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    tmp = out_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, out_path)
+    return expanded
+
+
+def ensure_chime_wav(path: str | None = None) -> str:
+    """Create a subtle 2-tone chime WAV using pure stdlib if missing."""
+    dst = path or WAKE_CHIME
+    if os.path.isfile(dst):
+        return dst
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    sr = 24000
+    notes = [(587.33, 0.065), (880.0, 0.095)]
+    frames = bytearray()
+    for freq, dur in notes:
+        n = int(sr * dur)
+        for i in range(n):
+            t = i / sr
+            env = math.sin(math.pi * (i / max(1, n - 1))) ** 0.7
+            val = int(max(-1.0, min(1.0, math.sin(2.0 * math.pi * freq * t) * 0.22 * env)) * 32767)
+            frames += struct.pack("<h", val)
+    tmp = dst + ".tmp"
+    with wave.open(tmp, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(bytes(frames))
+    os.replace(tmp, dst)
+    return dst
+
+
+def _create_venv() -> str:
+    py = venv_python()
+    if os.path.isfile(py):
+        return py
+    os.makedirs(DATA, exist_ok=True)
+    uv = shutil.which("uv")
+    if uv:
+        for ver in ("3.13", "3.12", "3.11"):
+            r = subprocess.run(
+                [uv, "venv", "--python", ver, VENV],
+                check=False,
+                capture_output=True,
+                **bifrost_common.popen_hidden(),
+            )
+            if r.returncode == 0 and os.path.isfile(py):
+                return py
+    subprocess.run([sys.executable, "-m", "venv", VENV], check=True, **bifrost_common.popen_hidden())
+    return py
+
+
+def _install_packages(py: str) -> bool:
+    if has_sherpa(py):
+        return True
+    uv = shutil.which("uv")
+    pkgs = ["sherpa-onnx", "sentencepiece"]
+    if uv:
+        r = subprocess.run([uv, "pip", "install", "--python", py, *pkgs], check=False, **bifrost_common.popen_hidden())
+        if r.returncode == 0 and has_sherpa(py):
+            return True
+    subprocess.run([py, "-m", "pip", "install", "--upgrade", *pkgs], check=True, **bifrost_common.popen_hidden())
+    return has_sherpa(py)
+
+
+def _safe_extract_tar(tar: tarfile.TarFile, dest: str) -> None:
+    dest_abs = os.path.abspath(dest)
+    for member in tar.getmembers():
+        target = os.path.abspath(os.path.join(dest_abs, member.name))
+        if not (target == dest_abs or target.startswith(dest_abs + os.sep)):
+            raise ValueError(f"Unsafe archive member path: {member.name}")
+    tar.extractall(dest_abs)
+
+
+def _download_model() -> str:
+    mdir = model_dir()
+    if model_files(mdir):
+        return mdir
+    os.makedirs(MODELS, exist_ok=True)
+    tmp_dir = tempfile.mkdtemp(prefix="herdr-kws-", dir=MODELS)
+    archive = os.path.join(tmp_dir, f"{MODEL_NAME}.tar.bz2")
+    try:
+        req = urllib.request.Request(MODEL_URL, headers={"User-Agent": "herdr-voice-agent/1.0"})
+        with urllib.request.urlopen(req, timeout=180) as resp, open(archive, "wb") as out:
+            shutil.copyfileobj(resp, out)
+        with tarfile.open(archive, "r:bz2") as tar:
+            _safe_extract_tar(tar, tmp_dir)
+        extracted = os.path.join(tmp_dir, MODEL_NAME)
+        if not model_files(extracted):
+            raise RuntimeError("Downloaded KWS archive is missing expected ONNX/BPE model files")
+        if os.path.isdir(mdir):
+            shutil.rmtree(mdir)
+        os.replace(extracted, mdir)
+        return mdir
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _probe_mic() -> tuple[bool, str | None]:
+    try:
+        _cmd, mic_label = listen.pcm_stream_command()
+        return True, mic_label
+    except Exception:
+        return False, None
+
+
+def check_wake(sherpa_verified: bool | None = None) -> dict:
+    py = venv_python()
+    has_venv = os.path.isfile(py)
+    mdir = model_dir()
+    model_ok = model_files(mdir) is not None
+    if sherpa_verified is not None:
+        sherpa_ok = sherpa_verified
+        mic_ok, mic_label = _probe_mic()
+    elif has_venv:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            sherpa_fut = pool.submit(has_sherpa, py)
+            mic_fut = pool.submit(_probe_mic)
+            sherpa_ok = sherpa_fut.result()
+            mic_ok, mic_label = mic_fut.result()
+    else:
+        sherpa_ok = False
+        mic_ok, mic_label = _probe_mic()
+    running_pid = pid_alive(WAKE_PID)
+    return {
+        "ok": sherpa_ok and model_ok and mic_ok,
+        "venv": has_venv,
+        "sherpa": sherpa_ok,
+        "model": model_ok,
+        "mic": mic_ok,
+        "mic_label": mic_label,
+        "running": running_pid is not None,
+        "pid": running_pid,
+        "python": py if has_venv else None,
+        "model_dir": mdir if model_ok else None,
+    }
+
+
+def setup_wake() -> dict:
+    py = _create_venv()
+    sherpa_ok = _install_packages(py)
+    _download_model()
+    ensure_chime_wav()
+    return check_wake(sherpa_verified=sherpa_ok)

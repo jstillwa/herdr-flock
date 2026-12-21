@@ -2,10 +2,12 @@
 #
 #   .\plugins\voice-agent\install.ps1
 #   .\plugins\voice-agent\install.ps1 -BifrostUrl https://gateway.example
+#   .\plugins\voice-agent\install.ps1 -Wake
 #   .\plugins\voice-agent\install.ps1 -NoOpen
 #   .\plugins\voice-agent\install.ps1 -Uninstall
 param(
   [string]$BifrostUrl = "",
+  [switch]$Wake,
   [switch]$NoOpen,
   [switch]$Uninstall
 )
@@ -89,6 +91,12 @@ if ($herdrApp) {
   if (-not $NoOpen) {
     & $herdrApp.Source do mod.open --name voice-agent 2>$null | Out-Null
   }
+}
+
+if ($Wake) {
+  Write-Host "==> Setting up on-device wake word engine (sherpa-onnx KWS)"
+  & $pyCmd.Source (Join-Path $DataDir "bin\wake.py") --setup
+  if ($LASTEXITCODE -ne 0) { throw "wake.py --setup failed" }
 }
 
 Write-Host "Installed voice-agent plugin on Windows."

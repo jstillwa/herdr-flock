@@ -3,6 +3,7 @@
 #
 #   ./install.sh                     install helpers and mods, check mods, open banner
 #   ./install.sh --bifrost-url URL   save a custom Bifrost gateway URL to config.json
+#   ./install.sh --wake              also install on-device wake word engine (~15 MB sherpa-onnx KWS)
 #   ./install.sh --claude-hooks      add read-aloud hooks to ~/.claude/settings.json
 #   ./install.sh --no-open           install and check without opening the banner
 #   ./install.sh --uninstall         remove the mods and ~/.local/share/herdr-voice-agent
@@ -13,6 +14,7 @@ HERDR_HOME="${HERDR_APP_HOME:-${HOME}/.config/herdr-app}"
 DATA="${HERDR_VOICE_HOME:-${HOME}/.local/share/herdr-voice-agent}"
 BIFROST_URL=""
 HOOKS=0
+WAKE=0
 OPEN_BANNER=1
 
 while [ $# -gt 0 ]; do
@@ -22,10 +24,11 @@ while [ $# -gt 0 ]; do
       BIFROST_URL="$2"
       shift
       ;;
+    --wake) WAKE=1 ;;
     --claude-hooks) HOOKS=1 ;;
     --no-open) OPEN_BANNER=0 ;;
     --uninstall) exec "${PLUGIN_DIR}/uninstall.sh" ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -136,10 +139,14 @@ if command -v herdr-app >/dev/null 2>&1; then
   for mod in voice-agent voice-agent-agents voice-agent-voices; do
     herdr-app check "${HERDR_HOME}/mods/${mod}"
   done
-  if [ "${OPEN_BANNER}" = 1 ] && herdr-app status >/dev/null 2>&1; then
-    herdr-app status | grep -q '"voice-agent"' || herdr-app do mod.open --name voice-agent >/dev/null
+  if [ "${OPEN_BANNER}" = 1 ] && status_out="$(herdr-app status 2>/dev/null)"; then
+    printf '%s' "${status_out}" | grep -q '"voice-agent"' || herdr-app do mod.open --name voice-agent >/dev/null
   fi
 fi
 
 python3 "${DATA}/bin/say.py" --check
+if [ "${WAKE}" = 1 ]; then
+  say "Setting up on-device wake word engine (sherpa-onnx KWS)"
+  python3 "${DATA}/bin/wake.py" --setup
+fi
 say "Voice Agent plugin installed."
