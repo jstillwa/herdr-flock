@@ -21,6 +21,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bifrost_common
+import voice_routing
 
 DATA = bifrost_common.data_dir()
 STATE = os.path.join(DATA, "state")
@@ -28,6 +29,7 @@ MODELS = os.path.join(DATA, "models")
 WAV = os.path.join(STATE, "recording.wav")
 PID = os.path.join(STATE, "recording.pid")
 SESSION = os.path.join(STATE, "recording.session")
+ROSTER = os.path.join(STATE, "roster.json")
 CANCELED_SESSIONS = os.path.join(STATE, "canceled-sessions.json")
 LOCK = os.path.join(STATE, "listen.lock")
 _MAX_CANCELED_SESSIONS = 32
@@ -333,6 +335,69 @@ def _transcribe_bifrost(wav_bytes: bytes, lang: str | None) -> str:
     return bifrost_common.gemini_transcribe(wav_bytes, language=lang)
 
 
+def _transcribe_bifrost_routed(
+    wav_bytes: bytes,
+    lang: str | None,
+    roster: dict | None,
+    wake_phrases: tuple[str, ...] | list[str] = (),
+) -> dict:
+    if len(wav_bytes) < 5000:
+        return voice_routing.default_route_result("", wake_phrases)
+    if voice_routing.has_active_roster(roster):
+        return bifrost_common.gemini_transcribe_routed(
+            wav_bytes,
+            roster,
+            wake_phrases=wake_phrases,
+            language=lang,
+        )
+    raw = bifrost_common.gemini_transcribe(wav_bytes, language=lang)
+    return voice_routing.default_route_result(raw, wake_phrases)
+
+
+def transcribe_wav_bytes_routed(
+    wav_bytes: bytes,
+    roster: dict | None = None,
+    wake_phrases: tuple[str, ...] | list[str] = (),
+) -> dict:
+    """Transcribe WAV bytes with optional roster-aware callsign routing."""
+    engine = os.environ.get("HERDR_VOICE_STT_ENGINE", "bifrost").lower()
+    lang = os.environ.get("HERDR_VOICE_LANGUAGE") or None
+    if roster is None:
+        roster = voice_routing.load_roster(ROSTER)
+    if engine == "whisper":
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tf.write(wav_bytes)
+            tmp_path = tf.name
+        try:
+            raw_text = transcribe_audio(tmp_path)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return voice_routing.parse_transcript_route(raw_text, roster, wake_phrases)
+    return _transcribe_bifrost_routed(wav_bytes, lang, roster, wake_phrases)
+
+
+def transcribe_audio_routed(
+    wav_path: str,
+    roster: dict | None = None,
+    wake_phrases: tuple[str, ...] | list[str] = (),
+) -> dict:
+    """Transcribe a WAV file on disk with optional roster-aware callsign routing."""
+    engine = os.environ.get("HERDR_VOICE_STT_ENGINE", "bifrost").lower()
+    lang = os.environ.get("HERDR_VOICE_LANGUAGE") or None
+    if roster is None:
+        roster = voice_routing.load_roster(ROSTER)
+    if engine == "whisper":
+        raw_text = transcribe_audio(wav_path)
+        return voice_routing.parse_transcript_route(raw_text, roster, wake_phrases)
+    with open(wav_path, "rb") as f:
+        return _transcribe_bifrost_routed(f.read(), lang, roster, wake_phrases)
+
+
 def transcribe_wav_bytes(wav_bytes: bytes) -> str:
     engine = os.environ.get("HERDR_VOICE_STT_ENGINE", "bifrost").lower()
     lang = os.environ.get("HERDR_VOICE_LANGUAGE") or None
@@ -374,8 +439,8 @@ def stop() -> None:
         print(json.dumps({"text": "", "error": "not recording"}))
         return
     try:
-        text = transcribe_audio(WAV)
-        print(json.dumps({"text": text}))
+        result = transcribe_audio_routed(WAV)
+        print(json.dumps(result))
     except Exception as e:
         print(json.dumps({"text": "", "error": str(e)}), file=sys.stderr)
         print(json.dumps({"text": ""}))

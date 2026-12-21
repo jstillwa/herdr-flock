@@ -20,6 +20,9 @@ import urllib.parse
 import urllib.request
 import wave
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import voice_routing
+
 DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts"
 DEFAULT_STT_MODEL = "gemini-3.5-transcribe"
 DEFAULT_SUMMARY_MODEL = "claude-haiku-4-5-20251001"
@@ -541,6 +544,92 @@ def gemini_transcribe(
     candidates = resp.get("candidates") or []
     parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
     return "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+
+
+def _build_routed_stt_prompt(
+    roster: dict | None,
+    wake_phrases: tuple[str, ...] | list[str] = (),
+    language: str | None = None,
+) -> str:
+    roster_table = voice_routing.format_roster_prompt_table(roster)
+    wake_hint = ", ".join(p.strip() for p in wake_phrases if str(p).strip()) or "none"
+    lang_hint = f" Primary language hint: {language}." if language else ""
+    return (
+        "Transcribe the spoken audio and extract any optional window/agent callsign target.\n"
+        "Output STRICT JSON ONLY with no markdown fences and no extra text:\n"
+        '{"raw_text": string, "command": string, "action": "send"|"select"|"focus", '
+        '"target_attempted": boolean, "target_heard": string|null, '
+        '"matched_code": string|null, "confidence": number}\n\n'
+        f"Leading wake phrases to strip from command: {wake_hint}.\n"
+        f"Active callsign roster (code and space):\n{roster_table}\n\n"
+        "Rules:\n"
+        "- raw_text: verbatim transcript of what was spoken (empty string if silence/noise).\n"
+        "- If the speaker addresses a window/agent by callsign at the start (e.g. 'TLC, unzip the file', "
+        "'T L C run tests', 'Alpha run tests', 'focus Bravo', 'select TLC', 'tell Echo to stop'), set "
+        "target_attempted=true, target_heard to the spoken callsign text, matched_code to the exact code "
+        "from the active roster if confident else null, and confidence from 0.0 to 1.0.\n"
+        "- action is 'focus' for explicit focus/show/switch-window intent, 'select' if only the callsign "
+        "or 'select X' was spoken with no command, otherwise 'send'.\n"
+        "- Put the remaining prompt in command, stripping any leading wake phrase, callsign, and filler "
+        "punctuation or 'to'.\n"
+        "- If the speaker clearly tried to address a window/callsign NOT in the active roster "
+        "(e.g. 'BLC unzip the file', 'tell XYZ', 'focus Charlie' when not listed), set "
+        "target_attempted=true, matched_code=null, target_heard='<what they said>', command='', "
+        "and confidence between 0.0 and 0.5.\n"
+        "- If the speaker gave a normal prompt with NO target/callsign (e.g. 'run the tests', "
+        "'what is the status'), set target_attempted=false, matched_code=null, target_heard=null, "
+        "action='send', confidence=1.0, and put the prompt (without wake phrase) in command.\n"
+        "- Never invent a callsign not listed in the active roster."
+        f"{lang_hint}"
+    )
+
+
+def gemini_transcribe_routed(
+    wav_bytes: bytes,
+    roster: dict | None,
+    wake_phrases: tuple[str, ...] | list[str] = (),
+    language: str | None = None,
+    model: str | None = None,
+    timeout: int = 45,
+) -> dict:
+    """Single-call Gemini STT + callsign extraction with strict deterministic roster validation."""
+    if not voice_routing.has_active_roster(roster):
+        raw_text = gemini_transcribe(wav_bytes, language=language, model=model, timeout=timeout)
+        return voice_routing.default_route_result(raw_text, wake_phrases)
+
+    base, headers = resolve_gemini_route()
+    model = (model or os.environ.get("HERDR_VOICE_STT_MODEL") or DEFAULT_STT_MODEL).strip()
+    if model.startswith("gemini/"):
+        model = model.split("/", 1)[1]
+    url = f"{base}/models/{model}:generateContent"
+    prompt = _build_routed_stt_prompt(roster, wake_phrases=wake_phrases, language=language)
+    body = {
+        "contents": [
+            {
+                "parts": [
+                    {
+                        "inlineData": {
+                            "mimeType": "audio/wav",
+                            "data": base64.b64encode(wav_bytes).decode("ascii"),
+                        }
+                    },
+                    {"text": prompt},
+                ]
+            }
+        ],
+        "generationConfig": {"responseMimeType": "application/json"},
+    }
+    resp = _post_json(url, body, headers=headers, timeout=timeout)
+    candidates = resp.get("candidates") or []
+    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+    raw_output = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+    parsed = voice_routing.extract_json_object(raw_output)
+    return voice_routing.resolve_routed_speech(
+        parsed,
+        roster,
+        wake_phrases=wake_phrases,
+        fallback_raw_text=raw_output if parsed is None else "",
+    )
 
 
 def llm_complete(
