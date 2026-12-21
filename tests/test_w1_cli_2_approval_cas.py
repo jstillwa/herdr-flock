@@ -63,6 +63,9 @@ class _OwnerTrackingBd:
         self.labels_removed: list[tuple[str, str]] = []
         self.comments: list[tuple[str, str]] = []
 
+    def get_issue(self, issue_id: str) -> dict[str, Any]:
+        return dict(self.issues[issue_id])
+
     def release_issue(
         self,
         issue_id: str,
@@ -699,5 +702,128 @@ def test_c128_triage_never_breaks_newer_worker_lease_or_uses_force_release(tmp_p
         assert dispatches == []
         final_lease = store.get_bead_lease("bd-c128")
         assert final_lease is not None and final_lease["status"] == "active" and final_lease["run_id"] == r2["id"]
+    finally:
+        store.close()
+
+
+def test_c128_empty_expected_run_id_and_empty_old_agent_fail_closed(tmp_path: Path) -> None:
+    app = create_app(
+        db_path=tmp_path / "c128_empty.db",
+        hub_token=HUB_TOKEN,
+        hub_machine=CORE_LOCAL,
+        start_scheduler=False,
+    )
+    store: HubStore = app.state.store
+    try:
+        bd = _OwnerTrackingBd({"bd-e": {"id": "bd-e", "assignee": "reviewer", "labels": []}})
+        empty_existing = {"project": "alpha", "agent": "", "run_id": ""}
+        empty_payload = {"run_id": "", "agent": "", "machine": CORE_LOCAL, "repo": str(tmp_path)}
+        release_calls: list[tuple[str, str]] = []
+        orig_release = store.release_bead_lease
+
+        def spy_release(bead_id: str, *, run_id: str = "", **kw: Any) -> dict[str, Any] | None:
+            release_calls.append((bead_id, run_id))
+            return orig_release(bead_id, run_id=run_id, **kw)
+
+        store.release_bead_lease = spy_release  # type: ignore[method-assign]
+
+        # 1. Empty expected_run_id rejects active lease even when lease.run_id is "".
+        code, _ = store.acquire_bead_lease("bd-e", agent="reviewer", run_id="", machine=CORE_LOCAL)
+        assert code == 200
+        with pytest.raises(ConflictError, match="bead_lease_owned_by_other_run"):
+            execute_triage_action(
+                store,
+                empty_existing,
+                empty_payload,
+                eff_action="retry",
+                bead_id="bd-e",
+                eff_target_agent="",
+                subtasks=None,
+                bd_client=bd,
+                hc_runner=None,
+                hc_sender=None,
+                team_cli_runner=None,
+                hub_machine=CORE_LOCAL,
+                identity_ctx=None,
+            )
+        assert release_calls == []
+        lease_now = store.get_bead_lease("bd-e")
+        assert lease_now is not None and lease_now["status"] == "active"
+
+        # 2. Empty expected_run_id never calls wildcard release_bead_lease even when no lease exists.
+        orig_release("bd-e", run_id="", reason="test_clear")
+        bd.issues["bd-e"]["assignee"] = ""
+        res = execute_triage_action(
+            store,
+            empty_existing,
+            empty_payload,
+            eff_action="retry",
+            bead_id="bd-e",
+            eff_target_agent="",
+            subtasks=None,
+            bd_client=bd,
+            hc_runner=None,
+            hc_sender=None,
+            team_cli_runner=None,
+            hub_machine=CORE_LOCAL,
+            identity_ctx=None,
+        )
+        assert res["action"] == "retry"
+        assert release_calls == []
+
+        # 3. Empty old_agent refuses to reassign a bead assigned to a live Beads owner.
+        bd.issues["bd-e"]["assignee"] = "reviewer"
+        with pytest.raises(ConflictError, match="bead_assigned_to_other_agent"):
+            execute_triage_action(
+                store,
+                empty_existing,
+                empty_payload,
+                eff_action="reassign",
+                bead_id="bd-e",
+                eff_target_agent="planner",
+                subtasks=None,
+                bd_client=bd,
+                hc_runner=None,
+                hc_sender=None,
+                team_cli_runner=None,
+                hub_machine=CORE_LOCAL,
+                identity_ctx=None,
+            )
+        assert bd.release_calls == []
+        assert bd.updated == []
+        assert release_calls == []
+
+        # 4. Non-empty old_agent mismatches live Beads assignee before releasing run's lease.
+        _, r1 = store.create_run_intent(
+            bead_id="bd-e",
+            agent="coder",
+            machine=CORE_LOCAL,
+            project="alpha",
+            terminal=f"{CORE_LOCAL}/t1",
+        )
+        store.update_run(r1["id"], {"status": "exited_unreported"})
+        code2, _ = store.acquire_bead_lease("bd-e", agent="coder", run_id=r1["id"], machine=CORE_LOCAL)
+        assert code2 == 200
+        with pytest.raises(ConflictError, match="bead_assigned_to_other_agent"):
+            execute_triage_action(
+                store,
+                {"project": "alpha", "agent": "coder", "run_id": r1["id"]},
+                {"run_id": r1["id"], "agent": "coder", "machine": CORE_LOCAL, "repo": str(tmp_path)},
+                eff_action="reassign",
+                bead_id="bd-e",
+                eff_target_agent="planner",
+                subtasks=None,
+                bd_client=bd,
+                hc_runner=None,
+                hc_sender=None,
+                team_cli_runner=None,
+                hub_machine=CORE_LOCAL,
+                identity_ctx=None,
+            )
+        assert release_calls == []
+        assert bd.release_calls == []
+        assert bd.updated == []
+        still_held = store.get_bead_lease("bd-e")
+        assert still_held is not None and still_held["status"] == "active" and still_held["run_id"] == r1["id"]
     finally:
         store.close()

@@ -480,7 +480,7 @@ def _assert_triage_bead_owner(
         lease = get_lease(bead_id)
         if isinstance(lease, Mapping) and str(lease.get("status") or "") == "active":
             lease_run_id = str(lease.get("run_id") or "").strip()
-            if lease_run_id != expected_run_id:
+            if not expected_run_id or lease_run_id != expected_run_id:
                 raise _Conflict(f"bead_lease_owned_by_other_run: {bead_id} held by run {lease_run_id or 'unknown'}")
     list_runs = getattr(store, "list_runs", None)
     if callable(list_runs):
@@ -493,6 +493,20 @@ def _assert_triage_bead_owner(
                 raise _Conflict(f"bead_has_active_run: {bead_id} owned by run {r_id}")
 
 
+def _assert_bd_reassign_owner(bd_client: Any, *, bead_id: str, old_agent: str) -> None:
+    if not bead_id or bd_client is None:
+        return
+    get_issue = getattr(bd_client, "get_issue", None)
+    if not callable(get_issue):
+        return
+    issue = get_issue(bead_id)
+    if not isinstance(issue, Mapping):
+        return
+    cur_assignee = str(issue.get("assignee") or "").strip()
+    if cur_assignee and (not old_agent or cur_assignee != old_agent):
+        raise _Conflict(f"bead_assigned_to_other_agent: {bead_id} assigned to {cur_assignee}")
+
+
 def _release_owned_bead_lease(
     store: Any,
     *,
@@ -503,6 +517,9 @@ def _release_owned_bead_lease(
     if not bead_id:
         return
     _assert_triage_bead_owner(store, bead_id=bead_id, expected_run_id=expected_run_id)
+    # Never pass empty run_id to release_bead_lease, which treats "" as an unconditional wildcard release.
+    if not expected_run_id:
+        return
     if not callable(getattr(store, "release_bead_lease", None)):
         return
     released = store.release_bead_lease(bead_id, run_id=expected_run_id, reason=reason)
@@ -568,6 +585,9 @@ def execute_triage_action(
 
     if eff_action == "reassign":
         old_agent = str(payload.get("agent") or existing.get("agent") or "").strip()
+        _assert_triage_bead_owner(store, bead_id=bead_id, expected_run_id=expected_run_id)
+        if bead_id and bd_client is not None:
+            _assert_bd_reassign_owner(bd_client, bead_id=bead_id, old_agent=old_agent)
         _release_owned_bead_lease(
             store,
             bead_id=bead_id,
