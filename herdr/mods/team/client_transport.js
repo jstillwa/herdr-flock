@@ -10,6 +10,7 @@ import {
   describeCommandArgs,
   isTimeoutErrorMessage,
   recordDiagEvent,
+  sanitizeDiagText,
   sanitizeDiagUrl,
 } from "./diag_log.js";
 
@@ -133,7 +134,8 @@ function isRetryableGetError(err) {
   return true;
 }
 
-async function runFetchOnce(fetchImpl, url, method, headers, body, timeoutMs, allowNotModified, sleepFn) {
+async function runFetchOnce(fetchImpl, url, method, headers, body, timeoutMs, allowNotModified, sleepFn, diagTarget = "") {
+  const safeTarget = diagTarget || sanitizeDiagUrl(url);
   const resp = await withTimeout(
     fetchImpl(url, {
       method,
@@ -141,7 +143,7 @@ async function runFetchOnce(fetchImpl, url, method, headers, body, timeoutMs, al
       body,
     }),
     timeoutMs,
-    `fetch ${url}`,
+    `fetch ${safeTarget}`,
     sleepFn,
   );
   if (allowNotModified && resp.status === 304) {
@@ -150,7 +152,7 @@ async function runFetchOnce(fetchImpl, url, method, headers, body, timeoutMs, al
   const text = await withTimeout(
     resp.text(),
     timeoutMs,
-    `read ${url}`,
+    `read ${safeTarget}`,
     sleepFn,
   );
   const data = parseJsonSafe(text);
@@ -192,6 +194,12 @@ export async function requestWithTimeout(url, token, options = {}, activeSleep =
     ? Math.max(0, Number(options.retryDelayMs) || 0)
     : Math.min(250, timeoutMs);
 
+  const safeDiagTarget = options.diagTarget
+    ? (String(options.diagTarget).includes("://") || String(options.diagTarget).startsWith("/")
+      ? sanitizeDiagUrl(options.diagTarget, { redactPath: Boolean(options.redactUrlPath) })
+      : sanitizeDiagText(options.diagTarget, 240))
+    : sanitizeDiagUrl(url, { redactPath: Boolean(options.redactUrlPath) });
+
   let attempt = 0;
   for (;;) {
     const attemptStart = Date.now();
@@ -205,6 +213,7 @@ export async function requestWithTimeout(url, token, options = {}, activeSleep =
         timeoutMs,
         Boolean(options.allowNotModified),
         sleepFn,
+        safeDiagTarget,
       );
       const durationMs = Date.now() - attemptStart;
       if (durationMs >= SLOW_FETCH_MS) {
@@ -212,7 +221,7 @@ export async function requestWithTimeout(url, token, options = {}, activeSleep =
           level: "warn",
           event: "fetch_slow",
           method,
-          target: url,
+          target: safeDiagTarget,
           status: result?.resp?.status,
           duration_ms: durationMs,
         });
@@ -233,13 +242,13 @@ export async function requestWithTimeout(url, token, options = {}, activeSleep =
           ? (retryBlocked ? "fetch_timeout" : "fetch_timeout_retry")
           : (retryBlocked ? "fetch_error" : "fetch_error_retry"),
         method,
-        target: url,
+        target: safeDiagTarget,
         status,
         duration_ms: durationMs,
         timeout_ms: isTimeout ? timeoutMs : undefined,
         attempt: attempt + 1,
         error: isTimeout ? "timeout" : (status ? `http_${status}` : "network_error"),
-        detail: isTimeout ? `${method} ${sanitizeDiagUrl(url)} timed out after ${timeoutMs}ms` : errMsg,
+        detail: isTimeout ? `${method} ${safeDiagTarget} timed out after ${timeoutMs}ms` : errMsg,
       });
       if (retryBlocked) {
         throw err;

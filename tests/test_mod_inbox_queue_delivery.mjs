@@ -874,3 +874,64 @@ test("91. herdr-e6s.4: aligned JS queue respects backoff/max-attempts, classifie
   assert.equal(ackPayloads[3].body.status, "queued");
   assert.equal(ackPayloads[3].body.consume_attempt, true);
 });
+
+test("92. C-185: deliverQueuedMessage and failQueuedMessage release retargeted claims without sending or failing stale terminal", async () => {
+  const env = resetHerdrTestEnv({
+    terminals: [
+      { address: "local/tA", state: "live", status: "idle" },
+      { address: "local/tB", state: "live", status: "idle" },
+    ],
+  });
+  const idCtx = makeBaseIdentityCtx("dev-box-01");
+  const claimCalls = [];
+  const ackCalls = [];
+  const fakeClient = {
+    state: { identityStatus: "ready", identityContext: idCtx },
+    claimMessage: async (id, body) => {
+      claimCalls.push({ id, body });
+      return {
+        id,
+        to_addr: "core:A-local/tB",
+        body: "for retargeted recipient",
+        status: "delivering",
+        claim_token: `tok-${id}`,
+        attempts: 1,
+      };
+    },
+    ackMessage: async (id, body) => {
+      ackCalls.push({ id, body });
+      return { id, ...body };
+    },
+  };
+
+  const deliverRes = await helpersMod.deliverQueuedMessage(
+    fakeClient,
+    { id: "m-ret-deliv", to_addr: "core:A-local/tA", body: "stale snapshot" },
+    "tA",
+    { requireFifo: true, targetAliases: ["core:A-local/tA"], identityContext: idCtx, canonicalKey: "core:A-local/tA" },
+  );
+  assert.deepEqual(deliverRes, { delivered: false, skipped: true, retargeted: true, local: true });
+  assert.equal(env.hcCalls.length, 0);
+  assert.deepEqual(claimCalls[0].body.expected_to_addrs, ["core:A-local/tA"]);
+  assert.equal(ackCalls[0].id, "m-ret-deliv");
+  assert.equal(ackCalls[0].body.status, "queued");
+  assert.equal(ackCalls[0].body.claim_token, "tok-m-ret-deliv");
+  assert.equal(ackCalls[0].body.consume_attempt, false);
+  assert.equal(ackCalls[0].body.next_retry_at, null);
+
+  const failRes = await helpersMod.failQueuedMessage(
+    fakeClient,
+    { id: "m-ret-fail", to_addr: "core:A-local/tA", body: "stale snapshot" },
+    ["core:A-local/tA"],
+    "target terminal exited",
+    { identityContext: idCtx },
+  );
+  assert.deepEqual(failRes, { failed: false, skipped: true, retargeted: true, status: "queued" });
+  assert.equal(env.hcCalls.length, 0);
+  assert.deepEqual(claimCalls[1].body.expected_to_addrs, ["core:A-local/tA"]);
+  assert.equal(ackCalls[1].id, "m-ret-fail");
+  assert.equal(ackCalls[1].body.status, "queued");
+  assert.equal(ackCalls[1].body.claim_token, "tok-m-ret-fail");
+  assert.equal(ackCalls[1].body.consume_attempt, false);
+  assert.equal(ackCalls[1].body.next_retry_at, null);
+});

@@ -15,6 +15,7 @@ const {
   sanitizeDiagUrl,
 } = await import("../herdr/mods/team/diag_log.js");
 const { requestWithTimeout, runHc, runTeamCli } = await import("../herdr/mods/team/client_transport.js");
+const { dispatchEscalationWebhook } = await import("../herdr/mods/team/views/helpers/escalation.js");
 const { subscribeRevisionEvents } = await import("../herdr/mods/team/sse_client.js");
 const { TeamClient } = await import("../herdr/mods/team/client.js");
 const { default: TeamMod, _resetClientForTests } = await import("../herdr/mods/team/main.js");
@@ -182,4 +183,144 @@ test("4. flushDiagLog coalesces batches, retries stale CAS snapshots, bounds lin
   const updatedLines = env.files.get(logPath).trim().split("\n").map((l) => JSON.parse(l));
   const lastEvents = updatedLines.slice(-2).map((e) => e.event);
   assert.deepEqual(lastEvents, ["service_offline", "service_online"]);
+});
+
+test("5. F-002: sanitizeDiagUrl and dispatchEscalationWebhook redact webhook paths/queries across logs, file flush, and timeout errors", async () => {
+  const env = resetHerdrTestEnv({ allowSetTimeout: true });
+  _resetDiagLogForTests();
+
+  assert.equal(
+    sanitizeDiagUrl("https://hooks.slack.com/services/T000/B000/SUPERSECRET?k=v"),
+    "https://hooks.slack.com/[REDACTED_PATH]",
+  );
+  assert.equal(
+    sanitizeDiagUrl("https://discord.com/api/webhooks/123456/DISCSECRET?wait=true"),
+    "https://discord.com/[REDACTED_PATH]",
+  );
+  assert.equal(
+    sanitizeDiagUrl("https://example.com/custom/hook-secret-xyz?sig=999", { redactPath: true }),
+    "https://example.com/[REDACTED_PATH]",
+  );
+  assert.equal(
+    sanitizeDiagUrl("http://127.0.0.1:8421/snapshot?token=secret#hash"),
+    "http://127.0.0.1:8421/snapshot",
+  );
+
+  const origFetch = globalThis.fetch;
+  const origDateNow = Date.now;
+  try {
+    const slackUrl = "https://hooks.slack.com/services/T000/B000/SUPERSECRET?k=v";
+    const customUrl = "https://example.com/private/CUSTOMSECRET?sig=999";
+
+    // 5a) HTTP 404 on Slack webhook
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 404,
+      text: async () => `not found for ${slackUrl}`,
+    });
+    await assert.rejects(() => dispatchEscalationWebhook(slackUrl, { event: "herdr.escalation" }));
+
+    // 5b) Timeout on both Slack and custom-host webhooks -> Error.message must not leak path/query
+    globalThis.fetch = () => new Promise(() => {});
+    const sleep = (ms) => new Promise((r) => env.nativeSetTimeout(r, ms));
+    await assert.rejects(
+      () => dispatchEscalationWebhook(slackUrl, { event: "herdr.escalation" }, { timeoutMs: 20, sleep }),
+      (err) => {
+        assert.match(err.message, /timed out after 20ms/);
+        assert.doesNotMatch(err.message, /SUPERSECRET|T000|B000|k=v/);
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => dispatchEscalationWebhook(customUrl, { event: "herdr.escalation" }, { timeoutMs: 20, sleep }),
+      (err) => {
+        assert.match(err.message, /timed out after 20ms/);
+        assert.doesNotMatch(err.message, /CUSTOMSECRET|private|sig=999/);
+        return true;
+      },
+    );
+
+    // 5c) Slow 200 on custom webhook + explicit diagTarget
+    let fakeNow = 1000;
+    Date.now = () => {
+      const val = fakeNow;
+      fakeNow += 5000;
+      return val;
+    };
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true }),
+    });
+    await dispatchEscalationWebhook(customUrl, { event: "herdr.escalation" });
+    await requestWithTimeout(customUrl, "", { method: "POST", body: {}, diagTarget: "escalation-webhook" });
+    Date.now = origDateNow;
+
+    const events = getRecentDiagEvents();
+    assert.ok(events.some((e) => e.event === "fetch_error"));
+    assert.ok(events.some((e) => e.event === "fetch_timeout"));
+    assert.ok(events.some((e) => e.event === "fetch_slow" && e.target === "escalation-webhook"));
+
+    await flushDiagLog();
+    const diskText = env.files.get(getClientDiagLogPath()) || "";
+    const combined = `${JSON.stringify(events)}\n${diskText}`;
+    assert.doesNotMatch(combined, /SUPERSECRET|T000|B000|k=v|CUSTOMSECRET|sig=999/);
+    assert.match(combined, /\[REDACTED_PATH\]/);
+  } finally {
+    globalThis.fetch = origFetch;
+    Date.now = origDateNow;
+  }
+});
+
+test("6. C-200: sanitizeDiagText redacts JSON-quoted, escaped-quote, single-quoted, double-encoded, and truncated secrets", () => {
+  resetHerdrTestEnv();
+  _resetDiagLogForTests();
+
+  const jsonPayload = JSON.stringify({
+    error: "auth_failed",
+    note: "keep-me",
+    detail: {
+      password: "super-secret-value",
+      api_key: "sk-live-999999",
+      token: "tok-abc123",
+      escaped: "a\"b-secret",
+    },
+  });
+  const redactedJson = sanitizeDiagText(jsonPayload);
+  assert.doesNotMatch(redactedJson, /super-secret-value|sk-live-999999|tok-abc123/);
+  assert.match(redactedJson, /"error":"auth_failed"/);
+  assert.match(redactedJson, /"note":"keep-me"/);
+  const parsed = JSON.parse(redactedJson);
+  assert.equal(parsed.detail.password, "[REDACTED]");
+  assert.equal(parsed.detail.api_key, "[REDACTED]");
+  assert.equal(parsed.detail.token, "[REDACTED]");
+
+  const escapedJson = JSON.stringify({ password: "a\"b-secret", note: "safe" });
+  const redactedEscaped = sanitizeDiagText(escapedJson);
+  assert.doesNotMatch(redactedEscaped, /b-secret/);
+  assert.deepEqual(JSON.parse(redactedEscaped), { password: "[REDACTED]", note: "safe" });
+
+  const doubleEncoded = JSON.stringify(JSON.stringify({ password: "a\"b-secret", api_key: "sk-dbl-999", ok: true }));
+  const redactedDouble = sanitizeDiagText(doubleEncoded);
+  assert.doesNotMatch(redactedDouble, /b-secret|sk-dbl-999/);
+  assert.deepEqual(JSON.parse(JSON.parse(redactedDouble)), { password: "[REDACTED]", api_key: "[REDACTED]", ok: true });
+
+  const trailSlashDouble = JSON.stringify(JSON.stringify({ secret: "trail\\", token: "tok-after-slash" }));
+  const redactedTrail = sanitizeDiagText(trailSlashDouble);
+  assert.doesNotMatch(redactedTrail, /trail|tok-after-slash/);
+  assert.deepEqual(JSON.parse(JSON.parse(redactedTrail)), { secret: "[REDACTED]", token: "[REDACTED]" });
+
+  const singleQuoted = sanitizeDiagText("{'api_key': 'sk-single-123', 'ok': true}");
+  assert.doesNotMatch(singleQuoted, /sk-single-123/);
+  assert.match(singleQuoted, /'api_key': '\[REDACTED\]'/);
+
+  const truncated = sanitizeDiagText('{"password":"unterminated-secret-val');
+  assert.doesNotMatch(truncated, /unterminated-secret-val/);
+  assert.match(truncated, /"password":"\[REDACTED\]"/);
+
+  const embeddedUrl = sanitizeDiagText(
+    JSON.stringify({ url: "https://hooks.slack.com/services/T1/B1/SECVAL?token=qtok" }),
+  );
+  assert.doesNotMatch(embeddedUrl, /SECVAL|qtok/);
+  assert.deepEqual(JSON.parse(embeddedUrl), { url: "https://hooks.slack.com/[REDACTED_PATH]" });
 });

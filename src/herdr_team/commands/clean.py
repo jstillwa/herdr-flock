@@ -662,18 +662,24 @@ def clean_all_runs(
         )
         buckets[bucket].append(entry)
 
+    skipped_unmerged_ids = [str(s["run_id"]) for s in skipped if s.get("reason") == "unmerged_work" and s.get("run_id")]
+    skipped_dirty_ids = [
+        str(s["run_id"]) for s in skipped if s.get("reason") == "unmerged_work" and s.get("dirty") and s.get("run_id")
+    ]
     return {
         "dry_run": dry_run,
         "cleaned": cleaned,
         "would_clean": would_clean,
         "skipped": skipped,
         "failed": failed,
+        "skipped_unmerged_ids": skipped_unmerged_ids,
+        "skipped_dirty_ids": skipped_dirty_ids,
         "counts": {
             "total_candidates": len(candidates),
             "cleaned": len(cleaned),
             "would_clean": len(would_clean),
             "skipped_live": sum(1 for s in skipped if s["reason"] == "live_terminal"),
-            "skipped_unmerged": sum(1 for s in skipped if s["reason"] == "unmerged_work"),
+            "skipped_unmerged": len(skipped_unmerged_ids),
             "failed": len(failed),
         },
     }

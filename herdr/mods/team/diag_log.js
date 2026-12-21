@@ -12,7 +12,12 @@ export const SLOW_HC_MS = 3000;
 const MAX_DETAIL_CHARS = 400;
 const BEARER_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const SECRET_KV_RE =
-  /\b(authorization|auth[_-]?token|hub[_-]?token|bd[_-]?token|api[_-]?key|token|secret|password)(\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)/gi;
+  /\b(authorization|auth[_-]?token|hub[_-]?token|bd[_-]?token|api[_-]?key|token|secret|password)((?:\\?["'])?\s*[:=]\s*)(\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\]|\\(?!["\\])|[^"\\])*(?:\\"|(?=$))|"(?:\\.|[^"\\])*(?:"|(?=$))|'(?:\\.|[^'\\])*(?:'|(?=$))|[^\s,;}\]]+)/gi;
+const EMBEDDED_URL_RE = /https?:\/\/[^\s"'<>()[\]\\]+/gi;
+const KNOWN_WEBHOOK_HOST_RE =
+  /(?:^|\.)(?:hooks\.slack(?:-gov)?\.com|hooks\.zapier\.com|webhook\.office\.com|outlook\.office(?:365)?\.com)$/i;
+const KNOWN_WEBHOOK_PATH_RE =
+  /^\/(?:services\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/[^/?#\s]+|api\/(?:v\d+\/)?webhooks\/[^/?#\s]+(?:\/[^/?#\s]+)?|webhook\/[^/?#\s]+|v1\/spaces\/[^/?#\s]+\/messages)/i;
 const CTRL_WS_RE = /[\x00-\x1f\x7f]+/g;
 const TIMEOUT_MSG_RE = /\b(?:timed out|timeout|etimedout)\b/i;
 
@@ -31,11 +36,51 @@ export function isTimeoutErrorMessage(raw) {
   return TIMEOUT_MSG_RE.test(String(raw || ""));
 }
 
+function isKnownWebhookTarget(hostPort, path) {
+  const cleanHost = String(hostPort || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[([^\]]+)\](?::\d+)?$/, "$1")
+    .replace(/:\d+$/, "");
+  if (cleanHost && KNOWN_WEBHOOK_HOST_RE.test(cleanHost)) {
+    return Boolean(path && path !== "/");
+  }
+  return KNOWN_WEBHOOK_PATH_RE.test(String(path || ""));
+}
+
+function formatSanitizedUrl(raw, { redactPath = false } = {}) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  const match = text.match(/^(https?:\/\/)(?:[^/@\s]+@)?([^/?#\s]+)([^?#\s]*)/i);
+  if (match) {
+    const scheme = match[1];
+    const host = match[2];
+    const path = match[3] || "/";
+    const safePath = (redactPath || isKnownWebhookTarget(host, path)) && path !== "/"
+      ? "/[REDACTED_PATH]"
+      : path;
+    return `${scheme}${host}${safePath}`;
+  }
+  const clean = text.split("#", 1)[0].split("?", 1)[0];
+  if (clean.startsWith("/") && (redactPath || KNOWN_WEBHOOK_PATH_RE.test(clean)) && clean !== "/") {
+    return "/[REDACTED_PATH]";
+  }
+  return clean;
+}
+
+function redactSecretKv(_match, key, sep, val) {
+  if (val.startsWith('\\"')) return `${key}${sep}\\"[REDACTED]\\"`;
+  if (val.startsWith('"')) return `${key}${sep}"[REDACTED]"`;
+  if (val.startsWith("'")) return `${key}${sep}'[REDACTED]'`;
+  return `${key}${sep}[REDACTED]`;
+}
+
 export function sanitizeDiagText(raw, maxLen = MAX_DETAIL_CHARS) {
   let text = String(raw ?? "");
   if (!text) return "";
+  text = text.replace(EMBEDDED_URL_RE, (m) => formatSanitizedUrl(m));
   text = text.replace(BEARER_RE, "$1 [REDACTED]");
-  text = text.replace(SECRET_KV_RE, "$1$2[REDACTED]");
+  text = text.replace(SECRET_KV_RE, redactSecretKv);
   text = text.replace(CTRL_WS_RE, " ").trim();
   if (maxLen > 3 && text.length > maxLen) {
     return `${text.slice(0, maxLen - 3).trimEnd()}...`;
@@ -43,14 +88,9 @@ export function sanitizeDiagText(raw, maxLen = MAX_DETAIL_CHARS) {
   return text.slice(0, maxLen);
 }
 
-export function sanitizeDiagUrl(raw) {
-  const text = String(raw || "").trim();
-  if (!text) return "";
-  const match = text.match(/^(https?:\/\/)(?:[^/@\s]+@)?([^/?#\s]+)([^?#\s]*)/i);
-  if (match) {
-    return sanitizeDiagText(`${match[1]}${match[2]}${match[3] || "/"}`, 240);
-  }
-  const clean = text.split("#", 1)[0].split("?", 1)[0];
+export function sanitizeDiagUrl(raw, opts = {}) {
+  const clean = formatSanitizedUrl(raw, opts);
+  if (!clean) return "";
   return sanitizeDiagText(clean, 240);
 }
 

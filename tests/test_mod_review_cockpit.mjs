@@ -414,3 +414,96 @@ test("3. Review & Merge cockpit opens from Inbox/Detail/Drawer/Temps, shows file
   await env.flushSpawns();
   assert.equal(cliCalls.length, beforeChkCalls);
 });
+
+test("4. C-187: Cockpit keys merge queue lookup by exact linkedRun.id instead of sibling run on same bead", async () => {
+  const env = resetHerdrTestEnv();
+  const state = makeBaseState({
+    hubFeatures: ["snapshot", "handoffs", "merge_queue"],
+    beads: [{ id: "b-multi", title: "Multi-run bead", status: "in_progress" }],
+    runs: [
+      {
+        id: "r-A",
+        bead_id: "b-multi",
+        agent: "coder",
+        machine: "core:A-local",
+        repo: "/tmp/repo",
+        worktree: "/tmp/wt-A",
+        branch: "feat/r-A",
+        base_branch: "main",
+        status: "completed",
+        worktree_kept: true,
+      },
+      {
+        id: "r-B",
+        bead_id: "b-multi",
+        agent: "coder",
+        machine: "core:A-local",
+        repo: "/tmp/repo",
+        worktree: "/tmp/wt-B",
+        branch: "feat/r-B",
+        base_branch: "main",
+        status: "completed",
+        worktree_kept: true,
+      },
+    ],
+    mergeQueue: [
+      {
+        id: "mq-B",
+        bead_id: "b-multi",
+        run_id: "r-B",
+        branch: "feat/r-B",
+        status: "bounced",
+        phase: "bounced",
+        error: "conflict on r-B",
+        created_at: "2026-12-20T12:00:00Z",
+      },
+    ],
+  });
+
+  env.props = { role: "overlay", overlayKind: "review-cockpit", beadId: "b-multi", runId: "r-A", overlay: "ov-rc-mq" };
+  const ovView = createView(env, "overlay", env.props, state);
+  const enqueueCalls = [];
+  const retryCalls = [];
+  ovView.client.enqueueMergeQueue = async (body) => {
+    enqueueCalls.push(body);
+    return { id: "mq-A", branch: "feat/r-A", base_branch: "main" };
+  };
+  ovView.client.retryMergeQueue = async (id, body) => {
+    retryCalls.push({ id, body });
+    return { id, branch: "feat/r-B" };
+  };
+
+  panelsMod.mountOverlay(ovView, env.props, env.createCx(), () => null);
+  await env.flushSpawns();
+
+  // r-A has no mergeQueue item even though r-B has a newer bounced entry on the same bead.
+  const tree1 = renderWithGuard(env, () => panelsMod.renderOverlay(ovView, env.createCx(), env.theme, state));
+  const qBtn1 = findById(tree1, "ov-cockpit-queue-merge");
+  assert.equal(collectText(qBtn1).join(""), "Queue Merge");
+  assert.equal(findById(tree1, "ov-cockpit-mq-bounce"), null);
+
+  qBtn1._handlers.click({}, env.createCx());
+  await env.flushSpawns();
+  assert.deepEqual(enqueueCalls, [{ target_id: "r-A", close_on_merge: true }]);
+  assert.equal(retryCalls.length, 0);
+
+  // When r-A has its own older queued entry while r-B has a newer bounced entry, show r-A's entry.
+  state.mergeQueue.push({
+    id: "mq-A-own",
+    bead_id: "b-multi",
+    run_id: "r-A",
+    branch: "feat/r-A",
+    status: "queued",
+    phase: "queued",
+    created_at: "2026-12-20T11:00:00Z",
+  });
+  const tree2 = renderWithGuard(env, () => panelsMod.renderOverlay(ovView, env.createCx(), env.theme, state));
+  assert.equal(collectText(findById(tree2, "ov-cockpit-queue-merge")).join(""), "Queued (queued)");
+  assert.equal(findById(tree2, "ov-cockpit-mq-bounce"), null);
+
+  // Without a linked run, bead-level fallback still surfaces mqByBead[beadId].
+  const noRunState = { ...state, runs: [] };
+  ovView.overlayState.runId = "";
+  const tree3 = renderWithGuard(env, () => panelsMod.renderOverlay(ovView, env.createCx(), env.theme, noRunState));
+  assert.equal(collectText(findById(tree3, "ov-cockpit-queue-merge")).join(""), "Retry Queue");
+});
