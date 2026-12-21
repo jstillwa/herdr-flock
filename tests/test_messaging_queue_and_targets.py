@@ -466,7 +466,19 @@ def test_send_resolves_friendly_targets_slugs_lead_and_terminal_names(
         assert res_name["message"]["to_addr"] == "core:dev-box-core/t1"
         assert res_name["message"]["to_agent"] == "planner"
 
-        # 4. Resolve prefix fallback "reviewer" (no run in hub) -> unique "reviewer-77a1" at t5
+        # 4. Unlabeled terminal with no hub run MUST fail closed for explicit project=alpha (F-039),
+        #    and resolve once project metadata is present.
+        with pytest.raises(TargetUnresolvedError):
+            cli.send_message(
+                target="reviewer",
+                message="Should not match unlabeled",
+                hub_client=hub,
+                bd_client=bd,
+                kind="note",
+                hc_runner=hc,
+                hub_machine=cfg.hub_machine,
+            )
+        hc.ls_payload["terminals"][-1]["labels"] = {"team.project": "alpha"}
         res_rev = cli.send_message(
             target="reviewer",
             message="Check PR",

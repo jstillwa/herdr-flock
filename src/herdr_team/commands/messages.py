@@ -107,7 +107,7 @@ def drain_local_messages_once(
 ) -> dict[str, Any]:
     """Drain queued hub messages addressed to this machine's core via the delivery engine."""
     eff_limit = max(1, int(limit))
-    raw_queued = list(hub_client.list_messages(status="queued", limit=eff_limit) or [])
+    raw_queued = list(hub_client.list_messages(status="queued", limit=eff_limit, order="asc") or [])
 
     if identity_ctx is None:
         id_ctx = discover_identity_context(hc_runner=hc_runner)
@@ -177,7 +177,7 @@ def drain_local_messages_once(
             "errors": errors,
         }
 
-    raw_delivering = list(hub_client.list_messages(status="delivering", limit=eff_limit) or [])
+    raw_delivering = list(hub_client.list_messages(status="delivering", limit=eff_limit, order="asc") or [])
     local_delivering, _ = _filter_local_canonical_messages(raw_delivering, own_machine)
     adapter._queued_messages = local_queued
     adapter._delivering_messages = local_delivering

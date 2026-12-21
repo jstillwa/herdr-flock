@@ -477,7 +477,7 @@ def execute_llm_with_cap(
     throttle_msg = f"hourly LLM call limit reached ({max_calls_per_hour}/hr)"
     for addr, _tr, heur, sid, s_verified in throttled_items:
         jctx = journal_ctx_by_addr[addr]
-        if addr in cache:
+        if addr in cache and not jctx.get("ownership_reset"):
             out[addr], _ = cached_entry_with_status(
                 cache[addr],
                 meta_by_addr[addr],

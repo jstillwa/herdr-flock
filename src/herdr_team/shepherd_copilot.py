@@ -294,6 +294,21 @@ def _fetch_triage_bead(bd_client: Any, clean_bead_id: str) -> dict[str, Any] | N
         return None
 
 
+def _validate_triage_run_bead(
+    target_run: dict[str, Any] | None,
+    clean_run_id: str,
+    clean_bead_id: str,
+) -> tuple[str, str]:
+    if target_run is None:
+        return clean_run_id, clean_bead_id
+    run_bead = str(target_run.get("bead_id") or "").strip()
+    if clean_bead_id and run_bead != clean_bead_id:
+        raise _BadRequest(
+            f"run_bead_mismatch: run '{clean_run_id}' belongs to bead '{run_bead}', not '{clean_bead_id}'"
+        )
+    return str(target_run.get("id") or clean_run_id), (clean_bead_id or run_bead)
+
+
 def triage_run_or_bead(
     store: Any,
     *,
@@ -320,10 +335,7 @@ def triage_run_or_bead(
         bead_runs = store.list_runs(bead_id=clean_bead_id, limit=20)
         if bead_runs:
             target_run = bead_runs[0]
-    if target_run is not None:
-        clean_run_id = str(target_run.get("id") or clean_run_id)
-        if not clean_bead_id:
-            clean_bead_id = str(target_run.get("bead_id") or "").strip()
+    clean_run_id, clean_bead_id = _validate_triage_run_bead(target_run, clean_run_id, clean_bead_id)
     if not clean_run_id and not clean_bead_id:
         raise _BadRequest("run_id or bead_id is required for triage")
     if target_run is not None and str(target_run.get("status") or "").strip() == "stopped_by_lead":

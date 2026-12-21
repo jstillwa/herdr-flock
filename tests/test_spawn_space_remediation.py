@@ -121,7 +121,8 @@ def test_verify_explicit_remote_space_uses_prefixed_label_without_hc_get_fallbac
         f"herdr.space={REMOTE_ALIAS}/{SPACE_REQUESTED}",
     ]
     assert all("--label" in c for c in _hc_ls_calls(hc)), "no unfiltered `hc ls` scan once a label query matched"
-    assert _hc_get_calls(hc) == []
+    # F-031: when `hc ls` omits inline `space`, confirm the single label-matched candidate via `hc get`.
+    assert _hc_get_calls(hc) == [["hc", "get", f"{REMOTE_ALIAS}/t-space", "--json"]]
 
 
 def test_verify_explicit_remote_space_fallback_probes_stay_bounded_when_no_label_matches() -> None:

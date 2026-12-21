@@ -54,9 +54,21 @@ def _find_matching_run(
     target: str,
     matched_term_addr: str,
     idx: TerminalIndex | None,
+    id_ctx: IdentityContext | None = None,
 ) -> dict[str, Any] | None:
     candidates: list[dict[str, Any]] = []
-    probes = [p for p in (target, matched_term_addr) if p]
+    probes: list[str] = []
+    for raw_p in (target, matched_term_addr):
+        if not raw_p:
+            continue
+        probes.append(raw_p)
+        if idx is None and id_ctx is not None and "/" not in raw_p and not raw_p.startswith("core:"):
+            try:
+                canon_p = id_ctx.normalize_terminal(raw_p, allow_empty=True)
+                if canon_p and canon_p not in probes:
+                    probes.append(canon_p)
+            except IdentityError:
+                pass
     for r in runs:
         r_term = str(r.get("terminal") or "").strip()
         if not r_term:
@@ -67,9 +79,6 @@ def _find_matching_run(
                 matched = True
                 break
             if idx is not None and idx.same_terminal(r_term, p):
-                matched = True
-                break
-            if "/" in r_term and r_term.split("/", 1)[1] == p:
                 matched = True
                 break
         if matched:
@@ -134,7 +143,7 @@ def stop_run_or_terminal(
     matched_term_addr = str((matched_term or {}).get("address") or "").strip()
     if run is None:
         runs = hub_client.list_runs(limit=200)
-        run = _find_matching_run(runs, target=clean_target, matched_term_addr=matched_term_addr, idx=idx)
+        run = _find_matching_run(runs, target=clean_target, matched_term_addr=matched_term_addr, idx=idx, id_ctx=id_ctx)
 
     if run is not None:
         run_id = str(run["id"])

@@ -196,7 +196,7 @@ def resolve_slug_or_prefix_target(
         t_agent = str(labels.get("team.agent") or "").strip().lower() if isinstance(labels, dict) else ""
         t_title = str(labels.get("team.title") or "").strip().lower() if isinstance(labels, dict) else ""
         if (t_name == lowered or t_name.startswith(f"{lowered}-") or t_agent == lowered or t_title == lowered) and (
-            not eff_project or _term_run_info(term)[0] in (eff_project, "")
+            not eff_project or _term_run_info(term)[0] == eff_project
         ):
             prefix_matches.append(term)
 

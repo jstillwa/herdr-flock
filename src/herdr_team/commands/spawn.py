@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from herdr_team._herdr_space_adopt import (
+    _space_error,
     resolve_herdr_space_labels,
     should_adopt_herdr_space,
     validate_herdr_space_id,
@@ -50,7 +51,8 @@ from herdr_team.commands._spawn_rollback import (
     _ImmediateLaunchCrashError,
     _log_spawn_dispatch,
     _probe_launch_health,
-    _probe_live_run_terminal,
+    _probe_live_run_terminal,  # noqa: F401  # stable re-export target for tests
+    _probe_live_run_terminal_state,
     _rollback_spawn,
     _route_spawned_terminal,
     _SpawnCtx,
@@ -68,6 +70,7 @@ from herdr_team.herdr import (
 from herdr_team.hub_client import HubClient, HubError
 from herdr_team.identity import (
     IdentityContext,
+    IdentityError,
     discover_identity_context,
     resolve_observer_machine_route,
 )
@@ -122,6 +125,7 @@ class SpawnRequest:
     space: str | None = None
     # True when the caller already ran `verify_explicit_herdr_space` for `space` on this launch machine.
     space_verified: bool = False
+    adopt_space: bool = True
 
 
 @dataclass(frozen=True)
@@ -198,7 +202,7 @@ def _verify_spawn_space(req: SpawnRequest, identity_ctx: IdentityContext, hc_on:
     """Validate `--space` before any mutation; return the verified bare space ID (or "" when unset)."""
     if req.space is None:
         return ""
-    if not should_adopt_herdr_space(is_lead=req.is_lead, effective_parent=parent):
+    if not should_adopt_herdr_space(is_lead=req.is_lead, effective_parent=parent, adopt_space=req.adopt_space):
         msg = "--space applies only to Leads and standalone agents; subordinate workers stay headless"
         raise CliError(msg, payload={"error": "space_not_supported_for_subordinate", "detail": msg}, exit_code=2)
     if req.space_verified:
@@ -247,7 +251,17 @@ def _resolve_spawn_ctx(req: SpawnRequest, identity_ctx: IdentityContext) -> _Spa
         )
 
     raw_machine = req.on or profile.default_machine or req.cfg.default_machine or "local"
-    target_machine, hc_on = resolve_observer_machine_route(raw_machine, identity_ctx)
+    try:
+        target_machine, hc_on = resolve_observer_machine_route(raw_machine, identity_ctx)
+    except IdentityError as exc:
+        if req.space is not None:
+            clean_m = str(raw_machine or "").strip()
+            raise _space_error(
+                f"Unknown machine '{clean_m}' for --space",
+                "unknown_space_machine",
+                machine=clean_m,
+            ) from exc
+        raise
     raw_lead = (
         req.lead if req.lead is not None else ("" if req.is_lead else os.environ.get("HC_TERMINAL_ID", ""))
     ).strip()
@@ -291,6 +305,7 @@ def _resolve_spawn_ctx(req: SpawnRequest, identity_ctx: IdentityContext) -> _Spa
         identity_ctx=identity_ctx,
         title=effective_title,
         herdr_space=herdr_space,
+        adopt_space=req.adopt_space,
     )
 
 
@@ -476,6 +491,49 @@ def _build_spawn_launch_argv(
     )
 
 
+def _raise_if_ambiguous_launch(
+    exc: Exception,
+    ctx: _SpawnCtx,
+    *,
+    run_id: str,
+    wt: dict[str, str] | None,
+    hc_runner: HcRunner | None,
+) -> None:
+    probe = _probe_live_run_terminal_state(ctx, run_id, hc_runner=hc_runner)
+    if probe.state not in ("live", "unknown"):
+        return
+    hub_sync_error = ""
+    try:
+        if probe.state == "live":
+            ctx.hub_client.update_run(run_id, terminal=probe.terminal, status="running")
+        else:
+            ctx.hub_client.update_run(run_id, status="launch_stalled")
+    except Exception as hub_exc:
+        hub_sync_error = str(hub_exc)
+    payload: dict[str, Any] = {
+        "error": "spawn_ambiguous_launch",
+        "detail": str(exc),
+        "run_id": run_id,
+        "bead_id": ctx.bead_id,
+        "terminal": probe.terminal if probe.state == "live" else "",
+        "worktree": wt["worktree"] if wt is not None else "",
+        "branch": wt["branch"] if wt is not None else "",
+        "probe_state": probe.state,
+        "live_terminal_preserved": probe.state == "live",
+        "rolled_back": False,
+    }
+    if probe.error:
+        payload["probe_error"] = probe.error
+    if hub_sync_error:
+        payload["hub_error"] = hub_sync_error
+    msg = (
+        f"hc run failed after terminal '{probe.terminal}' launched for run {run_id}: {exc}"
+        if probe.state == "live"
+        else f"hc run failed and launch discovery was indeterminate for run {run_id}: {exc}"
+    )
+    raise CliError(msg, payload=payload) from exc
+
+
 def _provision_and_launch_spawn(
     req: SpawnRequest,
     ctx: _SpawnCtx,
@@ -489,6 +547,7 @@ def _provision_and_launch_spawn(
     )
     wt: dict[str, str] | None = None
     wt_created = False
+    wt_preexisting_dir = False
     bead_claimed = False
     label_added = False
     hc_run_attempted = False
@@ -503,7 +562,12 @@ def _provision_and_launch_spawn(
                 ctx = replace(ctx, worktree_root=abs_wt_root)
 
             def _persist_planned_worktree(planned: dict[str, str]) -> None:
-                nonlocal wt
+                nonlocal wt, wt_preexisting_dir
+                if ctx.hc_on is None and ctx.cmd_runner is None:
+                    try:
+                        wt_preexisting_dir = Path(planned["worktree"]).exists()
+                    except OSError:
+                        wt_preexisting_dir = False
                 ctx.hub_client.update_run(
                     run_id,
                     worktree=planned["worktree"],
@@ -545,6 +609,7 @@ def _provision_and_launch_spawn(
                 explicit_space_id=ctx.herdr_space or None,
                 identity_ctx=ctx.identity_ctx,
                 space_verified=True,
+                adopt_space=ctx.adopt_space,
             )
         )
         hc_run_attempted = True
@@ -579,30 +644,7 @@ def _provision_and_launch_spawn(
         return run_res, wt, ctx
     except Exception as exc:
         if hc_run_attempted and not isinstance(exc, _ImmediateLaunchCrashError):
-            live_addr = _probe_live_run_terminal(ctx, run_id, hc_runner=req.hc_runner)
-            if live_addr is not None:
-                hub_sync_error = ""
-                try:
-                    ctx.hub_client.update_run(run_id, terminal=live_addr, status="running")
-                except Exception as hub_exc:
-                    hub_sync_error = str(hub_exc)
-                payload: dict[str, Any] = {
-                    "error": "spawn_ambiguous_launch",
-                    "detail": str(exc),
-                    "run_id": run_id,
-                    "bead_id": ctx.bead_id,
-                    "terminal": live_addr,
-                    "worktree": wt["worktree"] if wt is not None else "",
-                    "branch": wt["branch"] if wt is not None else "",
-                    "live_terminal_preserved": True,
-                    "rolled_back": False,
-                }
-                if hub_sync_error:
-                    payload["hub_error"] = hub_sync_error
-                raise CliError(
-                    f"hc run failed after terminal '{live_addr}' launched for run {run_id}: {exc}",
-                    payload=payload,
-                ) from exc
+            _raise_if_ambiguous_launch(exc, ctx, run_id=run_id, wt=wt, hc_runner=req.hc_runner)
         _rollback_spawn(
             exc,
             ctx,
@@ -610,6 +652,7 @@ def _provision_and_launch_spawn(
             wt=wt,
             wt_created=wt_created,
             wt_preexisting_branch=(not wt_created and "already exists" in str(exc).lower()),
+            wt_preexisting_dir=wt_preexisting_dir,
             bead_claimed=bead_claimed,
             label_added=label_added,
             remove_worktree_fn=remove_worktree,

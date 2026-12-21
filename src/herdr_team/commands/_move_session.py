@@ -50,15 +50,18 @@ def wait_for_terminals_idle(
         for t in targets:
             try:
                 detail = hc_get(t.route_terminal, runner=hc_runner)
-            except HerdrError:
+            except HerdrError as exc:
+                busy.append({"terminal": t.canon_terminal, "status": "probe_error", "msg": str(exc)})
                 continue
-            if isinstance(detail, dict):
-                latest[t.canon_terminal] = detail
-                if not is_live_terminal(detail):
-                    continue
-                status, _, msg = extract_status(detail)
-                if status not in _READY_STATES:
-                    busy.append({"terminal": t.canon_terminal, "status": status, "msg": msg})
+            if not isinstance(detail, dict):
+                busy.append({"terminal": t.canon_terminal, "status": "probe_error", "msg": "invalid hc get response"})
+                continue
+            latest[t.canon_terminal] = detail
+            if not is_live_terminal(detail):
+                continue
+            status, _, msg = extract_status(detail)
+            if status not in _READY_STATES:
+                busy.append({"terminal": t.canon_terminal, "status": status, "msg": msg})
         if not busy:
             return latest
         now = time.monotonic()
@@ -83,6 +86,8 @@ def extract_member_session(
     *,
     force: bool,
     hc_runner: HcRunner | None,
+    claimed_paths: Sequence[str] | None = None,
+    cwd_shared: bool = False,
 ) -> dict[str, Any]:
     """Extract normalized canonical turns from source terminal via session_readers."""
     fg = detail.get("foreground") if isinstance(detail.get("foreground"), dict) else {}
@@ -113,6 +118,9 @@ def extract_member_session(
         "cwd": cwds[0] if cwds else "",
         "cwds": cwds,
         "final": True,
+        "claimed_paths": list(claimed_paths or ()),
+        "cwd_shared": bool(cwd_shared),
+        "allow_unverified": bool(force),
     }
     res = run_session_read(payload, on=target.src_hc_on, runner=hc_runner)
     if not res.get("ok"):
@@ -433,6 +441,7 @@ def retarget_member_delivery(
     old_aliases: Sequence[str],
     new_terminal: str,
     dest_machine: str,
+    to_run_id: str = "",
     project: str | None,
     hub_client: HubClient,
 ) -> dict[str, Any]:
@@ -445,6 +454,7 @@ def retarget_member_delivery(
             from_list,
             new_terminal,
             to_machine=dest_machine,
+            to_run_id=to_run_id,
             project=project or None,
         )
     except HubError as exc:

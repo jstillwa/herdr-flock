@@ -464,6 +464,7 @@ def _build_journal_ctx(
         }
     jctx["journal_epoch"] = max(int(cached_entry.get("journal_epoch") or 0), start_epoch)
     jctx["journal_cleared_at"] = str(cached_entry.get("journal_cleared_at") or "")
+    jctx["ownership_reset"] = ownership_reset
     return jctx, ownership_reset
 
 

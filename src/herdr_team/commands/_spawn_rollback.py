@@ -49,6 +49,14 @@ class _SpawnCtx:
     identity_ctx: IdentityContext
     title: str = ""
     herdr_space: str = ""
+    adopt_space: bool = True
+
+
+@dataclass(frozen=True)
+class _ProbeOutcome:
+    state: str  # "live" | "absent" | "unknown"
+    terminal: str = ""
+    error: str = ""
 
 
 def _log_spawn_dispatch(
@@ -171,21 +179,22 @@ def _probe_launch_health(
             raise _ImmediateLaunchCrashError(_format_launch_crash(info, route_addr, hc_runner=hc_runner))
 
 
-def _probe_live_run_terminal(
+def _probe_live_run_terminal_state(
     ctx: _SpawnCtx,
     run_id: str,
     *,
     hc_runner: HcRunner | None,
-) -> str | None:
-    """Return canonical terminal address if `hc` started a live worker terminal for `run_id`."""
+) -> _ProbeOutcome:
+    """Return 3-valued probe outcome (`live`/`absent`/`unknown`) for `run_id`."""
     try:
         snap = hc_ls(all_terminals=True, label=f"team.run={run_id}", runner=hc_runner)
-    except (HerdrError, OSError, subprocess.SubprocessError):
-        return None
+    except (HerdrError, OSError, subprocess.SubprocessError) as exc:
+        return _ProbeOutcome(state="unknown", error=str(exc))
     if not isinstance(snap, dict):
-        return None
+        return _ProbeOutcome(state="unknown", error="hc ls returned non-dict snapshot")
     enriched = ctx.identity_ctx.enrich_snapshot(snap)
     idx = TerminalIndex.from_snapshot(enriched, identity_ctx=ctx.identity_ctx)
+    unknown_errors: list[str] = []
     for term in idx.live_terminals:
         if term.get("agent") in ("sh", "bash", "zsh", "fish") or idx._term_machine_id(term) != ctx.machine_label:
             continue
@@ -195,19 +204,33 @@ def _probe_live_run_terminal(
         labels = term.get("labels")
         if isinstance(labels, dict):
             if str(labels.get("team.run") or "").strip() == run_id:
-                return idx.canonical_addr(term)
+                return _ProbeOutcome(state="live", terminal=idx.canonical_addr(term))
             continue
         try:
             route_addr = idx.route_for_terminal(term_addr)
             detail = hc_get(route_addr, runner=hc_runner)
-        except (HerdrError, OSError, subprocess.SubprocessError, InvalidIdentityError):
+        except (HerdrError, OSError, subprocess.SubprocessError, InvalidIdentityError) as exc:
+            unknown_errors.append(f"{term_addr}: {exc}")
             continue
         if not isinstance(detail, dict) or not is_live_terminal(detail):
             continue
         d_labels = detail.get("labels")
         if isinstance(d_labels, dict) and str(d_labels.get("team.run") or "").strip() == run_id:
-            return idx.canonical_addr(term)
-    return None
+            return _ProbeOutcome(state="live", terminal=idx.canonical_addr(term))
+    if unknown_errors:
+        return _ProbeOutcome(state="unknown", error="; ".join(unknown_errors))
+    return _ProbeOutcome(state="absent")
+
+
+def _probe_live_run_terminal(
+    ctx: _SpawnCtx,
+    run_id: str,
+    *,
+    hc_runner: HcRunner | None,
+) -> str | None:
+    """Return canonical terminal address if `hc` started a live worker terminal for `run_id`."""
+    outcome = _probe_live_run_terminal_state(ctx, run_id, hc_runner=hc_runner)
+    return outcome.terminal if outcome.state == "live" else None
 
 
 def _rollback_spawn(
@@ -218,6 +241,7 @@ def _rollback_spawn(
     wt: dict[str, str] | None,
     wt_created: bool,
     wt_preexisting_branch: bool = False,
+    wt_preexisting_dir: bool = False,
     bead_claimed: bool,
     label_added: bool,
     remove_worktree_fn: Callable[..., dict[str, Any]] = remove_worktree,
@@ -251,25 +275,33 @@ def _rollback_spawn(
     wt_removed_ok = True
     wt_dir_kept = False
     branch_kept = False
-    if wt is not None:
+    if wt is not None and not wt_created and (wt_preexisting_dir or wt_preexisting_branch):
+        wt_dir_kept = True
+        branch_kept = bool(wt.get("branch"))
+        steps["remove_worktree"] = {
+            "status": "skipped",
+            "ok": True,
+            "worktree_removed": False,
+            "branch_deleted": False,
+            "branch_kept": branch_kept,
+            "reason": "preexisting_worktree_preserved",
+        }
+    elif wt is not None:
         branch_to_delete: str | None = wt["branch"] or None
-        if not wt_created:
-            if wt_preexisting_branch:
+        if not wt_created and branch_to_delete:
+            try:
+                br_status = inspect_branch_status_fn(
+                    ctx.repo_path,
+                    branch_to_delete,
+                    wt.get("base_branch", ""),
+                    wt.get("base_commit", ""),
+                    machine=ctx.hc_on,
+                    runner=ctx.cmd_runner,
+                )
+            except Exception:
+                br_status = {"branch_exists": True}
+            if not br_status.get("branch_exists"):
                 branch_to_delete = None
-            elif branch_to_delete:
-                try:
-                    br_status = inspect_branch_status_fn(
-                        ctx.repo_path,
-                        branch_to_delete,
-                        wt.get("base_branch", ""),
-                        wt.get("base_commit", ""),
-                        machine=ctx.hc_on,
-                        runner=ctx.cmd_runner,
-                    )
-                except Exception:
-                    br_status = {"branch_exists": True}
-                if not br_status.get("branch_exists"):
-                    branch_to_delete = None
         try:
             rem = remove_worktree_fn(
                 ctx.repo_path,

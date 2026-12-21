@@ -420,12 +420,31 @@ def _cmd_merge(args: argparse.Namespace, ctx: CliContext) -> int:
             )
         with open_hub_client(ctx.cfg, ctx.hub_client) as eff_hub:
             clean_into = (args.into or "").strip()
+            verify_cmd = str(getattr(args, "verify_cmd", None) or "").strip()
+            allow_unverified = bool(getattr(args, "allow_unverified", False))
+            req_ver = bool(getattr(args, "require_verification", False))
+            if req_ver:
+                if allow_unverified or verify_cmd.lower() == "none":
+                    raise CliError(
+                        "Cannot combine --require-verification with --allow-unverified or --verify-cmd none",
+                        payload={"error": "verification_required"},
+                    )
+                run = _resolve_merge_run(eff_hub, args.target_id)
+                bead_id = str(run.get("bead_id") or "").strip()
+                passing_ver = (
+                    find_reusable_passing_verification(eff_hub, bead_id=bead_id, target_run=run) if bead_id else None
+                )
+                if passing_ver is None:
+                    raise CliError(
+                        "Passing handoff verification is required before merging (--require-verification).",
+                        payload={"error": "verification_required", "run_id": run.get("id"), "bead_id": bead_id},
+                    )
             item = eff_hub.enqueue_merge_queue(
                 target_id=args.target_id,
                 base_branch=clean_into,
                 require_checked_out_base=bool(clean_into),
-                verify_cmd=getattr(args, "verify_cmd", None) or "",
-                allow_unverified=bool(getattr(args, "allow_unverified", False)),
+                verify_cmd=verify_cmd,
+                allow_unverified=allow_unverified,
                 close_on_merge=bool(args.close),
                 yes=bool(args.yes),
             )

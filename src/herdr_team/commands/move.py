@@ -32,9 +32,11 @@ from herdr_team.commands._move_session import (
 from herdr_team.commands.spawn import SpawnRequest, spawn_agent
 from herdr_team.commands.stop import stop_run_or_terminal
 from herdr_team.config import TeamConfig
-from herdr_team.herdr import HcRunner, hc_ls
+from herdr_team.herdr import HcRunner, HerdrError, hc_get, hc_ls
 from herdr_team.hub_client import HubClient
 from herdr_team.identity import IdentityContext, discover_identity_context
+from herdr_team.summaries import detect_harness
+from herdr_team.terminals import is_live_terminal, normalize_repo_path
 
 
 @dataclass(frozen=True)
@@ -143,6 +145,62 @@ def _coerce_swap_request(request: SwapRequest | None, kwargs: dict[str, Any]) ->
     return SwapRequest(**kwargs)
 
 
+def _target_shares_cwd_with_peer(target: ResolvedTarget, snap: dict[str, Any]) -> bool:
+    t_cwds = {normalize_repo_path(c) for c in target.cwds if normalize_repo_path(c)}
+    if not t_cwds:
+        return False
+    for term in snap.get("terminals") or ():
+        if not isinstance(term, dict) or not is_live_terminal(term):
+            continue
+        t_addr = str(term.get("address") or "").strip()
+        if t_addr in (target.canon_terminal, target.route_terminal, target.bare_id):
+            continue
+        if (detect_harness(term) or "").strip().lower() != target.src_harness:
+            continue
+        term_cwd = normalize_repo_path(str(term.get("cwd") or ""))
+        if term_cwd and term_cwd in t_cwds:
+            return True
+    return False
+
+
+def _confirm_source_stopped_for_cutover(
+    prep: PreparedMove,
+    stop_res: dict[str, Any],
+    *,
+    old_run_id: str,
+    hc_runner: HcRunner | None,
+) -> None:
+    if stop_res.get("killed_terminal") is True:
+        return
+    confirmed_dead = False
+    probe_error = ""
+    try:
+        info = hc_get(prep.target.route_terminal, runner=hc_runner)
+        if isinstance(info, dict) and not is_live_terminal(info):
+            confirmed_dead = True
+    except HerdrError as exc:
+        if getattr(exc, "kind", "") == "not_found" or "not found" in str(exc).lower():
+            confirmed_dead = True
+        else:
+            probe_error = str(exc)
+    if confirmed_dead:
+        return
+    detail = stop_res.get("kill_note") or probe_error or "source terminal still live"
+    raise CliError(
+        f"Cannot cut over '{prep.target.canon_terminal}': failed to confirm source termination ({detail}); "
+        "replacement was not spawned",
+        payload={
+            "error": "cutover_source_kill_failed",
+            "detail": str(detail),
+            "old_run_id": old_run_id,
+            "old_terminal": prep.target.canon_terminal,
+            "stop": stop_res,
+            "replacement_spawned": False,
+        },
+        exit_code=1,
+    )
+
+
 def _execute_cutover_one(
     prep: PreparedMove,
     read_res: dict[str, Any],
@@ -180,6 +238,8 @@ def _execute_cutover_one(
             hc_runner=req.hc_runner,
             identity_ctx=identity_ctx,
         )
+        if eff_prep.target.is_live:
+            _confirm_source_stopped_for_cutover(eff_prep, stop_res, old_run_id=old_run_id, hc_runner=req.hc_runner)
     else:
         stop_res = {
             "run_id": old_run_id or None,
@@ -237,6 +297,7 @@ def _execute_cutover_one(
         ) from exc
 
     new_terminal = str(spawn_res.get("terminal") or "").strip()
+    new_run_id = str((spawn_res.get("run") or {}).get("id") or "").strip()
     old_aliases = [
         eff_prep.target.canon_terminal,
         eff_prep.target.route_terminal,
@@ -246,6 +307,7 @@ def _execute_cutover_one(
         old_aliases=old_aliases,
         new_terminal=new_terminal,
         dest_machine=eff_prep.dest_machine,
+        to_run_id=new_run_id,
         project=eff_prep.project,
         hub_client=req.hub_client,
     )
@@ -321,7 +383,13 @@ def _move_single(
         )
         detail_for_read = latest.get(target.canon_terminal, target.detail)
 
-    read_res = extract_member_session(target, detail_for_read, force=req.force, hc_runner=req.hc_runner)
+    read_res = extract_member_session(
+        target,
+        detail_for_read,
+        force=req.force,
+        hc_runner=req.hc_runner,
+        cwd_shared=_target_shares_cwd_with_peer(target, snap),
+    )
 
     if req.dry_run:
         child_addrs: list[str] = []
@@ -510,21 +578,30 @@ def _move_team(
             )
         )
 
+    claimed_paths: list[str] = []
     lead_read = extract_member_session(
         lead_target,
         latest_details.get(lead_target.canon_terminal, lead_target.detail),
         force=req.force,
         hc_runner=req.hc_runner,
+        claimed_paths=claimed_paths,
+        cwd_shared=_target_shares_cwd_with_peer(lead_target, snap),
     )
-    child_reads = [
-        extract_member_session(
+    if lead_read.get("session_path"):
+        claimed_paths.append(str(lead_read["session_path"]))
+    child_reads: list[dict[str, Any]] = []
+    for c_prep in child_preps:
+        c_read = extract_member_session(
             c_prep.target,
             latest_details.get(c_prep.target.canon_terminal, c_prep.target.detail),
             force=req.force,
             hc_runner=req.hc_runner,
+            claimed_paths=claimed_paths,
+            cwd_shared=_target_shares_cwd_with_peer(c_prep.target, snap),
         )
-        for c_prep in child_preps
-    ]
+        if c_read.get("session_path"):
+            claimed_paths.append(str(c_read["session_path"]))
+        child_reads.append(c_read)
 
     if req.dry_run:
         lead_dry = build_dry_run_member(lead_prep, lead_read)

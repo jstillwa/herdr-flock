@@ -536,7 +536,8 @@ class ResourcesClient:
         to_terminal: str,
         to_machine: str = "",
         *,
+        to_run_id: str = "",
         project: str | None = None,
     ) -> dict[str, Any]:
-        body = _retarget_delivery_body(from_terminals, to_terminal, to_machine, project)
+        body = _retarget_delivery_body(from_terminals, to_terminal, to_machine, project, to_run_id=to_run_id)
         return self._request("POST", "/messages/retarget", json_body=body)

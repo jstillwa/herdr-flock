@@ -523,6 +523,9 @@ members:
             project="cloaks-in-the-dark",
             terminal="core:dev-host-1-core/t1",
             is_temp=False,
+            harness="claude",
+            model="sonnet",
+            bypass_permissions=False,
         )
         hub.update_run(lead_run["id"], status="running")
 
@@ -534,6 +537,9 @@ members:
             terminal="core:dev-host-1-core/t2",
             lead_addr="core:dev-host-1-core/t1",
             is_temp=False,
+            harness="claude",
+            model="sonnet",
+            bypass_permissions=False,
         )
         hub.update_run(ilsa_run["id"], status="running")
 

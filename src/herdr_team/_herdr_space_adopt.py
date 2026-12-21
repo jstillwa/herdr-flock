@@ -24,8 +24,10 @@ _SPACE_BARE_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _HC_PROBE_ERRORS = (HerdrError, OSError, subprocess.SubprocessError, ValueError)
 
 
-def should_adopt_herdr_space(*, is_lead: bool, effective_parent: str) -> bool:
+def should_adopt_herdr_space(*, is_lead: bool, effective_parent: str, adopt_space: bool = True) -> bool:
     """Return True for Team Leads and standalone agents (not subordinate team workers)."""
+    if not adopt_space:
+        return False
     if is_lead:
         return True
     parent = (effective_parent or "").strip().lower()
@@ -125,16 +127,26 @@ def _live_terminals_on_machine(
     return found
 
 
-def _probe_space_ids(routes: list[str], cap: int, hc_runner: HcRunner | None) -> Iterator[str]:
-    """Yield the space ID of each live terminal `hc get` resolves, probing at most `cap` routes in order."""
+def _probe_space_ids_checked(routes: list[str], cap: int, hc_runner: HcRunner | None) -> tuple[list[str], list[str]]:
+    """Return `(found_space_ids, probe_errors)` probing at most `cap` routes in order."""
+    found: list[str] = []
+    errors: list[str] = []
     for route_addr in routes[:cap]:
         try:
             info = hc_get(route_addr, runner=hc_runner)
-        except _HC_PROBE_ERRORS:
+        except _HC_PROBE_ERRORS as exc:
+            errors.append(f"{route_addr}: {exc}")
             continue
-        space_id = _extract_local_space_id(info) if is_live_terminal(info) else ""
+        space_id = _live_space_id(info) if is_live_terminal(info) else ""
         if space_id:
-            yield space_id
+            found.append(space_id)
+    return found, errors
+
+
+def _probe_space_ids(routes: list[str], cap: int, hc_runner: HcRunner | None) -> Iterator[str]:
+    """Yield the space ID of each live terminal `hc get` resolves, probing at most `cap` routes in order."""
+    found, _ = _probe_space_ids_checked(routes, cap, hc_runner)
+    yield from found
 
 
 def _find_matching_space_id(
@@ -212,11 +224,24 @@ def _space_label_queries(bare_id: str, target: str, ctx: IdentityContext) -> lis
 
 
 def _space_has_live_terminal(bare_id: str, target: str, ctx: IdentityContext, hc_runner: HcRunner | None) -> bool:
+    labeled_unknown: list[str] = []
+    seen_unknown: set[str] = set()
+    probe_errors: list[str] = []
     try:
         for label in _space_label_queries(bare_id, target, ctx):
             labeled = hc_ls(all_terminals=False, label=label, runner=hc_runner)
-            if _live_terminals_on_machine(labeled, hc_on=None, ctx=ctx, target=target):
+            for route_addr, term in _live_terminals_on_machine(labeled, hc_on=None, ctx=ctx, target=target):
+                inline_space = _strip_machine_prefix(term["space"]) if isinstance(term.get("space"), str) else ""
+                if inline_space == bare_id:
+                    return True
+                if not inline_space and route_addr not in seen_unknown:
+                    seen_unknown.add(route_addr)
+                    labeled_unknown.append(route_addr)
+        if labeled_unknown:
+            found_labeled, label_errs = _probe_space_ids_checked(labeled_unknown, _MAX_SPACE_PROBES, hc_runner)
+            if bare_id in found_labeled:
                 return True
+            probe_errors.extend(label_errs)
         candidates = _live_terminals_on_machine(
             hc_ls(all_terminals=False, runner=hc_runner), hc_on=None, ctx=ctx, target=target
         )
@@ -226,15 +251,28 @@ def _space_has_live_terminal(bare_id: str, target: str, ctx: IdentityContext, hc
             payload={"error": "space_verification_failed", "detail": str(exc), "space": bare_id},
             exit_code=1,
         ) from exc
-    # `hc ls` omits labels; trust any inline space it reports and probe only terminals without one.
+    # `hc ls` omits labels or may return stale `herdr.space` labels; trust live `space` over labels and probe unknowns.
     unknown: list[str] = []
     for route_addr, term in candidates:
-        inline_space = _live_space_id(term)
+        inline_space = _strip_machine_prefix(term["space"]) if isinstance(term.get("space"), str) else ""
         if inline_space == bare_id:
             return True
-        if not inline_space:
+        if not inline_space and route_addr not in seen_unknown:
+            seen_unknown.add(route_addr)
             unknown.append(route_addr)
-    return bare_id in _probe_space_ids(unknown, _MAX_SPACE_PROBES, hc_runner)
+    rem_cap = max(0, _MAX_SPACE_PROBES - len(labeled_unknown))
+    if unknown and rem_cap > 0:
+        found_ids, extra_errs = _probe_space_ids_checked(unknown, rem_cap, hc_runner)
+        if bare_id in found_ids:
+            return True
+        probe_errors.extend(extra_errs)
+    if probe_errors:
+        raise CliError(
+            f"Could not verify Herdr space '{bare_id}': {probe_errors[0]}",
+            payload={"error": "space_verification_failed", "detail": "; ".join(probe_errors), "space": bare_id},
+            exit_code=1,
+        )
+    return False
 
 
 def verify_explicit_herdr_space(
@@ -303,12 +341,13 @@ def resolve_herdr_space_labels(
     explicit_space_id: str | None = None,
     identity_ctx: IdentityContext | None = None,
     space_verified: bool = False,
+    adopt_space: bool = True,
 ) -> dict[str, str]:
     """Return `herdr.space` and `herdr.tab` labels for Leads and standalone agents.
 
     An `explicit_space_id` is verified live on `hc_on` unless `space_verified` says the caller already did.
     """
-    if not should_adopt_herdr_space(is_lead=is_lead, effective_parent=effective_parent):
+    if not should_adopt_herdr_space(is_lead=is_lead, effective_parent=effective_parent, adopt_space=adopt_space):
         return {}
     if explicit_space_id and space_verified:
         return herdr_space_labels(validate_herdr_space_id(explicit_space_id)[1])

@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from herdr_team._dispatch_cmds import build_team_launch_cmd
 from herdr_team._runbook_ops import (
     launch_runbook,
     preview_runbook,
@@ -30,6 +31,26 @@ from herdr_team.runbooks import (
     runbook_to_yaml,
     save_runbook,
 )
+
+
+def _make_hub_team_launcher(ctx: HubContext) -> Any:
+    def _launch_via_cli(**kw: Any) -> dict[str, Any]:
+        cli_args = build_team_launch_cmd(
+            str(kw["slug"]),
+            bead_id=str(kw.get("bead_id") or ""),
+            machine=str(kw.get("on") or ""),
+            repo=str(kw.get("repo") or ""),
+            project=str(kw.get("project") or ""),
+            mode=str(kw.get("mode") or ""),
+            no_worktree=bool(kw.get("no_worktree", False)),
+            bypass_permissions=bool(kw.get("bypass_permissions", False)),
+        )
+        res = ctx.team_cli_runner(cli_args)
+        if not isinstance(res, dict):
+            raise RuntimeError(f"team CLI launcher returned non-dict for {cli_args!r}")
+        return res
+
+    return _launch_via_cli
 
 
 def _hub_team_cfg(ctx: HubContext) -> TeamConfig:
@@ -265,6 +286,7 @@ def build_router(ctx: HubContext) -> APIRouter:
                 bypass_permissions=bypass,
                 no_start=no_start,
                 dry_run=dry_run,
+                team_launcher=_make_hub_team_launcher(ctx) if ctx.team_cli_runner is not None else None,
                 identity_ctx=id_ctx,
                 team_dirs=[Path(ctx.teams_dir).expanduser()] if ctx.teams_dir is not None else None,
                 agent_dirs=[Path(ctx.agents_dir).expanduser()] if ctx.agents_dir is not None else None,

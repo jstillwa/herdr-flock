@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from typing import Any
 
+from herdr_team.core.stage_labels import STAGE_NEEDS_HUMAN, strip_stage_labels
 from herdr_team.dispatch import invoke_hc_sender_result
 from herdr_team.handoffs import enforce_verification_gate, is_passing_verification
 from herdr_team.identity import (
@@ -18,15 +19,6 @@ from herdr_team.identity import (
 from herdr_team.terminals import TerminalIndex, extract_status
 
 logger = logging.getLogger(__name__)
-
-_STAGE_LABELS = (
-    "stage:review",
-    "stage:failed",
-    "stage:needs-human",
-    "review",
-    "failed",
-    "needs-human",
-)
 
 
 def escape_fence(raw: str) -> str:
@@ -168,19 +160,9 @@ def _update_bead_on_bounce(
     if bd_client is None or not bead_id:
         return
     try:
-        if callable(getattr(bd_client, "get_issue", None)) and callable(getattr(bd_client, "update_issue", None)):
-            issue = bd_client.get_issue(bead_id)
-            if isinstance(issue, dict):
-                present = set(issue.get("labels") or ())
-                to_remove = [lbl for lbl in _STAGE_LABELS if lbl in present]
-                if to_remove:
-                    bd_client.update_issue(bead_id, remove_labels=to_remove)
-        elif callable(getattr(bd_client, "remove_label", None)):
-            for lbl in ("stage:review", "review"):
-                with suppress(Exception):
-                    bd_client.remove_label(bead_id, lbl)
+        strip_stage_labels(bd_client, bead_id, ignore_errors=True)
         if not bounced_to and callable(getattr(bd_client, "add_label", None)):
-            bd_client.add_label(bead_id, "stage:needs-human")
+            bd_client.add_label(bead_id, STAGE_NEEDS_HUMAN)
         if callable(getattr(bd_client, "add_comment", None)):
             comment = f"Merge queue bounced during {phase} ({error_code}): {error}"
             if conflict_files:
@@ -305,20 +287,17 @@ def finalize_merged_bead(
             next_step="",
         )
 
+    closed = False
+    close_error = ""
     if bd_client is not None:
         try:
             if eff_outcome == "done":
                 if callable(getattr(bd_client, "close_issue", None)):
                     bd_client.close_issue(bead_id, reason=note)
-                if callable(getattr(bd_client, "get_issue", None)) and callable(
-                    getattr(bd_client, "update_issue", None)
-                ):
-                    issue = bd_client.get_issue(bead_id)
-                    if isinstance(issue, dict):
-                        present = set(issue.get("labels") or ())
-                        to_remove = [lbl for lbl in _STAGE_LABELS if lbl in present]
-                        if to_remove:
-                            bd_client.update_issue(bead_id, remove_labels=to_remove)
+                    closed = True
+                else:
+                    close_error = "bd_client does not support close_issue"
+                strip_stage_labels(bd_client, bead_id, ignore_errors=True)
                 if callable(getattr(bd_client, "add_comment", None)):
                     bd_client.add_comment(bead_id, note)
             else:
@@ -326,14 +305,20 @@ def finalize_merged_bead(
                     msg = f"{note}\n\n{gate['reason']}" if gate.get("downgraded") else note
                     bd_client.add_comment(bead_id, msg)
         except Exception as exc:
+            if eff_outcome == "done" and not closed:
+                close_error = str(exc)
             logger.debug("Merge queue bd finalize failed for %s: %s", bead_id, exc)
+    elif eff_outcome == "done":
+        close_error = "bd_client unavailable"
 
-    if eff_outcome == "done" and callable(getattr(store, "release_bead_lease", None)):
+    if eff_outcome == "done" and closed and callable(getattr(store, "release_bead_lease", None)):
         with suppress(Exception):
             store.release_bead_lease(bead_id, run_id=run_id, reason="merged:done")
 
     return {
-        "closed": eff_outcome == "done",
+        "closed": closed,
+        "close_error": close_error,
+        "finalization_incomplete": bool(eff_outcome == "done" and not closed),
         "outcome": eff_outcome,
         "verification_gate": gate,
         "worktree_not_synced": worktree_not_synced,

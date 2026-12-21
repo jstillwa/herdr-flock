@@ -21,6 +21,7 @@ from herdr_team.agents import (
     agent_from_dict,
     load_agent,
     parse_agent_markdown,
+    resolve_capability_policy,
 )
 from herdr_team.config import TeamConfig
 from herdr_team.hub_client import HubError
@@ -105,13 +106,8 @@ def _agent_uses_worktree(profile: AgentProfile | None, *, cfg: TeamConfig, no_wo
     if profile is None:
         return True
     enforced = bool(profile.enforce_groups or cfg.enforce_capability_groups)
-    if not enforced or not profile.groups:
-        return True
-    for g in profile.groups:
-        name = g[0] if isinstance(g, tuple) else str(g)
-        if name == "edit":
-            return True
-    return False
+    policy = resolve_capability_policy(profile.groups)
+    return not (enforced and policy["restricted"] and not policy["edit"])
 
 
 def _probe_hub_slots(
@@ -512,6 +508,24 @@ def _create_wave_automation(
     return None
 
 
+def _validate_launch_dependencies(
+    *,
+    eff_mode: str,
+    no_start: bool,
+    store: Any,
+    hub_client: Any,
+    team_launcher: Callable[..., dict[str, Any]] | None,
+) -> None:
+    if no_start:
+        return
+    if eff_mode == "wave":
+        if store is None and hub_client is None:
+            raise ValueError("store or hub_client is required to launch a wave runbook")
+        return
+    if team_launcher is None and hub_client is None:
+        raise ValueError("team_launcher or hub_client is required to launch a team runbook")
+
+
 def launch_runbook(
     runbook: RunbookTemplate,
     *,
@@ -564,11 +578,14 @@ def launch_runbook(
         raise ValueError("; ".join(preview["blockers"]))
     if bd_client is None:
         raise ValueError("bd_client is required to launch a runbook")
+    eff_mode = preview["mode"]
+    _validate_launch_dependencies(
+        eff_mode=eff_mode, no_start=no_start, store=store, hub_client=hub_client, team_launcher=team_launcher
+    )
 
     eff_project = preview["project"]
     eff_repo = preview["repo"]
     eff_machine = preview["machine"]
-    eff_mode = preview["mode"]
     eff_merge_into = preview["merge_into"]
     eff_auto_merge = bool(preview["auto_merge"])
     eff_mcr = preview["slots"]["requested_max_concurrent_runs"]
