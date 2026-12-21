@@ -1,11 +1,11 @@
-import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { View } from "gpui-kit";
 import * as fs from "fs/promises";
-import { agents, checking, focused, panes, terminals, window, theme, exec, home, readTextFile, watchFolder, shared, setShared, nextCommand, props, closeOverlay, openOverlay } from "herdr";
+import { agents, checking, focused, panes, terminals, window, theme, exec, home, readTextFile, watchFolder, shared, setShared, nextCommand, openOverlay } from "herdr";
 import { findPython, detach, ensureDirs, touchFile, removeFile, chunks, looksSecret, makeSleepFn, runHc, captureTerminal, parseLastReply, pickSpokenReply } from "./platform.js";
 import { createTurnWatcher, resolveFocusedAgent } from "./watcher.js";
-import { WakeController } from "./wake.js";
-import { renderBannerStatus, describeAgentsChip } from "./banner.js";
+import { WakeController, createRosterWriter, dispatchRoutedSpeech, startTalkCapture, stopTalkCapture, cancelTalkCapture, appendTalkLog } from "./wake.js";
+import { renderBanner } from "./banner.js";
+import { syncCallsigns, buildRosterPayload, formatSpokenSentences, mapsEqual } from "./callsigns.js";
 
 // Scripts and runtime state live in ~/.local/share/herdr-voice-agent:
 //   spool/<terminal>.json  replies from optional local Claude hooks ({kind: "say" | "stop", id, text})
@@ -18,7 +18,6 @@ const DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 const SYSTEM_VOICES_LINUX = ["male1", "female1", "male2", "female2", "male3", "female3"];
 const SYSTEM_VOICES_MACOS = ["Samantha", "Daniel", "Karen", "Rishi", "Reed", "Eddy"];
 const SYSTEM_VOICES_WINDOWS = ["David", "Zira"];
-const ICON = (name) => `mods/voice-agent/${name}.svg`;
 const MAX_CHARS = 6000;
 const SHORT = 400; // characters; shorter replies are read as they are
 const AUTO_SETTLE_MS = 800; // let output flush and local hooks land before reading scrollback
@@ -54,9 +53,13 @@ export default class VoiceAgent extends View {
     this.lastAutoCapture = {}; // terminal -> last raw capture to skip redundant LLM calls
     this.hasBifrost = true;
     this.ready = true;
+    this.targetOpen = false;
+    this.targetFlashUntil = 0;
+    this.rosterWriter = createRosterWriter(DATA);
 
     if (checking()) return;
     this.seedAgentStatuses();
+    this.syncCallsigns(agents());
 
     cx.spawn(async (cx) => {
       this.py = await findPython();
@@ -68,6 +71,7 @@ export default class VoiceAgent extends View {
       this.ready = Boolean(info?.ok);
       cx.notify();
 
+      await this.syncRoster(agents());
       await this.beat();
       await this.loadPacks();
       await this.scan(cx, false); // what was waiting before Herdr started stays unsaid
@@ -92,6 +96,7 @@ export default class VoiceAgent extends View {
     });
     cx.timer.every(20000, () => { this.beat(); });
     cx.timer.every(1000, (cx) => {
+      this.syncCallsignsAndRoster(cx);
       this.pollAgentTransitions(cx);
       if (this.current) cx.spawn(async (asyncCx) => this.progress(asyncCx));
       if (shared("voice-agent.wake")) cx.spawn(async (asyncCx) => this.wake.sync(asyncCx, { configOnly: true }));
@@ -140,7 +145,52 @@ export default class VoiceAgent extends View {
     this.packs = names.filter((n) => n.endsWith(".onnx") && names.includes(`${n}.json`)).map((n) => n.slice(0, -5)).sort();
   }
 
-  // ---- routing & agent selection (all agents OFF by default) ----
+  // ---- routing, callsigns & roster ----
+
+  liveCallsigns(list = agents()) {
+    return syncCallsigns(list, shared("voice-agent.tags"), shared("voice-agent.auto_tags"));
+  }
+
+  tagFor(terminal, list = agents()) {
+    if (!terminal || terminal === "selection" || terminal === "system") return "";
+    return this.liveCallsigns(list).resolved[terminal] ?? "";
+  }
+
+  whoLabel(terminal, list = agents(), termList = terminals()) {
+    if (!terminal) return "";
+    if (terminal === "selection") return "Selection";
+    if (terminal === "system") return "Voice";
+    return list.find((a) => a.address === terminal)?.space_name
+      ?? termList.find((x) => x.address === terminal)?.name
+      ?? terminal;
+  }
+
+  syncCallsigns(list = agents()) {
+    const { resolved, nextAuto, changed } = this.liveCallsigns(list);
+    if (changed) setShared("voice-agent.auto_tags", nextAuto);
+    if (!mapsEqual(shared("voice-agent.resolved_tags"), resolved)) {
+      setShared("voice-agent.resolved_tags", resolved);
+    }
+    const pinned = shared("voice-agent.command_target");
+    if (pinned && !list.some((a) => a.address === pinned)) {
+      setShared("voice-agent.command_target", null);
+    }
+    return resolved;
+  }
+
+  async syncRoster(list = agents(), resolved = null) {
+    const tags = resolved ?? this.syncCallsigns(list);
+    return this.rosterWriter.write(list, tags, this.target(list));
+  }
+
+  syncCallsignsAndRoster(cx) {
+    const list = agents();
+    const resolved = this.syncCallsigns(list);
+    const { signature } = buildRosterPayload(list, resolved, this.target(list));
+    if (signature !== this.rosterWriter.signature) {
+      cx.spawn(async () => { await this.syncRoster(list, resolved); });
+    }
+  }
 
   scope() {
     const s = shared("voice-agent.scope");
@@ -381,18 +431,26 @@ export default class VoiceAgent extends View {
   }
 
   // Global mute blocks every speech path; bypassRouting only overrides per-agent selection.
-  say(terminal, text, cx, summary = false, bypassRouting = false) {
-    if (!bypassRouting && !this.isEnabled(terminal)) return;
-    const sentences = chunks(text.slice(0, MAX_CHARS));
+  say(terminal, text, cx, summary = false, bypassRouting = false, opts = {}) {
+    const isNotice = Boolean(opts?.isSystemNotice);
+    if (!isNotice && !bypassRouting && !this.isEnabled(terminal)) return;
+    const shouldPrefix = terminal !== "selection" && !isNotice && shared("voice-agent.announce_code") !== false;
+    const code = shouldPrefix ? this.tagFor(terminal) : "";
+    const sentences = formatSpokenSentences(text, code, chunks, MAX_CHARS);
     if (!sentences.length) return;
-    if (terminal !== "selection") this.lastTerminal = terminal;
+    if (terminal !== "selection" && !isNotice) this.lastTerminal = terminal;
     if (shared("voice-agent.muted")) {
-      if (!bypassRouting && terminal !== "selection") this.held[terminal] = sentences;
+      if (!isNotice && !bypassRouting && terminal !== "selection") this.held[terminal] = sentences;
       cx.notify();
       return;
     }
-    this.jobs.push({ terminal, sentences, summary, bypassRouting });
+    this.jobs.push({ terminal, sentences, summary, bypassRouting: bypassRouting || isNotice, isSystemNotice: isNotice });
     this.next(cx);
+  }
+
+  speakNotice(cx, text) {
+    if (!text || shared("voice-agent.muted")) return;
+    this.say("system", text, cx, false, true, { isSystemNotice: true });
   }
 
   // ---- the reader (say.py runs one job at a time and reports progress in state/now.json) ----
@@ -422,7 +480,7 @@ export default class VoiceAgent extends View {
         job: id,
         terminal: job.terminal,
         sentences: job.sentences,
-        voice: this.voiceFor(job.terminal),
+        voice: job.isSystemNotice ? this.voiceFor("default") : this.voiceFor(job.terminal),
         model: this.ttsModel(),
         speed: Number(shared("voice-agent.speed") ?? 1),
       };
@@ -465,9 +523,9 @@ export default class VoiceAgent extends View {
   // Global mute pauses active/queued sentences from enabled agents to resume when unmuted.
   hold(cx, terminal) {
     const kept = {};
-    const keep = (t, sentences) => { if (t !== "selection" && (!terminal || t === terminal)) (kept[t] ??= []).push(...sentences); };
-    if (this.current) keep(this.current.terminal, this.current.sentences.slice(Math.max(0, this.current.index)));
-    for (const j of this.jobs) keep(j.terminal, j.sentences);
+    const keep = (t, sentences) => { if (t !== "selection" && t !== "system" && (!terminal || t === terminal)) (kept[t] ??= []).push(...sentences); };
+    if (this.current && !this.current.isSystemNotice) keep(this.current.terminal, this.current.sentences.slice(Math.max(0, this.current.index)));
+    for (const j of this.jobs) if (!j.isSystemNotice) keep(j.terminal, j.sentences);
     this.stop(cx, terminal);
     Object.assign(this.held, kept);
   }
@@ -484,11 +542,11 @@ export default class VoiceAgent extends View {
   // voice-agent.voices: { default?, <terminal>? } of "gemini:<voice>" | "system:<voice>" | "piper:<pack>".
   voiceFor(terminal) {
     const chosen = shared("voice-agent.voices") ?? {};
-    const pick = chosen[terminal] ?? chosen.default;
+    const pick = terminal === "default" ? chosen.default : (chosen[terminal] ?? chosen.default);
     if (pick && (!pick.startsWith("piper:") || this.packs.includes(pick.slice(6)))) return pick;
     if (this.hasBifrost) return "gemini:Kore";
     if (this.packs.length) return `piper:${this.packs[0]}`;
-    const n = parseInt(terminal.replace(/\D/g, ""), 10) || 0;
+    const n = terminal === "default" ? 0 : (parseInt(terminal.replace(/\D/g, ""), 10) || 0);
     const plat = window()?.platform;
     const sys = plat === "windows"
       ? SYSTEM_VOICES_WINDOWS
@@ -505,9 +563,13 @@ export default class VoiceAgent extends View {
 
   // ---- talking to an agent ----
 
-  // The agent being looked at, else the one that spoke last, else the first enabled, else the first.
-  target() {
-    const list = agents();
+  // Pinned voice target, else focused agent, else last speaker, else first enabled, else first.
+  target(list = agents()) {
+    const pinned = shared("voice-agent.command_target");
+    if (pinned) {
+      if (list.some((a) => a.address === pinned)) return pinned;
+      setShared("voice-agent.command_target", null);
+    }
     const termList = terminals();
     const fAddr = this.focusedAgent(list, termList, focused());
     if (fAddr) return fAddr;
@@ -516,51 +578,53 @@ export default class VoiceAgent extends View {
     return firstOn?.address ?? list[0]?.address ?? null;
   }
 
-  talk(cx) {
-    if (this.mic === "recording") return this.send(cx);
-    if (this.mic !== "idle") return;
-    const to = this.target();
-    if (!to) {
-      this.heard = { text: "No agent to talk to", to: null };
-      return cx.notify();
+  setCommandTarget(cx, addr) {
+    setShared("voice-agent.command_target", addr || null);
+    this.targetOpen = false;
+    if (addr) {
+      this.pulseTargetHighlight(cx);
+    } else {
+      this.targetFlashUntil = 0;
     }
-    this.stop(cx); // don't listen to ourselves
-    const seq = ++this.micSeq;
-    const session = `${Date.now()}-${seq}-${Math.random().toString(36).slice(2, 8)}`;
-    this.mic = "starting";
-    this.micSession = session;
-    this.micTarget = to;
-    this.heard = null;
+    cx.spawn(async () => { await this.syncRoster(); });
     cx.notify();
-    cx.spawn(async (asyncCx) => {
-      const r = await exec(this.py, [`${BIN}/listen.py`, "start", "--session", session]).catch(() => null);
-      if (this.micSeq !== seq) {
-        await exec(this.py, [`${BIN}/listen.py`, "cancel", "--session", session]).catch(() => {});
-        return;
-      }
-      if (r?.code !== 0) {
-        let why = "";
-        try { why = JSON.parse(r?.stdout ?? "").error ?? ""; } catch { /* no details */ }
-        this.mic = "idle";
-        this.micSession = null;
-        this.heard = { text: why || "Couldn't start the microphone", to: null };
-        asyncCx.notify();
-        return;
-      }
-      this.mic = "recording";
-      asyncCx.notify();
+  }
+
+  selectVoiceTarget(cx, addr) {
+    setShared("voice-agent.command_target", addr);
+    this.targetOpen = false;
+    this.pulseTargetHighlight(cx);
+    cx.spawn(async () => { await this.syncRoster(); });
+    cx.notify();
+  }
+
+  pulseTargetHighlight(cx, ms = 2500) {
+    const until = Date.now() + ms;
+    this.targetFlashUntil = until;
+    cx.timer.after(ms, (c) => {
+      if (this.targetFlashUntil === until) c.notify();
     });
   }
 
-  flashHeard(cx, text, to = null, ms = 6000) {
-    this.heard = { text, to };
+  talk(cx) {
+    return startTalkCapture(this, cx, BIN);
+  }
+
+  flashHeard(cx, text, to = null, ms = 6000, kind = "info") {
+    const entry = { text, to, kind };
+    this.heard = entry;
     cx.notify();
-    if (ms > 0) cx.timer.after(ms, (c) => { this.heard = null; c.notify(); });
+    if (ms > 0) cx.timer.after(ms, (c) => {
+      if (this.heard === entry) {
+        this.heard = null;
+        c.notify();
+      }
+    });
   }
 
   async deliverSpokenPrompt(cx, to, text, logMeta = {}) {
     if (!to) {
-      this.flashHeard(cx, "No agent to talk to", null, 6000);
+      this.flashHeard(cx, "No agent to talk to", null, 6000, "error");
       return;
     }
     const sent = await runHc(["send", "--json", to, text], {
@@ -577,45 +641,23 @@ export default class VoiceAgent extends View {
     const msg = failed
       ? `Couldn't send "${text}": ${(sent.stderr || sent.stdout).trim().split("\n").pop()}`
       : text;
-    this.flashHeard(cx, msg, failed ? null : to, 10000);
+    this.flashHeard(cx, msg, failed ? null : to, 10000, failed ? "error" : "info");
+  }
+
+  async handleRoutedSpeech(cx, routed, fallbackTarget = null, logMeta = {}) {
+    return dispatchRoutedSpeech(this, cx, routed, fallbackTarget, logMeta);
   }
 
   send(cx) {
-    if (this.mic !== "recording") return;
-    const seq = this.micSeq;
-    this.mic = "transcribing";
-    this.micSession = null;
-    cx.notify();
-    cx.spawn(async (cx) => {
-      const r = await exec(this.py, [`${BIN}/listen.py`, "stop"]).catch((e) => ({ code: -1, stdout: "", stderr: String(e) }));
-      let text = "";
-      try { text = JSON.parse(r?.stdout ?? "").text ?? ""; } catch { /* nothing heard */ }
-      const listenMeta = { listen: { code: r?.code, stderr: r?.stderr?.slice(-500) } };
-      if (this.micSeq === seq) this.mic = "idle";
-      if (!text) {
-        this.log({ to: this.micTarget, text, ...listenMeta, send: null });
-        this.flashHeard(cx, r?.code === 0 ? "Didn't catch that" : "Couldn't transcribe the recording", null, 10000);
-        return;
-      }
-      await this.deliverSpokenPrompt(cx, this.micTarget, text, listenMeta);
-    });
+    return stopTalkCapture(this, cx, BIN);
   }
 
-  // state/talk.log: the last 100 recordings, one JSON line each, for troubleshooting. Only this
-  // user can read it.
   log(entry) {
-    const line = JSON.stringify({ at: new Date().toISOString(), ...entry });
-    const script = 'umask 077; printf "%s\\n" "$1" >> "$2" && tail -n 100 "$2" > "$2.tmp" && mv "$2.tmp" "$2"';
-    exec("sh", ["-c", script, "sh", line, `${DATA}/state/talk.log`]).catch(() => {});
+    appendTalkLog(DATA, entry);
   }
 
   cancelTalk(cx) {
-    const session = this.micSession;
-    this.micSeq += 1;
-    this.micSession = null;
-    this.mic = "idle";
-    const cancelArgs = session ? [`${BIN}/listen.py`, "cancel", "--session", session] : [`${BIN}/listen.py`, "cancel"];
-    cx.spawn(async () => { await exec(this.py, cancelArgs).catch(() => {}); });
+    return cancelTalkCapture(this, cx, BIN);
   }
 
   // ---- reading highlighted or copied text ----
@@ -687,86 +729,18 @@ export default class VoiceAgent extends View {
     const termList = terminals();
     const fAddr = this.focusedAgent(list, termList, focused());
     const enabled = list.filter((a) => this.isEnabled(a.address, fAddr));
-    const who = (terminal) => terminal === "selection"
-      ? "Selection"
-      : (list.find((a) => a.address === terminal)?.space_name
-        ?? termList.find((x) => x.address === terminal)?.name
-        ?? terminal);
+    const who = (terminal) => this.whoLabel(terminal, list, termList);
     const waiting = Object.keys(this.held).filter((k) => this.held[k].length);
-
-    const chip = (id, on, icon, label, tip, click, color, trailingIcon, maxW) => h_flex().id(id).flex_shrink_0().gap(6).items_center()
-      .px(9).h(22).rounded(11).border(1).cursor_pointer().tooltip(tip)
-      .when(Boolean(maxW), (el) => el.max_w(maxW))
-      .border_color(on ? (color ?? t.accent) : t.border)
-      .bg(on ? (color ?? t.accent) : t.surface)
-      .text_color(on ? t.accent_foreground : t.muted)
-      .hover((s) => s.bg(on ? (color ?? t.accent) : t.hover))
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { click(cx); cx.notify(); })
-      .child(svg(ICON(icon)).size(12).flex_shrink_0().text_color(on ? t.accent_foreground : t.muted))
-      .when(Boolean(label), (el) => el.child(maxW ? div().min_w(0).truncate().child(label) : label))
-      .when(Boolean(trailingIcon), (el) => el.child(svg(ICON(trailingIcon)).size(10).flex_shrink_0().text_color(on ? t.accent_foreground : t.muted)));
-
-    const { on: agentsOn, label: agentsLabel, tip: agentsTip } = describeAgentsChip({ sc, fAddr, list, enabled, who });
-
-    const cur = this.current;
+    const { resolved: resolvedTags } = this.liveCallsigns(list);
+    const rawPinned = shared("voice-agent.command_target");
+    const pinnedTarget = rawPinned && list.some((a) => a.address === rawPinned) ? rawPinned : null;
+    const targetAddr = pinnedTarget
+      ?? fAddr
+      ?? (this.lastTerminal && list.some((a) => a.address === this.lastTerminal) ? this.lastTerminal : null)
+      ?? enabled[0]?.address
+      ?? list[0]?.address
+      ?? null;
     const summaries = (shared("voice-agent.mode") ?? "summary") === "summary";
-    const status = renderBannerStatus(this, { t, muted, sc, list, fAddr, enabled, who, waiting });
-    const wk = this.wake.chip(t);
-
-    const micStarting = this.mic === "starting";
-    const recording = this.mic === "recording";
-    const micActive = micStarting || recording;
-    const floating = Boolean(props()?.overlay);
-    const readLastTarget = this.readTarget();
-    const controls = h_flex().gap(8).items_center()
-      .child(chip("mute", !muted, muted ? "speaker-off" : "speaker", muted ? "Muted" : "Speech",
-        muted ? "Turn speech back on" : "Mute all speech", (cx) => this.toggleMute(cx)))
-      .child(chip("talk", micActive, "mic", recording ? "Send" : (micStarting ? "Starting\u2026" : "Talk"),
-        recording ? "Stop listening and send what you said" : (micStarting ? "Starting microphone\u2026" : `Say a prompt to ${who(this.target() ?? "") || "an agent"}`),
-        (cx) => this.talk(cx), t.blocked))
-      .when(!micActive, (el) => el.child(chip("wake", wk.on, wk.icon, wk.label, wk.tip,
-        (cx) => this.wake.toggle(cx), wk.color)))
-      .when(micActive, (el) => el.child(chip("cancel", false, "stop", "Cancel", "Throw this recording away", (cx) => this.cancelTalk(cx))))
-      .when(!micActive, (el) => el.child(chip(
-        "read-last",
-        Boolean(this.readingLast),
-        "play",
-        this.readingLast ? "Reading\u2026" : "Read last",
-        readLastTarget ? `Read the last response from ${who(readLastTarget)} (${readLastTarget})` : "Read the last response from the current agent",
-        (cx) => this.readLast(cx),
-      )))
-      .when(Boolean(cur) && !micActive, (el) => el.child(chip("stop", false, "stop", "Stop", "Stop reading now", (cx) => this.stop(cx))))
-      .when(Boolean(this.lastReply?.summarized) && !micActive, (el) => el.child(chip("full", false, "play", "Read all",
-        `Read ${who(this.lastReply.terminal)}'s whole reply instead of the summary`, (cx) => this.readAll(cx))))
-      .child(div().w(1).h(16).flex_shrink_0().bg(t.border))
-      .child(chip("agents-btn", agentsOn, agentsOn ? "speaker" : "speaker-off", agentsLabel, agentsTip,
-        () => this.openAgents(), null, "chevron-down", 210))
-      .child(chip("follow-focused", sc === "focused", "voice", "Follow focused",
-        sc === "focused" ? "Following whichever agent is focused. Click to return to Selected mode" : "Speak whichever agent terminal is focused",
-        (cx) => this.toggleFollowFocused(cx)))
-      .child(div().flex_1())
-      .child(div().w(1).h(16).flex_shrink_0().bg(t.border))
-      .child(chip("select", select, "select", "Read selection",
-        select ? "Stop reading highlighted text" : "Read terminal text aloud when you highlight or copy it in Herdr", (cx) => this.toggleSelect(cx)))
-      .when(select && !this.clipOk, (el) => el.child(div().flex_shrink_0().text_color(t.blocked).child("can't read the selection")))
-      .child(chip("mode", summaries, "summary", summaries ? "Summaries" : "Full replies",
-        summaries ? "Long replies are summarized before reading. Click to read them in full" : "Replies are read in full. Click to summarize long ones",
-        (cx) => this.toggleMode(cx)))
-      .child(chip("voices", false, "voice", "Voices", "Pick Google Gemini TTS model, voices, speed, and wake word",
-        () => openOverlay({ mod: "voice-agent-voices", kind: "dialog", width: 640, height: 0.78 })))
-      .when(floating, (el) => el.child(div().id("close").flex_shrink_0().px(4).text_color(t.dim).cursor_pointer()
-        .tooltip("Close (reopen: herdr-app do mod.open --name voice-agent)")
-        .hover((s) => s.text_color(t.foreground))
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click(() => closeOverlay(props().overlay))
-        .child("\u2715")));
-
-    const active = Boolean(cur || micActive || this.wake.state === "capturing");
-    return v_flex().id("root").size_full().px(12).py(7).gap(6).justify_center().text_size(12)
-      .bg(active ? t.selected : t.chrome)
-      .when(!floating, (el) => el.border_t(1).border_color(t.border))
-      .child(controls)
-      .child(h_flex().h(20).px(2).items_center().text_size(13).child(status));
+    return renderBanner(this, { t, muted, select, sc, list, fAddr, enabled, who, waiting, resolvedTags, targetAddr, pinnedTarget, summaries });
   }
 }
