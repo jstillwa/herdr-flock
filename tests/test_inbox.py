@@ -232,18 +232,21 @@ def test_inbox_buckets_classification_filtering_and_json_shape(
             require_approval=True,
         )
         store = app.state.store
-        ev_held = store.create_webhook_event(
+        _, ev_held, _ = store.admit_webhook_event(
             webhook_id=wh["webhook"]["id"],
             webhook_slug="ci-alert",
             webhook_name="CI Alert",
+            replay_key="rk-inbox-held",
             status="held",
             event_type="check_run",
             rendered_prompt="CI failed on main for herdr-app",
         )
-        store.create_webhook_event(
+        assert ev_held is not None
+        store.admit_webhook_event(
             webhook_id=wh["webhook"]["id"],
             webhook_slug="ci-alert",
             webhook_name="CI Alert",
+            replay_key="rk-inbox-rejected",
             status="rejected",
             event_type="push",
             rendered_prompt="Old rejected event",

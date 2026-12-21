@@ -484,17 +484,28 @@ def read_turns_for_session(
     raise ValueError(f"unknown harness {harness!r}")
 
 
-def _find_codex_cwd_rollouts(item: dict[str, Any], *, home: Path, env: Any) -> Path | None:
+def _pick_unverified_cwd_file(
+    files: list[Path], claimed: set[str], *, allow_unv: bool, cwd_shared: bool
+) -> tuple[Path | None, bool]:
+    avail = [p for p in files if str(p) not in claimed and str(p.resolve()) not in claimed]
+    if not avail:
+        return None, False
+    if (cwd_shared or len(avail) > 1) and not allow_unv:
+        return None, True
+    return max(avail, key=lambda p: (p.stat().st_mtime, str(p))), False
+
+
+def _find_codex_cwd_rollouts(
+    item: dict[str, Any], *, home: Path, env: Any, claimed: set[str] | None = None
+) -> list[Path]:
     sroot = Path(store_root("codex", home=home, env=env)) / "sessions"
     raw_cwds = _ext_item_cwds(item)
     if not sroot.is_dir() or not raw_cwds:
-        return None
+        return []
+    skip = claimed or set()
     target_cwds = {nc for rc in raw_cwds for nc in _ext_norm_cwds(rc)}
     candidates = sorted(sroot.glob("*/*/*/rollout-*.jsonl"), key=lambda p: (p.stat().st_mtime, str(p)), reverse=True)
-    for cand in candidates[:300]:
-        if read_session_cwd(cand) in target_cwds:
-            return cand
-    return None
+    return [c for c in candidates[:300] if str(c) not in skip and read_session_cwd(c) in target_cwds]
 
 
 def _find_agy_history_conv(item: dict[str, Any], *, home: Path) -> str:
@@ -541,53 +552,60 @@ def _find_opencode_cwd_sid(item: dict[str, Any], *, env: Any) -> str:
 
 
 def _resolve_jsonl_session(
-    harness: str,
-    item: dict[str, Any],
-    *,
-    cwd: str,
-    home: Path,
-    env: Any,
+    harness: str, item: dict[str, Any], *, cwd: str, home: Path, env: Any
 ) -> tuple[Path | None, str, bool]:
     explicit_path = str(item.get("session_path") or "").strip()
     explicit_id = str(item.get("session_id") or "").strip()
     if explicit_path and (cand := Path(explicit_path).expanduser()).is_file():
         return cand, (explicit_id or cand.stem), True
-
+    claimed = {str(p).strip() for p in (item.get("claimed_paths") or ()) if str(p).strip()}
+    allow_unv, cwd_shared = bool(item.get("allow_unverified", True)), bool(item.get("cwd_shared", False))
+    blocked = set(_ext_item_cwds(item)) if (cwd_shared and not allow_unv) else set()
     if harness == "pi":
         if path := _ext_find_pi_verified(item):
             return path, path.name, True
         if explicit_id and (path := find_session_path("pi", explicit_id, cwd=cwd, home=home, env=env)):
             return path, explicit_id, True
-        path = _ext_find_pi_cwd(item, set(), set())
-        if path is None and cwd:
-            p_root = Path(store_root("pi", home=home, env=env))
-            for dname in pi_dir_candidates(cwd):
-                if (pdir := p_root / dname).is_dir() and (files := list(pdir.glob("*.jsonl"))):
-                    path = max(files, key=lambda p: (p.stat().st_mtime, str(p)))
-                    break
+        if cwd_shared and not allow_unv:
+            return None, "session_ambiguous", False
+        p_root = Path(store_root("pi", home=home, env=env)) if cwd else None
+        for dname in pi_dir_candidates(cwd) if p_root else ():
+            if (pdir := p_root / dname).is_dir() and (files := list(pdir.glob("*.jsonl"))):
+                path, ambig = _pick_unverified_cwd_file(files, claimed, allow_unv=allow_unv, cwd_shared=cwd_shared)
+                return (None, "session_ambiguous", False) if ambig else (path, (str(path) if path else ""), False)
+        path = _ext_find_pi_cwd(item, blocked, claimed)
         return path, (str(path) if path else ""), False
-
     if harness == "claude":
         path, sid = _ext_find_claude_verified(item)
         if path is not None:
             return path, sid, True
         if explicit_id and (path := find_session_path("claude", explicit_id, cwd=cwd, home=home, env=env)):
             return path, explicit_id, True
-        path = _ext_find_claude_cwd(item, set(), set())
-        if path is None and cwd:
-            cdir = Path(store_root("claude", home=home, env=env)) / "projects" / encode_claude_project_dir(cwd)
-            if cdir.is_dir() and (files := list(cdir.glob("*.jsonl"))):
-                path = max(files, key=lambda p: (p.stat().st_mtime, str(p)))
+        if cwd_shared and not allow_unv:
+            return None, "session_ambiguous", False
+        cdir = (
+            Path(store_root("claude", home=home, env=env)) / "projects" / encode_claude_project_dir(cwd)
+            if cwd
+            else None
+        )
+        if cdir is not None and cdir.is_dir() and (files := list(cdir.glob("*.jsonl"))):
+            path, ambig = _pick_unverified_cwd_file(files, claimed, allow_unv=allow_unv, cwd_shared=cwd_shared)
+            return (None, "session_ambiguous", False) if ambig else (path, (path.stem if path else ""), False)
+        path = _ext_find_claude_cwd(item, blocked, claimed)
         return path, (path.stem if path else ""), False
-
     if harness == "codex":
         if path := _ext_find_codex_verified(item):
             return path, path.stem, True
         if explicit_id and (path := find_session_path("codex", explicit_id, cwd=cwd, home=home, env=env)):
             return path, explicit_id, True
-        path = _ext_find_codex_cwd(item, set(), set()) or _find_codex_cwd_rollouts(item, home=home, env=env)
+        if cwd_shared and not allow_unv:
+            return None, "session_ambiguous", False
+        rolls = _find_codex_cwd_rollouts(item, home=home, env=env, claimed=claimed)
+        path, ambig = _pick_unverified_cwd_file(rolls, claimed, allow_unv=allow_unv, cwd_shared=cwd_shared)
+        if ambig:
+            return None, "session_ambiguous", False
+        path = path or _ext_find_codex_cwd(item, blocked, claimed)
         return path, (path.stem if path else ""), False
-
     return None, "", False
 
 
@@ -720,7 +738,7 @@ def extract_session_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     path, sid, verified = _resolve_jsonl_session(harness, payload, cwd=cwd, home=home, env=env)
     if path is None or not path.is_file():
-        return _err_result(harness, "session_not_found")
+        return _err_result(harness, "session_ambiguous" if sid == "session_ambiguous" else "session_not_found")
     reader = {"pi": read_pi_turns, "claude": read_claude_turns, "codex": read_codex_turns}[harness]
     try:
         turns, next_cur, rewound = reader(path, cursor=cursor, final=final)

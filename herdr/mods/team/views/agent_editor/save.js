@@ -2,7 +2,7 @@
 
 import { checking } from "herdr";
 import { makeSleepOpts } from "../../client_transport.js";
-import { runBusy } from "../ui.js";
+import { runBusy, requestHubRefresh } from "../ui.js";
 import {
   SLUG_RE,
   createAutoSaveBuckets,
@@ -64,11 +64,7 @@ export function saveCurrentAgent(view, cx, opts = {}) {
         view.client.localMutationSeq = (view.client.localMutationSeq || 0) + 1;
       }
       if ((ed.loadSeq || 0) !== myLoadSeq) {
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
         return;
       }
       ed.status = savedAgent?._mirrorWarning
@@ -76,11 +72,7 @@ export function saveCurrentAgent(view, cx, opts = {}) {
         : "Saved & synced to hub + local";
       loadAgentIntoEditor(view, resolvedSaved, false, { ...opts, ed, preserveFeedback: true, preserveStateTabs: true });
       if (opts.onSaved) await opts.onSaved(resolvedSaved, sleepOpts);
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }
@@ -166,20 +158,12 @@ export function scheduleAutoSave(view, cx, opts = {}) {
     try {
       const res = await persistAutoSavePayload(view, ed, targetSlug, targetMode, sleepOpts);
       if ((ed.loadSeq || 0) !== myLoadSeq || ed.isNew || ed.slug !== targetSlug) {
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
         return;
       }
       const liveBucket = ed.autoSaveBuckets?.[bucketKey];
       if (!liveBucket) {
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
         return;
       }
       liveBucket.savedRev = Math.max(liveBucket.savedRev || 0, targetRev);
@@ -219,11 +203,7 @@ export function scheduleAutoSave(view, cx, opts = {}) {
           if (opts.onSaved) await opts.onSaved(resolvedSaved, sleepOpts);
         }
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     } catch (e) {
       if ((ed.loadSeq || 0) !== myLoadSeq || ed.isNew || ed.slug !== targetSlug) {
         return;
@@ -256,21 +236,13 @@ export function deleteCurrentAgent(view, cx, opts = {}) {
     async (_asyncCx, sleepOpts) => {
       await view.client.deleteAgentProfile(slugToDelete, sleepOpts);
       if ((ed.loadSeq || 0) !== myLoadSeq || ed.isNew || ed.slug !== slugToDelete) {
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
         return;
       }
       if (ed.prevSlug === slugToDelete) ed.prevSlug = "";
       ed.status = `Deleted '${slugToDelete}' & synced`;
       if (opts.onDeleted) opts.onDeleted(slugToDelete);
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }

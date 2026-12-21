@@ -34,9 +34,28 @@ export const POLL_INTERVAL_FALLBACK_MS = 15000;
 export const POLL_INTERVAL_SSE_MS = 60000;
 export const POLL_INTERVAL_DEGRADED_MS = 5000;
 export const LOCAL_MAINTENANCE_INTERVAL_MS = 5000;
+export const REFRESH_OVERALL_TIMEOUT_MS = 25000;
+export const REFRESH_EVICT_GRACE_MS = 1000;
+export const REFRESH_FORCE_EVICT_MS = 2000;
+
+export function resolveRefreshOverallTimeoutMs(opts = {}) {
+  const val = Number(opts?.overallTimeoutMs);
+  return Number.isFinite(val) && val > 0 ? val : REFRESH_OVERALL_TIMEOUT_MS;
+}
 
 const SSE_BACKOFF_MS = [1000, 2000, 5000, 15000, 30000];
 const SSE_REVISION_DEBOUNCE_MS = 150;
+
+function latchPendingSseRevision(client, rev) {
+  if (rev === null || rev === undefined || rev === "") return;
+  const num = Number(rev);
+  if (!Number.isFinite(num)) return;
+  if (client.hubRevision !== null && client.hubRevision !== undefined && num <= Number(client.hubRevision)) {
+    return;
+  }
+  const prev = Number(client._pendingSseRevision);
+  client._pendingSseRevision = Number.isFinite(prev) ? Math.max(prev, num) : num;
+}
 
 function cancelTimer(timer) {
   if (!timer) return null;
@@ -213,23 +232,32 @@ export const teamClientRefreshMethods = {
     const now = Date.now();
     if (this.snapshotInFlight) {
       const ageMs = now - (this.snapshotInFlightStartedAt || 0);
-      if (ageMs < 25000) return this.snapshotInFlight;
+      const activeTimeoutMs = Number(this.snapshotInFlightTimeoutMs) > 0
+        ? Number(this.snapshotInFlightTimeoutMs)
+        : REFRESH_OVERALL_TIMEOUT_MS;
+      if (ageMs < activeTimeoutMs) {
+        latchPendingSseRevision(this, opts?.expectedRevision);
+        return this.snapshotInFlight;
+      }
       this.snapshotEpoch = (this.snapshotEpoch || 0) + 1;
       this.snapshotInFlight = null;
+      this.snapshotInFlightTimeoutMs = 0;
     }
 
     const myEpoch = ++this.snapshotEpoch;
     const sleepFn = typeof opts?.sleep === "function" ? opts.sleep : null;
     const reqTimeoutMs = Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : 15000;
-    const overallTimeoutMs = Number(opts?.overallTimeoutMs) > 0 ? Number(opts.overallTimeoutMs) : 25000;
+    const overallTimeoutMs = resolveRefreshOverallTimeoutMs(opts);
+    const deadline = now + overallTimeoutMs;
     let settled = false;
     const reqOpts = {
       ...(sleepFn ? { sleep: sleepFn } : {}),
       _fromPoll: true,
-      timeoutMs: reqTimeoutMs,
-      shouldRetry: () => !settled && myEpoch === this.snapshotEpoch,
+      timeoutMs: Math.min(reqTimeoutMs, overallTimeoutMs),
+      shouldRetry: () => !settled && myEpoch === this.snapshotEpoch && Date.now() < deadline,
     };
     this.snapshotInFlightStartedAt = now;
+    this.snapshotInFlightTimeoutMs = overallTimeoutMs;
 
     const runPromise = (async () => {
       let anyChanged = false;
@@ -242,7 +270,9 @@ export const teamClientRefreshMethods = {
           }
         }
 
-        const expectedRev = opts?.expectedRevision ?? this._pendingSseRevision ?? null;
+        const expectedRev = pass === 0
+          ? (opts?.expectedRevision ?? this._pendingSseRevision ?? null)
+          : (this._pendingSseRevision ?? null);
         this._pendingSseRevision = null;
         if (
           pass === 0 &&
@@ -316,9 +346,10 @@ export const teamClientRefreshMethods = {
 
         const nextPending = this._pendingSseRevision;
         if (
+          hubErrorMsg ||
           nextPending === null ||
           nextPending === undefined ||
-          nextPending === this.hubRevision
+          (this.hubRevision !== null && this.hubRevision !== undefined && Number(nextPending) <= Number(this.hubRevision))
         ) {
           break;
         }
@@ -333,6 +364,7 @@ export const teamClientRefreshMethods = {
       settled = true;
       if (myEpoch === this.snapshotEpoch) {
         this.snapshotInFlight = null;
+        this.snapshotInFlightTimeoutMs = 0;
       }
     }
   },
@@ -559,10 +591,14 @@ export const teamClientRefreshMethods = {
     const now = Date.now();
     if (this.inFlight) {
       const ageMs = now - (this.inFlightStartedAt || 0);
-      const shouldEvict = ageMs >= 25000 || (force && ageMs >= 2000);
+      const activeTimeoutMs = Number(this.inFlightTimeoutMs) > 0
+        ? Number(this.inFlightTimeoutMs)
+        : REFRESH_OVERALL_TIMEOUT_MS;
+      const shouldEvict = ageMs >= activeTimeoutMs || (force && ageMs >= REFRESH_FORCE_EVICT_MS);
       if (!shouldEvict) return this.inFlight;
       this.refreshEpoch = (this.refreshEpoch || 0) + 1;
       this.inFlight = null;
+      this.inFlightTimeoutMs = 0;
     }
     const wantsClosed = Boolean(opts?.includeClosed || this._beadCache?.wantClosed);
     if (!force && !wantsClosed && this.state.hasSynced && now - this.lastFetchAt < 1000) {
@@ -571,17 +607,19 @@ export const teamClientRefreshMethods = {
     const myEpoch = ++this.refreshEpoch;
     const sleepFn = typeof opts?.sleep === "function" ? opts.sleep : null;
     const reqTimeoutMs = Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : 15000;
-    const overallTimeoutMs = Number(opts?.overallTimeoutMs) > 0 ? Number(opts.overallTimeoutMs) : 25000;
+    const overallTimeoutMs = resolveRefreshOverallTimeoutMs(opts);
+    const deadline = now + overallTimeoutMs;
     let settled = false;
     const reqOpts = {
       ...(sleepFn ? { sleep: sleepFn } : {}),
       _fromPoll: true,
-      timeoutMs: reqTimeoutMs,
-      shouldRetry: () => !settled && myEpoch === this.refreshEpoch,
+      timeoutMs: Math.min(reqTimeoutMs, overallTimeoutMs),
+      shouldRetry: () => !settled && myEpoch === this.refreshEpoch && Date.now() < deadline,
     };
     if (sleepFn) this._activeSleep = sleepFn;
     this.lastFetchAt = now;
     this.inFlightStartedAt = now;
+    this.inFlightTimeoutMs = overallTimeoutMs;
 
     const runPromise = (async () => {
       let results;
@@ -613,23 +651,30 @@ export const teamClientRefreshMethods = {
           ...reqOpts,
           isStale: () => settled || myEpoch !== this.refreshEpoch || this.bdUrl("") !== currentBdUrl,
         };
+        const taskWithTimeout = (promise, label) => withTimeout(promise, overallTimeoutMs, label, sleepFn);
         const tasks = [
-          fetchTieredBeads(this, {
-            force: Boolean(force),
-            includeClosed: Boolean(opts?.includeClosed),
-            options: beadReqOpts,
-          }),
-          this.fetchAllReadyBeads(beadReqOpts),
-          this.bdRequest("GET", "/v0/beads/memories", { opts: reqOpts }),
-          this.fetchBdContext(Boolean(force), reqOpts),
-          this.fetchSnapshot(reqOpts),
-          this.discoverIdentity(refreshIdentity, {
-            ...reqOpts,
-            maxAgeMs: refreshIdentity ? 0 : identityMaxAgeMs,
-            throwOnError: false,
-          }),
+          taskWithTimeout(
+            fetchTieredBeads(this, {
+              force: Boolean(force),
+              includeClosed: Boolean(opts?.includeClosed),
+              options: beadReqOpts,
+            }),
+            "fetchTieredBeads",
+          ),
+          taskWithTimeout(this.fetchAllReadyBeads(beadReqOpts), "fetchAllReadyBeads"),
+          taskWithTimeout(this.bdRequest("GET", "/v0/beads/memories", { opts: reqOpts }), "fetchMemories"),
+          taskWithTimeout(this.fetchBdContext(Boolean(force), reqOpts), "fetchBdContext"),
+          taskWithTimeout(this.fetchSnapshot(reqOpts), "fetchSnapshot"),
+          taskWithTimeout(
+            this.discoverIdentity(refreshIdentity, {
+              ...reqOpts,
+              maxAgeMs: refreshIdentity ? 0 : identityMaxAgeMs,
+              throwOnError: false,
+            }),
+            "discoverIdentity",
+          ),
         ];
-        results = await withTimeout(Promise.allSettled(tasks), overallTimeoutMs, "refreshAll", sleepFn);
+        results = await Promise.allSettled(tasks);
       } catch (err) {
         if (myEpoch !== this.refreshEpoch) return { changed: false, state: this.snapshot(), stale: true, epoch: myEpoch };
         const reason = String(err?.message || err || "refresh timed out");
@@ -671,6 +716,7 @@ export const teamClientRefreshMethods = {
         const completedAt = Date.now();
         this.lastFullRefreshCompletedAt = completedAt;
         this.inFlight = null;
+        this.inFlightTimeoutMs = 0;
         this.lastFetchAt = completedAt;
         if (sleepFn && this._activeSleep === sleepFn) this._activeSleep = null;
       }

@@ -2,12 +2,10 @@
 
 import { h_flex, InputState } from "gpui-base";
 import { checking, shared } from "herdr";
-import { SHARED_KEYS } from "../../constants.js";
-import { setField, runBusy } from "../ui.js";
+import { AGENT_SLUG_RE as SLUG_RE, SHARED_KEYS } from "../../constants.js";
+import { setField, runBusy, requestHubRefresh } from "../ui.js";
 import { collectMachineChoices } from "../helpers.js";
 import { renderTeamsListPane, renderTeamEditorPane } from "./team_form.js";
-
-const SLUG_RE = /^[a-z0-9-]{1,32}$/;
 
 export function ensureMemberRoleInput(st, idx) {
   if (st.memberRoleInputs[idx]) return st.memberRoleInputs[idx];
@@ -178,11 +176,7 @@ export function saveTeam(view, cx) {
     async (_asyncCx, sleepOpts) => {
       const saved = await view.client.saveTeamPreset(payload, sleepOpts);
       if ((st.teamLoadSeq || 0) !== myLoadSeq) {
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
         return;
       }
       if (saved && saved.slug) {
@@ -191,11 +185,7 @@ export function saveTeam(view, cx) {
       st.teamStatus = saved?._mirrorWarning
         ? `Saved team preset on hub (local mirror warning: ${saved._mirrorWarning})`
         : "Saved & synced team preset";
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }
@@ -225,11 +215,7 @@ export function deleteTeam(view, cx, state) {
     async (_asyncCx, sleepOpts) => {
       await view.client.deleteTeamPreset(slugToDelete, sleepOpts);
       if ((st.teamLoadSeq || 0) !== myLoadSeq || st.teamIsNew || st.teamSlug !== slugToDelete) {
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
         return;
       }
       const snap = typeof view.client?.snapshot === "function" ? view.client.snapshot() : null;
@@ -244,11 +230,7 @@ export function deleteTeam(view, cx, state) {
         loadTeamIntoEditor(view, null, true, { preserveFeedback: true });
       }
       st.teamStatus = `Deleted team preset '${slugToDelete}' & synced`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }

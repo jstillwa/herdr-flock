@@ -15,15 +15,66 @@ param(
 $ErrorActionPreference = "Stop"
 
 $PluginDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$HerdrHome = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME ".config\herdr-app" }
-$DataDir = if ($env:HERDR_VOICE_HOME) { $env:HERDR_VOICE_HOME } else { Join-Path $HOME ".local\share\herdr-voice-agent" }
+$HerdrHome = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HOME (Join-Path ".config" "herdr-app") }
+$DataDir = if ($env:HERDR_VOICE_HOME) { $env:HERDR_VOICE_HOME } else { Join-Path $HOME (Join-Path ".local" (Join-Path "share" "herdr-voice-agent")) }
+
+function Assert-SafeVoiceHome {
+  param([string]$TargetPath)
+  if ([string]::IsNullOrWhiteSpace($TargetPath)) {
+    throw "Refusing to uninstall: HERDR_VOICE_HOME is empty."
+  }
+  if (-not (Test-Path -LiteralPath $TargetPath)) {
+    return $null
+  }
+  $item = Get-Item -LiteralPath $TargetPath -Force
+  if ($item.LinkType -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "Refusing to remove symlink or reparse point: $TargetPath"
+  }
+  if (-not $item.PSIsContainer) {
+    throw "Refusing to remove non-directory path: $TargetPath"
+  }
+  $resolved = [IO.Path]::GetFullPath($item.FullName).TrimEnd('\', '/')
+  $root = [IO.Path]::GetPathRoot($item.FullName).TrimEnd('\', '/')
+  if ([string]::IsNullOrEmpty($resolved) -or $resolved -eq $root) {
+    throw "Refusing to remove filesystem root: $($item.FullName)"
+  }
+  $sep = [IO.Path]::DirectorySeparatorChar
+  $cmp = if ($sep -eq '\') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+  foreach ($homeCand in @($HOME, $env:USERPROFILE)) {
+    if ([string]::IsNullOrWhiteSpace($homeCand)) { continue }
+    $homeFull = [IO.Path]::GetFullPath($homeCand).TrimEnd('\', '/')
+    if ($resolved.Equals($homeFull, $cmp) -or $homeFull.StartsWith("$resolved$sep", $cmp)) {
+      throw "Refusing to remove home directory or ancestor: $($item.FullName)"
+    }
+  }
+  $binDir = Join-Path $item.FullName "bin"
+  $marker = Join-Path $binDir "say.py"
+  if (-not (Test-Path -LiteralPath $binDir -PathType Container)) {
+    throw "Refusing to remove '$($item.FullName)': missing bin\say.py installation marker."
+  }
+  $binItem = Get-Item -LiteralPath $binDir -Force
+  if ($binItem.LinkType -or ($binItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "Refusing to remove '$($item.FullName)': bin directory is a symlink or reparse point."
+  }
+  if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+    throw "Refusing to remove '$($item.FullName)': missing bin\say.py installation marker."
+  }
+  $markerItem = Get-Item -LiteralPath $marker -Force
+  if ($markerItem.LinkType -or ($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "Refusing to remove '$($item.FullName)': bin\say.py is a symlink or reparse point."
+  }
+  return $item.FullName
+}
 
 if ($Uninstall) {
+  $safeDataDir = Assert-SafeVoiceHome -TargetPath $DataDir
   foreach ($mod in @("voice-agent", "voice-agent-agents", "voice-agent-voices")) {
-    $dst = Join-Path $HerdrHome "mods\$mod"
-    if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+    $dst = Join-Path (Join-Path $HerdrHome "mods") $mod
+    if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
   }
-  if (Test-Path $DataDir) { Remove-Item -Recurse -Force $DataDir }
+  if ($safeDataDir) {
+    Remove-Item -LiteralPath $safeDataDir -Recurse -Force
+  }
   Write-Host "Uninstalled herdr-voice-agent."
   exit 0
 }

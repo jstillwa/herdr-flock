@@ -27,111 +27,28 @@ from tests._hub_fixtures import (
     IdentityHcRunner,
     _asgi_client,
     _hub_hc_wrapper,
+    seed_legacy_v14_db,
 )
 from tests._hub_fixtures import _auth_headers as _auth
 
 
 def test_migration_v15_quarantines_mixed_legacy_rows_excludes_and_repairs_atomically(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db_path = tmp_path / "legacy_v14.db"
-
-    # Build a v14 DB containing mixed canonical, sentinel, and legacy rows.
-    with monkeypatch.context() as legacy:
-        legacy.setattr(migrations, "MIGRATIONS", [(v, fn) for v, fn in migrations.MIGRATIONS if v <= 14])
-        old_store = HubStore(db_path)
-        try:
-            _, r_canon = old_store.create_run_intent(
-                bead_id="bd-canon",
-                agent="coder",
-                machine="core:H",
-                terminal="core:H/t1",
-                lead_addr="human",
-            )
-            old_store.update_run(r_canon["id"], {"status": "running"})
-
-            _, r_legacy = old_store.create_run_intent(
-                bead_id="bd-legacy",
-                agent="coder",
-                machine="local",
-                terminal="local/t12",
-                lead_addr="t0",
-                is_temp=False,
-            )
-            old_store.update_run(r_legacy["id"], {"status": "running"})
-
-            _, r_conflict = old_store.create_run_intent(
-                bead_id="bd-conflict",
-                agent="coder",
-                machine="core:A",
-                terminal="core:B/t12",
-                lead_addr="core:H/t1",
-            )
-            old_store.update_run(r_conflict["id"], {"status": "running"})
-
-            m_canon = old_store.post_message(
-                from_addr="human",
-                to_addr="core:H/t1",
-                body="canon msg",
-                status="queued",
-            )
-            m_legacy = old_store.post_message(
-                from_addr="t0",
-                to_addr="t12",
-                body="legacy msg",
-                run_id=r_legacy["id"],
-                status="queued",
-            )
-            m_ambig = old_store.post_message(
-                from_addr="automation",
-                to_addr="box/t5",
-                body="ambig recipient",
-                status="queued",
-            )
-
-            q_legacy = old_store.create_question(
-                bead_id="bd-legacy",
-                question="Which branch?",
-                run_id=r_legacy["id"],
-                terminal="local/t12",
-                lead_addr="t0",
-            )
-
-            a_wildcard = old_store.create_automation(
-                name="wildcard",
-                agent="coder",
-                prompt="check",
-                machine="",
-                next_run_at="2020-01-01T00:00:00+00:00",
-            )
-            a_legacy = old_store.create_automation(
-                name="legacy-target",
-                agent="coder",
-                prompt="check",
-                machine="local",
-                next_run_at="2020-01-01T00:00:00+00:00",
-            )
-            ar_legacy = old_store.record_automation_run(
-                automation_id=a_legacy["id"],
-                status="succeeded",
-                terminal="local/t12",
-            )
-            w_legacy, _ = old_store.create_webhook(
-                slug="legacy-hook",
-                name="Legacy Hook",
-                agent="coder",
-                machine="box",
-            )
-            ev_legacy = old_store.create_webhook_event(
-                webhook_id=w_legacy["id"],
-                webhook_slug="legacy-hook",
-                webhook_name="Legacy Hook",
-                status="held",
-            )
-            old_store.update_webhook_event(ev_legacy["id"], {"terminal": "box/t9"})
-        finally:
-            old_store.close()
+    ids = seed_legacy_v14_db(db_path)
+    r_canon = {"id": ids["r_canon"]}
+    r_legacy = {"id": ids["r_legacy"]}
+    r_conflict = {"id": ids["r_conflict"]}
+    m_canon = {"id": ids["m_canon"]}
+    m_legacy = {"id": ids["m_legacy"]}
+    m_ambig = {"id": ids["m_ambig"]}
+    q_legacy = {"id": ids["q_legacy"]}
+    a_wildcard = {"id": ids["a_wildcard"]}
+    a_legacy = {"id": ids["a_legacy"]}
+    ar_legacy = {"id": ids["ar_legacy"]}
+    w_legacy = {"id": ids["w_legacy"]}
+    ev_legacy = {"id": ids["ev_legacy"]}
 
     # Reopen with latest v8 migration and strict hub.
     runner = IdentityHcRunner(

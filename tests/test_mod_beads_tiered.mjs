@@ -364,3 +364,40 @@ test("5. Legacy 400/422 fallback, ignored status=closed response validation, and
     globalThis.fetch = origFetch;
   }
 });
+
+test("6. deleteBead records confirmed delete so closed bead stays absent on next open-only refresh (C-193)", async () => {
+  resetHerdrTestEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    const client = makeClient();
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes("/snapshot")) return makeJsonResp({ revision: 1, agents: [] }, 200, { etag: 'W/"rev-1"' });
+      if (u.includes("/v0/beads/issues:delete") && init.method === "POST") {
+        return makeJsonResp({ deleted: true });
+      }
+      if (u.includes("status=closed")) {
+        return makeJsonResp({ items: [{ id: "c-del", status: "closed", title: "Gone" }], has_more: false });
+      }
+      if (u.includes("/v0/beads/issues?")) {
+        return makeJsonResp({ items: [{ id: "o-keep", status: "open", title: "Stay" }], has_more: false });
+      }
+      if (u.includes("/v0/beads/ready")) return makeJsonResp({ items: [{ id: "o-keep" }], has_more: false });
+      return makeJsonResp({ items: [] });
+    };
+
+    await client.refreshAll(true);
+    assert.equal(client._beadCache.closedById.has("c-del"), true);
+    assert.deepEqual(client.state.beads.map((b) => b.id).sort(), ["c-del", "o-keep"]);
+
+    await client.deleteBead("c-del");
+    assert.equal(client._beadCache.closedById.has("c-del"), false);
+    assert.deepEqual(client.state.beads.map((b) => b.id), ["o-keep"]);
+
+    // Subsequent open-only tiered refresh must NOT resurrect c-del from _beadCache.closedById.
+    await client.refreshAll(false);
+    assert.deepEqual(client.state.beads.map((b) => b.id), ["o-keep"]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from herdr_team.herdr import HcRunner, HerdrError, build_shell_command_argv, format_timeout_error, hc_exec
+from herdr_team.herdr import HcRunner, HerdrError, run_target_shell_command
 from herdr_team.hub_client import HubClient, HubError
 from herdr_team.identity import (
     IdentityContext,
@@ -262,43 +261,24 @@ def run_verification_command(
     else:
         work_cwd = os.getcwd()
 
-    argv = build_shell_command_argv(
-        clean_cmd,
-        on=hc_on,
-        paths=(
-            work_cwd,
-            str(target_run.get("worktree") or "").strip() if target_run else None,
-            str(target_run.get("repo") or "").strip() if target_run else None,
-        ),
-        runner=cmd_runner or hc_runner,
-    )
+    if hc_on is None and cmd_runner is None and work_cwd and not Path(work_cwd).is_dir():
+        return (
+            {"cmd": clean_cmd, "exit_code": 1},
+            f"Verification directory does not exist: {work_cwd}",
+        )
     try:
-        if hc_on is None:
-            if cmd_runner is not None:
-                proc = cmd_runner(argv, input_text=None, cwd=work_cwd)
-            else:
-                if work_cwd and not Path(work_cwd).is_dir():
-                    return (
-                        {"cmd": clean_cmd, "exit_code": 1},
-                        f"Verification directory does not exist: {work_cwd}",
-                    )
-                proc = subprocess.run(
-                    argv,
-                    cwd=work_cwd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_sec,
-                    check=False,
-                )
-        else:
-            proc = hc_exec(
-                argv,
-                on=hc_on,
-                cwd=work_cwd,
-                runner=cmd_runner or hc_runner,
-            )
+        proc, _argv = run_target_shell_command(
+            clean_cmd,
+            on=hc_on,
+            cwd=work_cwd,
+            paths=(
+                work_cwd,
+                str(target_run.get("worktree") or "").strip() if target_run else None,
+                str(target_run.get("repo") or "").strip() if target_run else None,
+            ),
+            runner=cmd_runner if hc_on is None else (cmd_runner or hc_runner),
+            timeout_sec=timeout_sec,
+        )
         rc = int(getattr(proc, "returncode", 1))
         if rc == 0:
             return {"cmd": clean_cmd, "exit_code": 0}, ""
@@ -309,8 +289,6 @@ def run_verification_command(
         if excerpt:
             detail = f"{detail}: {excerpt[:200]}"
         return {"cmd": clean_cmd, "exit_code": rc}, detail
-    except subprocess.TimeoutExpired as exc:
-        return {"cmd": clean_cmd, "exit_code": 124}, format_timeout_error(exc, cmd=argv, timeout=timeout_sec)
     except HerdrError as exc:
         rc = 124 if exc.kind == "timeout" else (int(exc.returncode) or 1)
         return {"cmd": clean_cmd, "exit_code": rc}, str(exc)
@@ -437,7 +415,8 @@ def persist_handoff_record(
                 run_id=run_id,
                 agent=agent,
                 project=project,
-                outcome=requested_outcome,
+                outcome=str(contract.get("outcome") or requested_outcome),
+                requested_outcome=requested_outcome,
                 artifacts=contract["artifacts"],
                 files=contract["files"],
                 verification=contract["verification"],

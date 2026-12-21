@@ -4,7 +4,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { checking, closeOverlay, notify, props, run, terminals } from "herdr";
 import { makeSleepOpts, runHc } from "../../client_transport.js";
-import { btn, bumpDataVersion } from "../ui.js";
+import { btn, bumpDataVersion, requestHubRefresh } from "../ui.js";
 import { partitionBulkTargets, removeSelectedAgents, truncateText } from "../helpers.js";
 import { overlayShell } from "./shell.js";
 import {
@@ -132,11 +132,7 @@ export function executeBulkExit(view, cx, targets) {
           .map((r) => `${r.name}: ${r.detail}`)
           .join("; ");
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        void view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     } catch (e) {
       ov.error = String(e?.message || e);
     } finally {

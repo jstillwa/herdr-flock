@@ -3,9 +3,8 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { checking, terminals } from "herdr";
-import { makeSleepOpts } from "../../client_transport.js";
 import { HARNESSES } from "../../constants.js";
-import { btn, bumpDataVersion, pill, checkboxRow, fieldLabel, textareaBox, setField } from "../ui.js";
+import { btn, bumpDataVersion, pill, checkboxRow, fieldLabel, textareaBox, setField, requestHubRefresh } from "../ui.js";
 import { findShepherdTerminal, summonShepherd, isShepherdBusy } from "../helpers.js";
 import { thinkingLevelsForHarness, bypassHintForHarness } from "../agent_editor.js";
 import { ensureHarnessModelsLoaded, renderModelDropdown, renderThinkingDropdown } from "../model_picker.js";
@@ -87,9 +86,7 @@ export function runSaveShepherd(view, evCx) {
       cfgSt.shepherdStatus = res.data?.hub_synced
         ? "Saved Shepherd settings and synced to team-hub."
         : "Saved Shepherd settings to ~/.config/herdr-team/config.toml.";
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(makeSleepOpts(asyncCx)).catch(() => null);
-      }
+      requestHubRefresh(view);
       bumpDataVersion();
     } catch (e) {
       cfgSt.shepherdError = String(e?.detail || e?.message || e);
@@ -110,8 +107,7 @@ function renderShepherdHeaderActions(view, t, shepherdTerm) {
       statusPill(
         t,
         shepherdTerm ? `Online (${shepherdTerm.address})` : "Offline",
-        Boolean(shepherdTerm),
-        !shepherdTerm,
+        shepherdTerm ? "ok" : "neutral",
       ),
     )
     .child(

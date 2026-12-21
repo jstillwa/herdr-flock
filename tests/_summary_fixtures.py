@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,27 @@ def _write_pi_jsonl(path: Path, entries: list[dict[str, Any]]) -> None:
     path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
 
 
+def _write_pi_map(
+    map_dir: Path,
+    name: str,
+    session_file: Path | str,
+    *,
+    pid: int,
+    hc_terminal_id: str | None = None,
+) -> Path:
+    map_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(map_dir, 0o700)
+    payload: dict[str, Any] = {"sessionFile": str(session_file), "pid": pid}
+    if hc_terminal_id is not None:
+        payload["hcTerminalId"] = hc_terminal_id
+    target = map_dir / name
+    target.write_text(json.dumps(payload), encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(target, 0o600)
+    return target
+
+
 def _setup_pi_llm_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -92,7 +114,6 @@ def _setup_pi_llm_env(
     monkeypatch.setenv("HOME", str(tmp_path))
     rt_dir = tmp_path / "rt"
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
-    (rt_dir / "herdr-pi").mkdir(parents=True)
 
     s1 = tmp_path / "pi1.jsonl"
     _write_pi_jsonl(
@@ -106,7 +127,7 @@ def _setup_pi_llm_env(
             },
         ],
     )
-    (rt_dir / "herdr-pi" / "hc-t1").write_text(str(s1), encoding="utf-8")
+    _write_pi_map(rt_dir / "herdr-pi", "hc-t1", s1, pid=101, hc_terminal_id="t1")
 
     hc = MockSummaryHcRunner(
         [

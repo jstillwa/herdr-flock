@@ -2,38 +2,11 @@
 
 import { exec } from "herdr";
 import { isMachineOffline } from "./preflight.js";
-import { isCanonicalMachine, machineDisplayLabel, routeForCanonicalMachine } from "./queue.js";
+import { machineDisplayLabel } from "./queue.js";
+import { isValidBranchName, resolveRunExecTarget } from "./git_refs.js";
 
 export * from "./git_diff.js";
-
-const DISALLOWED_BRANCH_REFS = new Set(["HEAD", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD"]);
-
-export function isValidBranchName(branch) {
-  const clean = String(branch || "").trim();
-  if (!clean || clean.startsWith("-") || DISALLOWED_BRANCH_REFS.has(clean)) return false;
-  if (clean.includes("..") || clean.includes("//") || clean.startsWith("/") || clean.endsWith("/")) return false;
-  if (clean.endsWith(".") || clean.endsWith(".lock")) return false;
-  if (/[\s~^:?*[\\\x00-\x1f\x7f]/.test(clean)) return false;
-  return true;
-}
-
-function resolveRunExecTarget(run, identityCtx = null) {
-  if (run?.identity_state === "unresolved") {
-    return { ok: false, on: null, error: "Run identity is unresolved; repair before running git operations." };
-  }
-  const mach = String(run?.machine || "").trim();
-  if (isCanonicalMachine(mach)) {
-    const route = routeForCanonicalMachine(mach, identityCtx);
-    if (!route.ok) {
-      return { ok: false, on: null, error: route.error || `Machine ${mach} is unreachable.` };
-    }
-    return { ok: true, on: route.on };
-  }
-  if (identityCtx && mach) {
-    return { ok: false, on: null, error: `Run machine '${mach}' is unresolved.` };
-  }
-  return { ok: true, on: !mach || mach === "local" ? null : mach };
-}
+export { isValidBranchName, resolveRunExecTarget };
 
 export async function formatUnmergedCleanMessage(view, run, data, cachedDiff = null) {
   let dirtyCount = data?.dirty_count ?? data?.dirty_files;

@@ -795,3 +795,144 @@ def test_reconciler_skips_cross_project_run_lead_addr(tmp_path: Path) -> None:
         assert msgs[0]["project"] == "eastofwest"
     finally:
         store.close()
+
+
+def test_flush_due_batches_unobserved_remote_lead_does_not_deadlock(tmp_path: Path) -> None:
+    """Regression test for C-035: unobserved remote Lead batch must not self-deadlock on db.lock."""
+    import threading
+
+    from herdr_team.hub._reconciler_bead_notices import _flush_due_batches
+    from herdr_team.terminals import TerminalIndex
+
+    store = HubStore(tmp_path / "c035_deadlock.db")
+    try:
+        t0 = datetime(2026, 12, 4, 7, 0, 0, tzinfo=UTC)
+        store.save_bead_watch_state(
+            initialized=True,
+            cursor_updated_at="2026-12-04T07:00:00Z",
+            last_polled_at="2026-12-04T07:00:00Z",
+            batch_appends=[
+                {
+                    "lead_addr": "remote-x/t9",
+                    "to_agent": "remote-lead",
+                    "bead_id": "herdr-r.1",
+                    "bead_title": "Remote lead batch",
+                    "project": "proj-r",
+                    "events": [
+                        {
+                            "kind": "comment",
+                            "comment_id": "c-r1",
+                            "author": "human",
+                            "text": "Remote check-in",
+                            "is_human": True,
+                        }
+                    ],
+                    "event_at": "2026-12-04T07:00:00Z",
+                }
+            ],
+            synced_at="2026-12-04T07:00:00Z",
+        )
+        # Snapshot omits remote-x/t9 so is_lead_target_live hits _has_only_terminal_lead_runs -> store.db.lock.
+        index = TerminalIndex.from_snapshot(_make_snapshot([]), hub_machine="dev-host-1")
+        result_box: dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                result_box["flushed"] = _flush_due_batches(
+                    store,
+                    now_dt=t0 + timedelta(seconds=120),
+                    batch_window_sec=60.0,
+                    index=index,
+                    all_active_runs=[],
+                )
+            except BaseException as exc:
+                result_box["error"] = exc
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        thread.join(timeout=3.0)
+        assert not thread.is_alive(), "flush_due_bead_notice_batches deadlocked on unobserved remote Lead"
+        assert "error" not in result_box, f"Unexpected error: {result_box.get('error')!r}"
+        flushed = result_box["flushed"]
+        assert len(flushed) == 1
+        assert flushed[0]["lead_addr"] == "remote-x/t9"
+        msgs = store.list_messages()
+        assert len(msgs) == 1
+        assert msgs[0]["to_addr"] == "remote-x/t9"
+        assert msgs[0]["bead_id"] == "herdr-r.1"
+    finally:
+        store.close()
+
+
+def test_flush_due_batches_preserves_concurrent_append_and_discards_dead_lead(tmp_path: Path) -> None:
+    store = HubStore(tmp_path / "c035_cas.db")
+    try:
+        t0 = datetime(2026, 12, 4, 8, 0, 0, tzinfo=UTC)
+        store.save_bead_watch_state(
+            initialized=True,
+            cursor_updated_at="2026-12-04T08:00:00Z",
+            last_polled_at="2026-12-04T08:00:00Z",
+            batch_appends=[
+                {
+                    "lead_addr": "dev-host-1/t5",
+                    "to_agent": "planner",
+                    "bead_id": "herdr-cas.1",
+                    "bead_title": "CAS check",
+                    "project": "proj-c",
+                    "events": [{"kind": "comment", "comment_id": "c1", "author": "human", "text": "first"}],
+                    "event_at": "2026-12-04T08:00:00Z",
+                }
+            ],
+            synced_at="2026-12-04T08:00:00Z",
+        )
+
+        # Simulate concurrent append with the same last_event_at while build_message runs outside db.tx().
+        def _append_then_build(batch: dict[str, Any]) -> dict[str, Any]:
+            store.save_bead_watch_state(
+                initialized=True,
+                cursor_updated_at="2026-12-04T08:00:00Z",
+                last_polled_at="2026-12-04T08:00:00Z",
+                batch_appends=[
+                    {
+                        "lead_addr": batch["lead_addr"],
+                        "to_agent": batch["to_agent"],
+                        "bead_id": batch["bead_id"],
+                        "bead_title": batch["bead_title"],
+                        "project": batch["project"],
+                        "events": [{"kind": "comment", "comment_id": "c2", "author": "human", "text": "second"}],
+                        "event_at": "2026-12-04T08:00:00Z",
+                    }
+                ],
+                synced_at="2026-12-04T08:00:05Z",
+            )
+            return {
+                "from_addr": "watchdog",
+                "to_addr": batch["lead_addr"],
+                "body": "stale partial notice",
+                "bead_id": batch["bead_id"],
+            }
+
+        flushed = store.flush_due_bead_notice_batches(
+            now_dt=t0 + timedelta(seconds=120),
+            batch_window_sec=60.0,
+            build_message=_append_then_build,
+        )
+        assert flushed == []
+        assert store.list_messages() == []
+        remaining = store.db.conn.execute("SELECT events_json FROM lead_bead_notice_batches").fetchall()
+        assert len(remaining) == 1
+        assert "c2" in str(remaining[0]["events_json"])
+
+        # Returning None for a dead lead discards the stale batch without bumping revision.
+        rev_before = store.revision
+        discarded = store.flush_due_bead_notice_batches(
+            now_dt=t0 + timedelta(seconds=120),
+            batch_window_sec=60.0,
+            build_message=lambda _batch: None,
+        )
+        assert discarded == []
+        assert store.list_messages() == []
+        assert store.revision == rev_before
+        assert store.db.conn.execute("SELECT COUNT(*) FROM lead_bead_notice_batches").fetchone()[0] == 0
+    finally:
+        store.close()

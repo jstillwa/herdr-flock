@@ -106,8 +106,54 @@ def sync_bd_snapshot_and_revision(
         ctx._bd_sync_meta["committed_gen"] = fetch_gen
     prev = ctx._last_bd_digest
     ctx._last_bd_digest = digest
-    if prev is not None and digest != prev:
+    served_without_bd = bool(ctx._bd_sync_meta.pop("served_without_bd", False))
+    if (prev is not None and digest != prev) or (
+        prev is None and (bool(beads) or bool(ready_ids) or served_without_bd)
+    ):
         ctx.store.bump_revision()
         ctx.notify_wave_event()
         return True
     return False
+
+
+def resolve_bd_snapshot_locked(
+    ctx: Any,
+    beads: list[dict[str, Any]],
+    ready_ids: set[str],
+    *,
+    bd_ok: bool,
+    fetch_gen: int,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Commit or fall back BD snapshot state under activity_lock and return effective data."""
+    if bd_ok:
+        ctx.sync_bd_snapshot_and_revision(beads, ready_ids, fetch_gen=fetch_gen)
+        if fetch_gen < int(ctx._bd_sync_meta.get("committed_gen", 0)):
+            cached_beads, cached_ready = ctx._last_bd_snapshot
+            return [dict(b) for b in cached_beads], set(cached_ready)
+    elif not ctx._has_bd_snapshot:
+        ctx._bd_sync_meta["served_without_bd"] = True
+    return beads, ready_ids
+
+
+def build_terminal_index_from_cache(ctx: Any) -> Any:
+    """Build a TerminalIndex from cached terminal snapshots, or None when unavailable."""
+    from herdr_team.terminals import TerminalIndex
+
+    if not ctx.has_terminal_snapshot:
+        return None
+    with ctx.activity_lock:
+        cached_terms = ctx.cached_terminals_locked()
+        covered = list(ctx._terminals_by_machine.keys())
+    id_ctx = ctx.identity_context
+    if id_ctx is not None:
+        machines = [{"id": m, "machine": m, "state": "connected"} for m in covered if m != ctx.hub_machine]
+        snap: dict[str, Any] = {
+            "observer_machine": ctx.hub_machine,
+            "local_machine": ctx.hub_machine,
+            "machines": machines,
+            "terminals": cached_terms,
+        }
+    else:
+        machines = [{"name": m, "state": "connected"} for m in covered if m not in (ctx.hub_machine, "local")]
+        snap = {"local_machine": ctx.hub_machine, "machines": machines, "terminals": cached_terms}
+    return TerminalIndex.from_snapshot(snap, hub_machine=ctx.hub_machine, identity_ctx=id_ctx)

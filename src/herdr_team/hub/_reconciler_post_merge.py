@@ -13,7 +13,9 @@ from herdr_team._post_merge_check import (
 from herdr_team._repo_knowledge_git import resolve_repo_main_branch
 from herdr_team._worktree_probe import normalize_worktree_path
 from herdr_team.ci_loop import infer_bead_id_from_branch
+from herdr_team.core.time import _parse_iso, _utc_iso
 from herdr_team.herdr import HcRunner
+from herdr_team.hub._bd_ops import get_issue_with_comments, list_issues_filtered
 from herdr_team.hub._reconciler_watchdog_helpers import (
     ReconcileTick,
     _prepare_human_watchdog_notice,
@@ -31,6 +33,7 @@ from herdr_team.terminals import TerminalIndex
 logger = logging.getLogger(__name__)
 
 DEFAULT_POST_MERGE_SCAN_INTERVAL_SEC = 600.0
+_POST_MERGE_SCAN_SETTING_KEY = "last_post_merge_scan_at"
 
 
 def _fetch_closed_issues_for_candidates(
@@ -45,23 +48,11 @@ def _fetch_closed_issues_for_candidates(
 
     closed_from_list: dict[str, dict[str, Any]] = {}
     used_list = False
-    list_issues = getattr(bd_client, "list_issues", None)
-    if callable(list_issues):
+    if callable(getattr(bd_client, "list_issues", None)):
         used_list = True
         try:
-            try:
-                items = list_issues(all_issues=True, status="closed", limit=500)
-            except TypeError:
-                try:
-                    items = list_issues(status="closed", limit=500)
-                except TypeError:
-                    try:
-                        items = list_issues(all_issues=True)
-                    except TypeError:
-                        items = list_issues()
+            items = list_issues_filtered(bd_client, all_issues=True, status="closed", limit=500)
             for item in items or ():
-                if not isinstance(item, dict):
-                    continue
                 bid = str(item.get("id") or "").strip()
                 if bid in candidate_bead_ids and str(item.get("status") or "").strip().lower() == "closed":
                     closed_from_list[bid] = item
@@ -74,14 +65,10 @@ def _fetch_closed_issues_for_candidates(
         return {}
 
     out: dict[str, dict[str, Any]] = {}
-    get_issue = getattr(bd_client, "get_issue", None)
-    if callable(get_issue):
+    if callable(getattr(bd_client, "get_issue", None)):
         for bid in sorted(target_ids):
             try:
-                try:
-                    issue = get_issue(bid, include_comments=True)
-                except TypeError:
-                    issue = get_issue(bid)
+                issue = get_issue_with_comments(bd_client, bid)
             except Exception as exc:
                 logger.debug("post-merge get_issue failed for %s: %s", bid, exc)
                 continue
@@ -138,33 +125,57 @@ def _build_post_merge_lead_notice(
                 "lead_addr": mq_lead,
             }
         else:
+
+            def _pick_lead_from_run(r: dict[str, Any], r_proj: str) -> dict[str, Any] | None:
+                if str(r.get("lead_addr") or "").strip():
+                    return {
+                        "id": "",
+                        "bead_id": bead_id,
+                        "agent": "watchdog",
+                        "project": project or r_proj,
+                        "machine": str(r.get("machine") or hub_machine),
+                        "terminal": "",
+                        "lead_addr": str(r["lead_addr"]),
+                    }
+                if str(r.get("agent") or "").strip() == "lead" and str(r.get("terminal") or "").strip():
+                    return {
+                        "id": "",
+                        "bead_id": bead_id,
+                        "agent": "watchdog",
+                        "project": project or r_proj,
+                        "machine": str(r.get("machine") or hub_machine),
+                        "terminal": "",
+                        "lead_addr": str(r["terminal"]),
+                    }
+                return None
+
+            # Pass 1: when project is set, strictly require matching project (preferring same repo).
+            # Pass 2: fall back to repo match only when project is unset or the candidate run has no project.
             for pool in (all_active_runs, recent_runs):
-                for r in pool:
-                    r_proj = str(r.get("project") or "").strip()
-                    r_repo = normalize_worktree_path(str(r.get("repo") or ""))
-                    if (project and r_proj == project) or (norm_repo and r_repo == norm_repo):
-                        if str(r.get("lead_addr") or "").strip():
-                            lead_run = {
-                                "id": "",
-                                "bead_id": bead_id,
-                                "agent": "watchdog",
-                                "project": project or r_proj,
-                                "machine": str(r.get("machine") or hub_machine),
-                                "terminal": "",
-                                "lead_addr": str(r["lead_addr"]),
-                            }
-                            break
-                        if str(r.get("agent") or "").strip() == "lead" and str(r.get("terminal") or "").strip():
-                            lead_run = {
-                                "id": "",
-                                "bead_id": bead_id,
-                                "agent": "watchdog",
-                                "project": project or r_proj,
-                                "machine": str(r.get("machine") or hub_machine),
-                                "terminal": "",
-                                "lead_addr": str(r["terminal"]),
-                            }
-                            break
+                if project:
+                    same_proj_repo: list[dict[str, Any]] = []
+                    same_proj_any: list[dict[str, Any]] = []
+                    untagged_same_repo: list[dict[str, Any]] = []
+                    for r in pool:
+                        r_proj = str(r.get("project") or "").strip()
+                        r_repo = normalize_worktree_path(str(r.get("repo") or ""))
+                        if r_proj == project:
+                            if norm_repo and r_repo == norm_repo:
+                                same_proj_repo.append(r)
+                            else:
+                                same_proj_any.append(r)
+                        elif not r_proj and norm_repo and r_repo == norm_repo:
+                            untagged_same_repo.append(r)
+                    ordered = [*same_proj_repo, *same_proj_any, *untagged_same_repo]
+                else:
+                    ordered = [
+                        r for r in pool if norm_repo and normalize_worktree_path(str(r.get("repo") or "")) == norm_repo
+                    ]
+                for r in ordered:
+                    cand_lead = _pick_lead_from_run(r, str(r.get("project") or "").strip())
+                    if cand_lead is not None:
+                        lead_run = cand_lead
+                        break
                 if lead_run is not None and str(lead_run.get("lead_addr") or "").strip():
                     break
 
@@ -344,14 +355,14 @@ def reconcile_closed_beads_post_merge(
     ):
         return []
 
-    last_scan_dt = getattr(tick.store, "_last_post_merge_scan_dt", None)
-    if (
-        post_merge_interval_sec > 0
-        and last_scan_dt is not None
-        and (tick.now_dt - last_scan_dt).total_seconds() < post_merge_interval_sec
-    ):
-        return []
-    tick.store._last_post_merge_scan_dt = tick.now_dt  # type: ignore[attr-defined]
+    raw_last_scan = tick.store.get_setting(_POST_MERGE_SCAN_SETTING_KEY)
+    if post_merge_interval_sec > 0 and raw_last_scan:
+        try:
+            if (tick.now_dt - _parse_iso(raw_last_scan)).total_seconds() < post_merge_interval_sec:
+                return []
+        except ValueError:
+            pass
+    tick.store.set_setting(_POST_MERGE_SCAN_SETTING_KEY, _utc_iso(tick.now_dt), bump_revision=False)
 
     indexes = _collect_repo_and_bead_indexes(
         tick.store,

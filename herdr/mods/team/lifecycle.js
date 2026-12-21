@@ -7,13 +7,20 @@ import { bindField, getBusySet, runBusyKey, runOptimistic } from "./views/ui.js"
 import {
   applyOptimisticBeadColumn,
   beadMatchesColumn,
+  bumpDataVersion,
   clearPendingOverlay,
   commitOverlayInState,
+  requestHubRefresh,
   spliceBeadIntoState,
   updateStateForBeadColumn,
 } from "./client_optimistic.js";
 import { createDropdownSearchState } from "./views/dropdown.js";
 import { withTimeout, makeSleepFn } from "./client_transport.js";
+import {
+  REFRESH_EVICT_GRACE_MS,
+  REFRESH_OVERALL_TIMEOUT_MS,
+  resolveRefreshOverallTimeoutMs,
+} from "./client_refresh.js";
 import {
   focusAgentInRoom,
   saveQuickSavedView,
@@ -170,8 +177,7 @@ export function ensureEventStream(view, cx, opts = {}) {
   return view.client.ensureEventStream(cx, {
     ...opts,
     onChange: (_res, streamCx) => {
-      const ver = (Number(shared(SHARED_KEYS.DATA_VERSION)) || 0) + 1;
-      setShared(SHARED_KEYS.DATA_VERSION, ver);
+      bumpDataVersion();
       if (typeof streamCx?.notify === "function") streamCx.notify();
     },
   });
@@ -185,12 +191,17 @@ export function triggerRefresh(view, cx, force = false, opts = {}) {
   }
   if (view.refreshing) {
     const ageMs = now - (view.refreshingStartedAt || 0);
-    if (!force && ageMs < 26000) return;
-    if (force && ageMs < 26000 && opts?.fromRender) return;
+    const activeTimeoutMs = Number(view.refreshingTimeoutMs) > 0
+      ? Number(view.refreshingTimeoutMs)
+      : (Number(view.client?.inFlightTimeoutMs) > 0 ? Number(view.client.inFlightTimeoutMs) : REFRESH_OVERALL_TIMEOUT_MS);
+    const evictAfterMs = activeTimeoutMs + REFRESH_EVICT_GRACE_MS;
+    if (!force && ageMs < evictAfterMs) return;
+    if (force && ageMs < evictAfterMs && opts?.fromRender) return;
   }
   const seq = ++view.refreshSeq;
   view.refreshing = true;
   view.refreshingStartedAt = now;
+  view.refreshingTimeoutMs = resolveRefreshOverallTimeoutMs(opts);
   if (force && !opts?.fromRender && typeof cx?.notify === "function") {
     cx.notify();
   }
@@ -214,8 +225,7 @@ export function triggerRefresh(view, cx, force = false, opts = {}) {
           if (view.client && Number.isFinite(epoch) && epoch > 0) {
             view.client._lastDataVersionEpoch = epoch;
           }
-          const ver = (Number(shared(SHARED_KEYS.DATA_VERSION)) || 0) + 1;
-          setShared(SHARED_KEYS.DATA_VERSION, ver);
+          bumpDataVersion();
         }
       }
       if (view.role === "sidebar") {
@@ -226,6 +236,7 @@ export function triggerRefresh(view, cx, force = false, opts = {}) {
     } finally {
       if (seq === view.refreshSeq) {
         view.refreshing = false;
+        view.refreshingTimeoutMs = 0;
       }
       asyncCx.notify();
     }
@@ -288,6 +299,10 @@ export function refreshDrawerData(view, cx, beadId, runRec, force, opts = {}) {
   });
 }
 
+function isDrawerOnBead(view, beadId) {
+  return Boolean(view && beadId && view.drawerTargetBeadId === beadId);
+}
+
 export function completeActiveBead(view, cx, beadId, outcome) {
   if (checking() || view.drawerBusy || !beadId) return;
   const busySet = getBusySet(view, "drawerBusyKeys");
@@ -329,7 +344,7 @@ export function completeActiveBead(view, cx, beadId, outcome) {
         const [{ spec, token }] = registered;
         const fresh = result?.fresh;
         if (fresh && fresh.id === beadId) {
-          if (view.drawerTargetBeadId === beadId) {
+          if (isDrawerOnBead(view, beadId)) {
             view.drawerBeadId = beadId;
             view.drawerBeadDetail = fresh;
           }
@@ -338,11 +353,7 @@ export function completeActiveBead(view, cx, beadId, outcome) {
           commitOverlayInState(view.client, spec, token);
         }
         clearPendingOverlay(view.client, spec.entityType, spec.entityId, token);
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh?.();
-        }
+        requestHubRefresh(view);
       },
       onRollback: () => {
         view.drawerBusyKeys?.delete(reviewKey);
@@ -370,26 +381,29 @@ export function completeActiveBead(view, cx, beadId, outcome) {
     async (_asyncCx, sleepOpts) => {
       const res = await view.client.runTeamCli(["complete", beadId, "--outcome", outcome, "--json"]);
       if (!res.ok) {
-        view.drawerError = res.error || "Failed to update bead";
+        if (isDrawerOnBead(view, beadId)) {
+          view.drawerError = res.error || "Failed to update bead";
+        }
         return;
       }
       if (outcome === "done" && res.data?.outcome && res.data.outcome !== "done") {
-        view.drawerError =
-          res.data?.verification_gate?.reason ||
-          `Passing verification required for done; ${beadId} landed in ${res.data.outcome}.`;
+        if (isDrawerOnBead(view, beadId)) {
+          view.drawerError =
+            res.data?.verification_gate?.reason ||
+            `Passing verification required for done; ${beadId} landed in ${res.data.outcome}.`;
+        }
       }
       const fresh = await view.client
         .getBeadDetail(beadId, sleepOpts)
-        .catch(() => view.drawerBeadDetail);
-      view.drawerBeadDetail = fresh;
+        .catch(() => (isDrawerOnBead(view, beadId) ? view.drawerBeadDetail : null));
+      if (isDrawerOnBead(view, beadId)) {
+        view.drawerBeadId = beadId;
+        view.drawerBeadDetail = fresh;
+      }
       if (fresh && fresh.id && typeof view.client?.spliceBead === "function") {
         view.client.spliceBead(fresh);
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh?.();
-      }
+      requestHubRefresh(view);
     },
   );
 }
@@ -480,11 +494,7 @@ export function cleanRunWorktree(view, cx, runId, forceYes) {
       }
       view.confirmForceClean = false;
       view.drawerDiff = null;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh?.();
-      }
+      requestHubRefresh(view);
     },
   );
 }

@@ -939,3 +939,47 @@ test("34. Agent Folders round-trip markdown/save, group into collapsible tree, f
   assert.equal(saveCalls[0].slug, "qa-two");
   assert.equal(saveCalls[0].payload.data.folder, "QA");
 });
+
+test("35. extra_args uses quote-preserving codec and stays verbatim on unrelated edits (C-199)", async () => {
+  const env = resetHerdrTestEnv();
+  const { formatArgvText, parseArgvText } = await import("../herdr/mods/team/views/agent_editor/form.js");
+
+  const tricky = ["--prompt", "hello world", "--path", "/my dir/a\"b", "--single", "it's ok", "--win", "C:\\tmp\\a", "--empty", ""];
+  const formatted = formatArgvText(tricky);
+  assert.deepEqual(parseArgvText(formatted), { ok: true, args: tricky });
+  assert.equal(parseArgvText('--flag "unclosed').ok, false);
+  assert.equal(parseArgvText("--flag trailing\\").ok, false);
+
+  const view = createView("room-drawer");
+  const ed = view.agentEd;
+  agentEdMod.loadAgentIntoEditor(
+    view,
+    {
+      slug: "quoted-agent",
+      display_name: "Quoted",
+      harness: "claude",
+      model: "sonnet",
+      role: "Worker",
+      extra_args: ["--prompt", "hello world", "--path", "/my dir/a\"b"],
+    },
+    false,
+  );
+  assert.equal(ed.extraArgsDirty, false);
+  ed.roleInput.set_value("Reviewer");
+  ed.roleInput._emit("change", {}, env.createCx());
+  assert.equal(ed.extraArgsDirty, false);
+  const checkUnrelated = agentEdMod.validateEditorFormData(ed);
+  assert.equal(checkUnrelated.ok, true);
+  assert.deepEqual(checkUnrelated.data.extra_args, ["--prompt", "hello world", "--path", "/my dir/a\"b"]);
+
+  ed.extraArgsInput.set_value('--msg "two words" --raw \'three words\'');
+  ed.extraArgsInput._emit("change", {}, env.createCx());
+  assert.equal(ed.extraArgsDirty, true);
+  const checkEdited = agentEdMod.validateEditorFormData(ed);
+  assert.equal(checkEdited.ok, true);
+  assert.deepEqual(checkEdited.data.extra_args, ["--msg", "two words", "--raw", "three words"]);
+
+  ed.extraArgsInput.set_value('--msg "unclosed');
+  ed.extraArgsInput._emit("change", {}, env.createCx());
+  assert.equal(agentEdMod.validateEditorFormData(ed).ok, false);
+});

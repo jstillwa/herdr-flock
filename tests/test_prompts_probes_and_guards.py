@@ -481,9 +481,14 @@ def test_transcript_lookup_by_pid_and_verified_metadata_rejects_unrelated_sessio
 
     map_dir = rt_dir / "herdr-pi"
     map_dir.mkdir(parents=True)
+    if os.name != "nt":
+        os.chmod(map_dir, 0o700)
     # Stale hc-t9 pointing to pi_b with old PID 1111; active PID 5555 points to pi_a
     (map_dir / "hc-t9").write_text(json.dumps({"sessionFile": str(pi_b), "pid": 1111}), encoding="utf-8")
     (map_dir / "5555").write_text(json.dumps({"sessionFile": str(pi_a), "pid": 5555}), encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(map_dir / "hc-t9", 0o600)
+        os.chmod(map_dir / "5555", 0o600)
 
     found_pi = find_pending_pi_ask_user_question(
         cwd,

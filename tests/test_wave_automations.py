@@ -330,10 +330,13 @@ def test_wave_spawns_ready_children_up_to_max_concurrent_runs_and_requeries_on_c
     spawned_cmds: list[list[str]] = []
     app: Any = None
 
+    def _parse_spawn_pos(args: list[str]) -> tuple[str, str]:
+        sep = args.index("--")
+        return args[sep + 1], args[sep + 2]
+
     def fake_team_cli(args: list[str]) -> dict[str, Any]:
         spawned_cmds.append(list(args))
-        agent_slug = args[1]
-        bead_id = args[args.index("--bead") + 1]
+        agent_slug, bead_id = _parse_spawn_pos(args)
         _, run_obj = app.state.store.create_run_intent(
             bead_id=bead_id,
             agent=agent_slug,
@@ -373,9 +376,9 @@ def test_wave_spawns_ready_children_up_to_max_concurrent_runs_and_requeries_on_c
         assert ar1["status"] == "succeeded"
         assert "spawned 2" in ar1["summary"]
         assert "ready_remaining 1" in ar1["summary"]
-        assert [c[c.index("--bead") + 1] for c in spawned_cmds] == ["epic-1.1", "epic-1.2"]
-        assert spawned_cmds[0][1] == "implementer"
-        assert spawned_cmds[1][1] == "reviewer"
+        assert [_parse_spawn_pos(c)[1] for c in spawned_cmds] == ["epic-1.1", "epic-1.2"]
+        assert _parse_spawn_pos(spawned_cmds[0])[0] == "implementer"
+        assert _parse_spawn_pos(spawned_cmds[1])[0] == "reviewer"
         assert "--on" in spawned_cmds[0]
         assert spawned_cmds[0][spawned_cmds[0].index("--on") + 1] == "local"
 
@@ -400,8 +403,8 @@ def test_wave_spawns_ready_children_up_to_max_concurrent_runs_and_requeries_on_c
         )
         assert len(results) == 1
         assert "spawned 1" in results[0]["summary"]
-        assert spawned_cmds[-1][spawned_cmds[-1].index("--bead") + 1] == "epic-1.3"
-        assert spawned_cmds[-1][1] == "coder"
+        assert _parse_spawn_pos(spawned_cmds[-1])[1] == "epic-1.3"
+        assert _parse_spawn_pos(spawned_cmds[-1])[0] == "coder"
 
         # Close epic-1.2 -> frees 1 slot -> spawns newly unblocked epic-1.4
         r2 = app.state.store.list_runs(bead_id="epic-1.2")[0]
@@ -418,8 +421,8 @@ def test_wave_spawns_ready_children_up_to_max_concurrent_runs_and_requeries_on_c
             wave_seen_state=app.state.ctx.wave_seen_state,
         )
         assert len(results2) == 1
-        assert spawned_cmds[-1][spawned_cmds[-1].index("--bead") + 1] == "epic-1.4"
-        assert all(c[c.index("--bead") + 1] != "other-99" for c in spawned_cmds)
+        assert _parse_spawn_pos(spawned_cmds[-1])[1] == "epic-1.4"
+        assert all(_parse_spawn_pos(c)[1] != "other-99" for c in spawned_cmds)
 
 
 def test_wave_opt_in_auto_merge_reports_ready_to_merge_and_refuses_wrong_target_branch(
@@ -448,8 +451,8 @@ def test_wave_opt_in_auto_merge_reports_ready_to_merge_and_refuses_wrong_target_
     app: Any = None
 
     def fake_team_cli(args: list[str]) -> dict[str, Any]:
-        agent_slug = args[1]
-        bead_id = args[args.index("--bead") + 1]
+        sep = args.index("--")
+        agent_slug, bead_id = args[sep + 1], args[sep + 2]
         _, run_obj = app.state.store.create_run_intent(
             bead_id=bead_id,
             agent=agent_slug,
@@ -555,8 +558,8 @@ def test_wave_gates_merges_on_verification_and_wakes_lifespan_loop_on_close(
     app: Any = None
 
     def fake_team_cli(args: list[str]) -> dict[str, Any]:
-        agent_slug = args[1]
-        bead_id = args[args.index("--bead") + 1]
+        sep = args.index("--")
+        agent_slug, bead_id = args[sep + 1], args[sep + 2]
         with spawn_lock:
             spawned_beads.append(bead_id)
         branch = "bead/epic-2.1--111111" if bead_id == "epic-2.1" else f"bead/{bead_id}--222222"

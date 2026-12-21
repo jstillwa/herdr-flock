@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -19,6 +20,38 @@ from herdr_team.shepherd_copilot import (
     run_memory_upkeep_pass,
     triage_run_or_bead,
 )
+
+logger = logging.getLogger("herdr_team.hub_server")
+
+
+async def _post_reject_bd_comment(ctx: HubContext, pid: str, proposal: Any) -> None:
+    if (
+        not isinstance(proposal, dict)
+        or proposal.get("kind") != "repo_knowledge"
+        or not proposal.get("bead_id")
+        or ctx.bd_client is None
+        or not callable(getattr(ctx.bd_client, "add_comment", None))
+    ):
+        return
+    p_path = str((proposal.get("payload") or {}).get("path") or "").strip()
+    comment = f"Rejected repo knowledge proposal {pid}" + (f" ({p_path})" if p_path else "") + "."
+    bead_id = str(proposal["bead_id"])
+    try:
+        await asyncio.to_thread(ctx.bd_client.add_comment, bead_id, comment)
+    except Exception as exc:
+        logger.warning(
+            "Failed to record copilot rejection comment on %s: %s",
+            bead_id,
+            exc,
+            extra={
+                "diag": {
+                    "event": "copilot_reject_bd_comment_error",
+                    "target": bead_id,
+                    "error": type(exc).__name__,
+                    "detail": str(exc),
+                }
+            },
+        )
 
 
 async def _handle_shepherd_triage(ctx: HubContext, request: Request) -> JSONResponse:
@@ -185,21 +218,7 @@ def build_router(ctx: HubContext) -> APIRouter:
                 status_code=409,
                 content={"detail": "proposal_not_pending", "proposal": proposal},
             )
-        if (
-            isinstance(proposal, dict)
-            and proposal.get("kind") == "repo_knowledge"
-            and proposal.get("bead_id")
-            and ctx.bd_client is not None
-            and callable(getattr(ctx.bd_client, "add_comment", None))
-        ):
-            try:
-                p_path = str((proposal.get("payload") or {}).get("path") or "").strip()
-                ctx.bd_client.add_comment(
-                    str(proposal["bead_id"]),
-                    f"Rejected repo knowledge proposal {pid}" + (f" ({p_path})" if p_path else "") + ".",
-                )
-            except Exception:
-                pass
+        await _post_reject_bd_comment(ctx, pid, proposal)
         return JSONResponse(status_code=200, content={"proposal": proposal})
 
     @router.post("/shepherd/triage")

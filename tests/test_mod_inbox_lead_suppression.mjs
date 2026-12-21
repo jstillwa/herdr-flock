@@ -736,7 +736,7 @@ test("90. Runless unassigned project reviews and lead-owned stage:failed beads s
     return { id, status: "closed" };
   };
   ibView.refreshBeadAfterMutation = async () => null;
-  ibView.refreshHubAfterMutation = async () => null;
+  ibView.requestHubRefresh = () => {};
 
   let tree = renderWithGuard(env, () => inboxMod.renderInbox(ibView, env.createCx(), env.theme, state));
   assert.equal(findById(tree, "inbox-needs-b-lead-failed"), null);

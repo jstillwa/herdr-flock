@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from herdr_team._herdr_space_adopt import verify_explicit_herdr_space
+from herdr_team._herdr_space_adopt import _space_error, verify_explicit_herdr_space
 from herdr_team._runtime_fingerprint import (
     strip_bypass_and_sandbox_args,
     strip_model_args,
@@ -66,7 +66,12 @@ from herdr_team.commands.spawn import _load_agent_with_hub_fallback
 from herdr_team.config import TeamConfig
 from herdr_team.herdr import HcRunner
 from herdr_team.hub_client import HubClient, HubError
-from herdr_team.identity import IdentityContext, discover_identity_context, resolve_observer_machine_route
+from herdr_team.identity import (
+    IdentityContext,
+    IdentityError,
+    discover_identity_context,
+    resolve_observer_machine_route,
+)
 from herdr_team.teams import (
     TeamMember,
     TeamPreset,
@@ -306,9 +311,16 @@ def _preflight_team_space(
         msg = f"--space needs a Lead, but team '{preset.slug}' launches no Lead in {eff_mode} mode"
         raise CliError(msg, payload={"error": "space_requires_lead", "detail": msg, "mode": eff_mode}, exit_code=2)
     profile = agents.get(lead_slug)
-    _lead_machine, lead_hc_on = resolve_observer_machine_route(
-        _resolve_machine_label(lead_on, profile, cfg), identity_ctx
-    )
+    raw_lead_machine = _resolve_machine_label(lead_on, profile, cfg)
+    try:
+        _lead_machine, lead_hc_on = resolve_observer_machine_route(raw_lead_machine, identity_ctx)
+    except IdentityError as exc:
+        clean_m = str(raw_lead_machine or "").strip()
+        raise _space_error(
+            f"Unknown machine '{clean_m}' for --space",
+            "unknown_space_machine",
+            machine=clean_m,
+        ) from exc
     return verify_explicit_herdr_space(
         raw_space_id=space, hc_on=lead_hc_on, identity_ctx=identity_ctx, hc_runner=hc_runner
     )

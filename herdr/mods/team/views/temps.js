@@ -12,6 +12,7 @@ import {
   offlineBanner,
   statusFeedbackBanner,
   panelHeader,
+  requestHubRefresh,
 } from "./ui.js";
 import {
   budgetToneColor,
@@ -47,8 +48,30 @@ export function initTempsState() {
     confirmForceClean: false,
     confirmForceCleanRunId: "",
     skippedDirtyCount: 0,
+    skippedDirtyRunIds: [],
     cleanAttempted: false,
   };
+}
+
+function extractSkippedUnmergedRunIds(data) {
+  const seen = new Set();
+  const out = [];
+  const pushId = (raw) => {
+    const id = String(raw || "").trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+  if (Array.isArray(data?.skipped_unmerged_ids)) {
+    for (const id of data.skipped_unmerged_ids) pushId(id);
+    return out;
+  }
+  if (Array.isArray(data?.skipped)) {
+    for (const entry of data.skipped) {
+      if (entry?.reason === "unmerged_work") pushId(entry.run_id || entry.id);
+    }
+  }
+  return out;
 }
 
 function runStatusColor(t, status) {
@@ -69,11 +92,7 @@ function runTempsAction(view, tp, evCx, busyKey, args, onSuccess, failLabel) {
       return;
     }
     onSuccess(res);
-    if (typeof view.refreshHubAfterMutation === "function") {
-      await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-    } else {
-      view.bumpRefresh();
-    }
+    requestHubRefresh(view);
   });
 }
 
@@ -98,12 +117,12 @@ function cleanTempRun(view, tp, evCx, run) {
         return;
       }
       tp.confirmForceCleanRunId = "";
-      tp.status = `Cleaned worktree for ${run.id}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
+      if (Array.isArray(tp.skippedDirtyRunIds) && tp.skippedDirtyRunIds.includes(run.id)) {
+        tp.skippedDirtyRunIds = tp.skippedDirtyRunIds.filter((id) => id !== run.id);
+        tp.skippedDirtyCount = tp.skippedDirtyRunIds.length;
       }
+      tp.status = `Cleaned worktree for ${run.id}`;
+      requestHubRefresh(view);
     } catch (e) {
       if (forceYes) tp.confirmForceCleanRunId = "";
       throw e;
@@ -425,8 +444,9 @@ function renderTempRunCard(
 }
 
 function renderTempsHeaderActions(view, t, state, tp, cleanableWtCount) {
-  const showForceClean = tp.skippedDirtyCount > 0 || (tp.cleanAttempted && cleanableWtCount > 0);
-  const forceCount = tp.skippedDirtyCount > 0 ? tp.skippedDirtyCount : cleanableWtCount;
+  const pinnedIds = Array.isArray(tp.skippedDirtyRunIds) ? tp.skippedDirtyRunIds : [];
+  const showForceClean = pinnedIds.length > 0;
+  const forceCount = pinnedIds.length;
   const cleanAllLoading = isBusyKey(tp, "clean-all");
   const forceCleanAllLoading = isBusyKey(tp, "force-clean-all");
   const cleanAllBusy = Boolean(tp.busy) || cleanAllLoading || forceCleanAllLoading;
@@ -452,9 +472,14 @@ function renderTempsHeaderActions(view, t, state, tp, cleanableWtCount) {
             const dirty = Number(c.skipped_unmerged) || 0;
             const live = Number(c.skipped_live) || 0;
             const failed = Number(c.failed) || 0;
-            tp.skippedDirtyCount = dirty;
+            const nextPinned = extractSkippedUnmergedRunIds(res.data);
+            tp.skippedDirtyRunIds = nextPinned;
+            tp.skippedDirtyCount = nextPinned.length;
             tp.cleanAttempted = true;
             tp.status = `Cleaned ${cleaned} worktree(s) (${dirty} dirty/unmerged, ${live} live, ${failed} failed)`;
+            if (dirty > 0 && nextPinned.length === 0) {
+              tp.error = "CLI did not return skipped run IDs; clean remaining worktrees individually or upgrade team CLI.";
+            }
           },
           "Clean finished failed",
         ),
@@ -476,8 +501,8 @@ function renderTempsHeaderActions(view, t, state, tp, cleanableWtCount) {
           py: 4,
           textSize: 11,
           tooltip: tp.confirmForceClean
-            ? "Confirm permanent deletion of dirty or unmerged non-live worktrees (--yes)"
-            : "Remove remaining dirty or unmerged non-live worktrees with --yes (click twice to confirm)",
+            ? `Confirm permanent deletion of the ${forceCount} previously skipped dirty/unmerged worktree(s) (--yes)`
+            : `Remove the ${forceCount} previously skipped dirty/unmerged worktree(s) with --yes (click twice to confirm)`,
           onClick: (_e, evCx) => {
             if (checking() || cleanAllBusy) return;
             if (!tp.confirmForceClean) {
@@ -486,23 +511,37 @@ function renderTempsHeaderActions(view, t, state, tp, cleanableWtCount) {
               evCx.notify();
               return;
             }
-            runTempsAction(
-              view,
-              tp,
-              evCx,
-              "force-clean-all",
-              ["clean", "--all", "--yes", "--json"],
-              (res) => {
-                const c = res.data?.counts || {};
-                const cleaned = Number(c.cleaned) || 0;
-                const live = Number(c.skipped_live) || 0;
-                const failed = Number(c.failed) || 0;
-                tp.skippedDirtyCount = 0;
-                tp.cleanAttempted = false;
-                tp.status = `Force cleaned ${cleaned} worktree(s) (${live} live, ${failed} failed)`;
-              },
-              "Force clean failed",
-            );
+            const targetIds = pinnedIds.slice();
+            if (targetIds.length === 0) return;
+            tp.confirmForceClean = false;
+            tp.confirmForceCleanRunId = "";
+            runBusyKey(evCx, tp, "force-clean-all", async (_asyncCx, sleepOpts) => {
+              let cleaned = 0;
+              let failed = 0;
+              const remaining = [];
+              const errors = [];
+              for (const runId of targetIds) {
+                try {
+                  const res = await view.client.runTeamCli(["clean", runId, "--yes", "--json"]);
+                  if (res?.ok) cleaned += 1;
+                  else {
+                    failed += 1;
+                    remaining.push(runId);
+                    if (res?.error) errors.push(`${runId}: ${res.error}`);
+                  }
+                } catch (err) {
+                  failed += 1;
+                  remaining.push(runId);
+                  errors.push(`${runId}: ${err?.message || err}`);
+                }
+              }
+              tp.skippedDirtyRunIds = remaining;
+              tp.skippedDirtyCount = remaining.length;
+              tp.cleanAttempted = remaining.length > 0;
+              tp.status = `Force cleaned ${cleaned} worktree(s) (${failed} failed)`;
+              if (errors.length > 0) tp.error = errors.join("; ");
+              requestHubRefresh(view);
+            });
           },
         },
       ),

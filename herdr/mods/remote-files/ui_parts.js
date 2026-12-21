@@ -17,9 +17,21 @@ export function actionBtn(t, id, label, opts = {}) {
     tooltip = "",
     onClick = null,
   } = opts;
-  const bg = primary ? t.solid : danger ? `${t.blocked}22` : active ? t.selected : t.raised;
-  const fg = primary ? t.solid_foreground : danger ? t.blocked : active ? t.foreground : t.foreground;
-  const border = primary ? t.solid : danger ? t.blocked : active ? t.accent : t.border;
+  let bg = t.raised;
+  let fg = t.foreground;
+  let border = t.border;
+  if (primary) {
+    bg = t.solid;
+    fg = t.solid_foreground;
+    border = t.solid;
+  } else if (danger) {
+    bg = `${t.blocked}22`;
+    fg = t.blocked;
+    border = t.blocked;
+  } else if (active) {
+    bg = t.selected;
+    border = t.accent;
+  }
 
   return h_flex()
     .id(String(id))

@@ -298,6 +298,7 @@ test("83. Handoff contract in snapshot, Room Drawer, Task Detail, Inbox, and App
   assert.match(collectText(handoffNode).join(" "), /Files: src\/a\.py, tests\/test_a\.py/);
   assert.match(collectText(handoffNode).join(" "), /Artifacts: sha:abc123/);
 
+  roomView.drawerTargetBeadId = "bd-h2";
   lifecycleMod.completeActiveBead(roomView, env.createCx(), "bd-h2", "done");
   await env.flushSpawns();
   assert.match(roomView.drawerError, /exit_code=2/);

@@ -254,7 +254,7 @@ export function scheduleSelectNewShell(view, cx, beforeAddrs, target = {}) {
         const folderOk = !targetFolder || normalizeFolderPath(s.cwd) === targetFolder;
         const machOk = !wantMachine || s.machine === wantMachine;
         return folderOk && machOk;
-      }) || addedAll[0];
+      });
       if (!match) return false;
       focusShellInRoom(match, timerCx, {
         identityContext: getIdentityContext(effState),

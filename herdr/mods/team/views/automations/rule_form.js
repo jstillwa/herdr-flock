@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { checking, terminals } from "herdr";
-import { pill, runBusyKey, toggleSwitch, fieldLabel, inputBox, textareaBox, setField } from "../ui.js";
+import { pill, runBusyKey, toggleSwitch, fieldLabel, inputBox, textareaBox, setField, requestHubRefresh } from "../ui.js";
 import { collectProjects } from "../helpers.js";
 import {
   collectAgentFolders,
@@ -131,20 +131,12 @@ export function saveRule(view, cx) {
         ? await view.client.createContextRule(payload, sleepOpts)
         : await view.client.updateContextRule(targetId, payload, sleepOpts);
       if ((st.loadSeq || 0) !== myLoadSeq) {
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
         return;
       }
       loadRuleIntoEditor(view, saved || payload, false, { preserveFeedback: true });
       st.status = `Saved context rule "${saved?.name || name}"`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }

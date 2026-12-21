@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
+import shlex
 import time
 from collections.abc import Sequence
 from typing import Any
 
 from herdr_team.commands._common import CliError
 from herdr_team.commands._move_preflight import PreparedMove, ResolvedTarget
-from herdr_team.herdr import HcRunner, HerdrError, hc_get, hc_label, hc_ls
+from herdr_team.herdr import HcRunner, HerdrError, hc_get, hc_label, hc_ls, is_windows_path
 from herdr_team.hub_client import HubClient, HubError
 from herdr_team.identity import IdentityContext, IdentityError, InvalidIdentityError
 from herdr_team.session_conv import safe_id
@@ -49,15 +50,18 @@ def wait_for_terminals_idle(
         for t in targets:
             try:
                 detail = hc_get(t.route_terminal, runner=hc_runner)
-            except HerdrError:
+            except HerdrError as exc:
+                busy.append({"terminal": t.canon_terminal, "status": "probe_error", "msg": str(exc)})
                 continue
-            if isinstance(detail, dict):
-                latest[t.canon_terminal] = detail
-                if not is_live_terminal(detail):
-                    continue
-                status, _, msg = extract_status(detail)
-                if status not in _READY_STATES:
-                    busy.append({"terminal": t.canon_terminal, "status": status, "msg": msg})
+            if not isinstance(detail, dict):
+                busy.append({"terminal": t.canon_terminal, "status": "probe_error", "msg": "invalid hc get response"})
+                continue
+            latest[t.canon_terminal] = detail
+            if not is_live_terminal(detail):
+                continue
+            status, _, msg = extract_status(detail)
+            if status not in _READY_STATES:
+                busy.append({"terminal": t.canon_terminal, "status": status, "msg": msg})
         if not busy:
             return latest
         now = time.monotonic()
@@ -82,6 +86,8 @@ def extract_member_session(
     *,
     force: bool,
     hc_runner: HcRunner | None,
+    claimed_paths: Sequence[str] | None = None,
+    cwd_shared: bool = False,
 ) -> dict[str, Any]:
     """Extract normalized canonical turns from source terminal via session_readers."""
     fg = detail.get("foreground") if isinstance(detail.get("foreground"), dict) else {}
@@ -112,6 +118,9 @@ def extract_member_session(
         "cwd": cwds[0] if cwds else "",
         "cwds": cwds,
         "final": True,
+        "claimed_paths": list(claimed_paths or ()),
+        "cwd_shared": bool(cwd_shared),
+        "allow_unverified": bool(force),
     }
     res = run_session_read(payload, on=target.src_hc_on, runner=hc_runner)
     if not res.get("ok"):
@@ -432,6 +441,7 @@ def retarget_member_delivery(
     old_aliases: Sequence[str],
     new_terminal: str,
     dest_machine: str,
+    to_run_id: str = "",
     project: str | None,
     hub_client: HubClient,
 ) -> dict[str, Any]:
@@ -444,12 +454,25 @@ def retarget_member_delivery(
             from_list,
             new_terminal,
             to_machine=dest_machine,
+            to_run_id=to_run_id,
             project=project or None,
         )
     except HubError as exc:
         if exc.status_code == 404:
             return {"messages": 0, "questions": 0, "unsupported": True}
         raise
+
+
+def _quote_recovery_cmd(cmd_parts: Sequence[str], *, is_windows: bool) -> str:
+    if is_windows:
+        quoted: list[str] = []
+        for part in cmd_parts:
+            if not part or any(ch.isspace() or ch in "'\"`$&|;<>{}()[]" for ch in part):
+                quoted.append("'" + part.replace("'", "''") + "'")
+            else:
+                quoted.append(part)
+        return " ".join(quoted)
+    return shlex.join(cmd_parts)
 
 
 def build_move_recovery_error(
@@ -482,7 +505,7 @@ def build_move_recovery_error(
     cmd_parts.extend(["--override-harness", prep.target_harness, "--override-model", prep.target_model])
     if context_path:
         cmd_parts.extend(["--task", f"Continue from migrated session context file: {context_path}"])
-    recovery_cmd = " ".join(cmd_parts)
+    recovery_cmd = _quote_recovery_cmd(cmd_parts, is_windows=is_windows_path(prep.dest_repo))
 
     if context_path:
         artifact_desc = f"context_path={context_path}"

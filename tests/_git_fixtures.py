@@ -3,10 +3,31 @@
 from __future__ import annotations
 
 import atexit
+import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
+
+_GIT_ENV_STRIP_KEYS: frozenset[str] = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    }
+)
+
+
+def sanitized_git_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of `base` (default `os.environ`) without inherited repo-targeting `GIT_*` vars."""
+    src = os.environ if base is None else base
+    return {k: v for k, v in src.items() if k not in _GIT_ENV_STRIP_KEYS}
+
 
 _DEFAULT_FILES: tuple[tuple[str, str], ...] = (("README.md", "initial\n"),)
 
@@ -45,23 +66,26 @@ def get_or_create_git_template(files: dict[str, str] | None = None) -> tuple[Pat
         shutil.rmtree(tpl_dir)
     tpl_dir.mkdir(parents=True, exist_ok=True)
 
-    subprocess.run(["git", "init", "-b", "main"], cwd=tpl_dir, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tpl_dir, check=True)
-    subprocess.run(["git", "config", "user.name", "Test User"], cwd=tpl_dir, check=True)
+    git_env = sanitized_git_env()
+    subprocess.run(["git", "init", "-b", "main"], cwd=tpl_dir, env=git_env, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tpl_dir, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=tpl_dir, env=git_env, check=True)
     for rel_path, content in key:
         target = tpl_dir / rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-    subprocess.run(["git", "add", "-A"], cwd=tpl_dir, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=tpl_dir, env=git_env, check=True)
     subprocess.run(
         ["git", "commit", "-m", "initial commit"],
         cwd=tpl_dir,
+        env=git_env,
         check=True,
         capture_output=True,
     )
     rev = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=tpl_dir,
+        env=git_env,
         check=True,
         capture_output=True,
         text=True,

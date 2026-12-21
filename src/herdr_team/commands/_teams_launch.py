@@ -417,6 +417,61 @@ def _existing_fanout_slot_run(
     return run_obj
 
 
+def _spawn_adhoc_fanout_member(
+    spawn: Callable[..., dict[str, Any]],
+    member: Any,
+    *,
+    member_is_lead: bool,
+    idx: int,
+    on: str | None,
+    lead_on: str | None,
+    preset: TeamPreset,
+    member_task: str | None,
+    roster_prompt: str,
+    title: str | None,
+) -> dict[str, Any]:
+    return spawn(
+        agent=member.agent,
+        bead_id=None,
+        on=lead_on if member_is_lead else (on or member.machine or preset.default_machine),
+        task_extra=member_task,
+        extra_sections=[roster_prompt],
+        is_lead=member_is_lead,
+        adopt_space=member_is_lead,
+        title=title if (member_is_lead and idx == 0) else None,
+    )
+
+
+def _fail_fanout_slot(
+    exc: Exception,
+    *,
+    hub_client: HubClient,
+    batch: dict[str, Any],
+    batch_members: list[dict[str, Any]],
+    slot: dict[str, Any],
+    team_slug: str,
+    agent: str,
+    runs: list[dict[str, Any]],
+    parent_bead: str | None = None,
+    child_bead_id: str = "",
+) -> None:
+    slot["status"] = "failed"
+    slot["error"] = str(exc)
+    persist_batch(hub_client, batch, status="failed", last_error=str(exc), members=batch_members)
+    failed_member: dict[str, Any] = {"slot": slot["slot"], "agent": agent, "error": str(exc)}
+    if child_bead_id:
+        failed_member["child_bead_id"] = child_bead_id
+    raise_partial_launch_error(
+        exc,
+        batch=batch,
+        team_slug=team_slug,
+        mode="fanout",
+        parent_bead=parent_bead,
+        runs=runs,
+        failed_member=failed_member,
+    )
+
+
 def launch_fanout(
     *,
     preset: TeamPreset,
@@ -472,24 +527,17 @@ def launch_fanout(
                             child_id = ""
                             slot["child_bead_id"] = ""
                         else:
-                            slot["status"] = "failed"
-                            slot["error"] = str(exc)
-                            persist_batch(
-                                hub_client, batch, status="failed", last_error=str(exc), members=batch_members
-                            )
-                            raise_partial_launch_error(
+                            _fail_fanout_slot(
                                 exc,
+                                hub_client=hub_client,
                                 batch=batch,
+                                batch_members=batch_members,
+                                slot=slot,
                                 team_slug=preset.slug,
-                                mode="fanout",
-                                parent_bead=clean_bead_id,
+                                agent=member.agent,
                                 runs=spawned_runs,
-                                failed_member={
-                                    "slot": slot["slot"],
-                                    "agent": member.agent,
-                                    "child_bead_id": child_id,
-                                    "error": str(exc),
-                                },
+                                parent_bead=clean_bead_id,
+                                child_bead_id=child_id,
                             )
 
                 if not child_id:
@@ -504,17 +552,16 @@ def launch_fanout(
                             labels=child_labels,
                         )
                     except _LAUNCH_STEP_ERRORS as exc:
-                        slot["status"] = "failed"
-                        slot["error"] = str(exc)
-                        persist_batch(hub_client, batch, status="failed", last_error=str(exc), members=batch_members)
-                        raise_partial_launch_error(
+                        _fail_fanout_slot(
                             exc,
+                            hub_client=hub_client,
                             batch=batch,
+                            batch_members=batch_members,
+                            slot=slot,
                             team_slug=preset.slug,
-                            mode="fanout",
-                            parent_bead=clean_bead_id,
+                            agent=member.agent,
                             runs=spawned_runs,
-                            failed_member={"slot": slot["slot"], "agent": member.agent, "error": str(exc)},
+                            parent_bead=clean_bead_id,
                         )
                     child_id = str(child["id"])
                     slot["child_bead_id"] = child_id
@@ -531,22 +578,17 @@ def launch_fanout(
                         task_extra="\n\n".join(task_parts) if task_parts else None,
                     )
                 except _LAUNCH_STEP_ERRORS as exc:
-                    slot["status"] = "failed"
-                    slot["error"] = str(exc)
-                    persist_batch(hub_client, batch, status="failed", last_error=str(exc), members=batch_members)
-                    raise_partial_launch_error(
+                    _fail_fanout_slot(
                         exc,
+                        hub_client=hub_client,
                         batch=batch,
+                        batch_members=batch_members,
+                        slot=slot,
                         team_slug=preset.slug,
-                        mode="fanout",
-                        parent_bead=clean_bead_id,
+                        agent=member.agent,
                         runs=spawned_runs,
-                        failed_member={
-                            "slot": slot["slot"],
-                            "agent": member.agent,
-                            "child_bead_id": child_id,
-                            "error": str(exc),
-                        },
+                        parent_bead=clean_bead_id,
+                        child_bead_id=child_id,
                     )
                 slot["run_id"] = str((res.get("run") or {}).get("id") or "")
                 slot["terminal"] = str(res.get("terminal") or "")
@@ -586,26 +628,28 @@ def launch_fanout(
                 )
                 continue
             try:
-                res = spawn(
-                    agent=member.agent,
-                    bead_id=None,
-                    on=lead_on if member_is_lead else (on or member.machine or preset.default_machine),
-                    task_extra=member_task,
-                    extra_sections=[roster_prompt],
-                    is_lead=member_is_lead,
-                    title=title if (member_is_lead and idx == 0) else None,
+                res = _spawn_adhoc_fanout_member(
+                    spawn,
+                    member,
+                    member_is_lead=member_is_lead,
+                    idx=idx,
+                    on=on,
+                    lead_on=lead_on,
+                    preset=preset,
+                    member_task=member_task,
+                    roster_prompt=roster_prompt,
+                    title=title,
                 )
             except _LAUNCH_STEP_ERRORS as exc:
-                slot["status"] = "failed"
-                slot["error"] = str(exc)
-                persist_batch(hub_client, batch, status="failed", last_error=str(exc), members=batch_members)
-                raise_partial_launch_error(
+                _fail_fanout_slot(
                     exc,
+                    hub_client=hub_client,
                     batch=batch,
+                    batch_members=batch_members,
+                    slot=slot,
                     team_slug=preset.slug,
-                    mode="fanout",
+                    agent=member.agent,
                     runs=spawned_runs,
-                    failed_member={"slot": slot["slot"], "agent": member.agent, "error": str(exc)},
                 )
             slot["run_id"] = str((res.get("run") or {}).get("id") or "")
             slot["terminal"] = str(res.get("terminal") or "")

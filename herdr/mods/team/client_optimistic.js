@@ -3,18 +3,16 @@
 import { checking, shared, setShared, notify, terminals } from "herdr";
 import { recordDiagEvent } from "./diag_log.js";
 import { recordConfirmedBeadWrite } from "./client_beads.js";
-import { SHARED_KEYS } from "./constants.js";
+import {
+  ALL_STAGE_LABELS_SET,
+  NEEDS_HUMAN_LABELS,
+  REVIEW_LABELS,
+  SHARED_KEYS,
+  STAGE_NEEDS_HUMAN,
+  STAGE_REVIEW,
+} from "./constants.js";
 import { makeSleepOpts } from "./client_transport.js";
 import { normalizeTerminalAddress } from "./views/helpers/identity.js";
-
-const STAGE_LABELS = new Set([
-  "stage:review",
-  "stage:needs-human",
-  "stage:failed",
-  "review",
-  "needs-human",
-  "failed",
-]);
 
 export const OPTIMISTIC_BUCKETS = {
   bead: { stateKey: "beads", idOf: (b) => b?.id },
@@ -90,6 +88,15 @@ export function bumpDataVersion() {
   if (checking()) return;
   const ver = (Number(shared(SHARED_KEYS.DATA_VERSION)) || 0) + 1;
   setShared(SHARED_KEYS.DATA_VERSION, ver);
+}
+
+export function requestHubRefresh(view) {
+  if (checking() || !view) return;
+  if (typeof view.requestHubRefresh === "function") {
+    view.requestHubRefresh();
+  } else if (typeof view.bumpRefresh === "function") {
+    view.bumpRefresh({ hubOnly: true });
+  }
 }
 
 export function ensureOptimisticStore(client) {
@@ -364,13 +371,13 @@ export function removeBeadLabel(labels, label) {
 export function stripBeadStageLabels(labels, keep = null) {
   return (Array.isArray(labels) ? labels : []).filter((l) => {
     if (l === keep) return true;
-    return !STAGE_LABELS.has(l) && !String(l || "").startsWith("stage:");
+    return !ALL_STAGE_LABELS_SET.has(l) && !String(l || "").startsWith("stage:");
   });
 }
 
 export function hasAnyStageLabel(labels) {
   return (Array.isArray(labels) ? labels : []).some(
-    (l) => STAGE_LABELS.has(l) || String(l || "").startsWith("stage:"),
+    (l) => ALL_STAGE_LABELS_SET.has(l) || String(l || "").startsWith("stage:"),
   );
 }
 
@@ -390,14 +397,14 @@ export function applyOptimisticBeadColumn(bead, targetCol) {
     return {
       ...bead,
       status: "in_progress",
-      labels: addBeadLabel(stripBeadStageLabels(labels, "stage:review"), "stage:review"),
+      labels: addBeadLabel(stripBeadStageLabels(labels, STAGE_REVIEW), STAGE_REVIEW),
     };
   }
   if (targetCol === "Needs You") {
     return {
       ...bead,
       status: bead.status === "closed" ? "open" : bead.status,
-      labels: addBeadLabel(stripBeadStageLabels(labels, "stage:needs-human"), "stage:needs-human"),
+      labels: addBeadLabel(stripBeadStageLabels(labels, STAGE_NEEDS_HUMAN), STAGE_NEEDS_HUMAN),
     };
   }
   return bead;
@@ -410,10 +417,10 @@ export function beadMatchesColumn(bead, targetCol) {
   if (targetCol === "Ready") return bead.status === "open" && !hasAnyStageLabel(labels);
   if (targetCol === "In Progress") return bead.status === "in_progress" && !hasAnyStageLabel(labels);
   if (targetCol === "Awaiting merge" || targetCol === "Review") {
-    return bead.status === "in_progress" && (labels.includes("stage:review") || labels.includes("review"));
+    return bead.status === "in_progress" && labels.some((l) => REVIEW_LABELS.has(l));
   }
   if (targetCol === "Needs You") {
-    return bead.status !== "closed" && (labels.includes("stage:needs-human") || labels.includes("needs-human"));
+    return bead.status !== "closed" && labels.some((l) => NEEDS_HUMAN_LABELS.has(l));
   }
   return false;
 }

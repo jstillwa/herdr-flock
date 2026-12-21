@@ -1,13 +1,10 @@
-"""Hub server (`team-hub`) upgrade probe, atomic systemd swap, and rollback."""
+"""Hub server (`team-hub`) upgrade probe, unified systemd swap, and rollback."""
 
 from __future__ import annotations
 
 import json
-import os
 import re
-import shlex
 import shutil
-import sqlite3
 import subprocess
 import sys
 import time
@@ -19,13 +16,17 @@ from urllib.parse import urlparse
 
 from herdr_team._config_upgrade import validate_github_repo_slug
 from herdr_team._upgrade_client import (
-    _prune_prev_dirs,
     build_github_archive_url,
     download_and_extract_source,
     effective_user_home,
     validate_git_ref,
 )
-from herdr_team._upgrade_server_scripts import REMOTE_DETECT_SCRIPT, REMOTE_SWAP_SCRIPT
+from herdr_team._upgrade_server_scripts import (
+    REMOTE_DETECT_SCRIPT,
+    REMOTE_SWAP_SCRIPT,
+    load_detect_namespace,
+    load_swap_namespace,
+)
 from herdr_team.config import TeamConfig
 from herdr_team.herdr import HcRunner, HerdrError, hc_exec_python_script, hc_machine_ls, hc_server_status
 from herdr_team.hub_client import HubClient
@@ -39,7 +40,6 @@ _UNIT_NAME_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,127}
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1", ""})
 _REMOTE_UPGRADE_TIMEOUT_SEC = 240.0
 _MAX_PREV_TREES = 3
-_MAX_DB_BACKUPS = 5
 
 
 def validate_systemd_unit(unit_name: str) -> str:
@@ -65,98 +65,6 @@ def _manual_upgrade_steps(machine: str, repo: str, target_ref: str = "") -> list
     ]
 
 
-def _backup_sqlite_db(db_path: Path, stamp: str) -> Path | None:
-    if not db_path.is_file():
-        return None
-    backup_path = db_path.parent / f"{db_path.name}.bak-{stamp}"
-    if os.name == "posix":
-        # Create with 0600 before sqlite3 opens the file so backups are never world-readable.
-        fd = os.open(str(backup_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-    src_conn: sqlite3.Connection | None = None
-    dst_conn: sqlite3.Connection | None = None
-    try:
-        src_conn = sqlite3.connect(str(db_path))
-        dst_conn = sqlite3.connect(str(backup_path))
-        src_conn.backup(dst_conn)
-    except Exception:
-        if dst_conn is not None:
-            dst_conn.close()
-        if src_conn is not None:
-            src_conn.close()
-        backup_path.unlink(missing_ok=True)
-        raise
-    else:
-        dst_conn.close()
-        src_conn.close()
-    if os.name == "posix":
-        os.chmod(backup_path, 0o600)
-    baks = sorted(
-        (p for p in db_path.parent.iterdir() if p.is_file() and p.name.startswith(f"{db_path.name}.bak-")),
-        key=lambda p: p.name,
-        reverse=True,
-    )
-    for stale in baks[_MAX_DB_BACKUPS:]:
-        stale.unlink(missing_ok=True)
-    return backup_path
-
-
-def _unique_sibling(parent: Path, base_name: str, suffix: str) -> Path:
-    candidate = parent / f"{base_name}.{suffix}"
-    counter = 1
-    while candidate.exists():
-        candidate = parent / f"{base_name}.{suffix}-{counter:03d}"
-        counter += 1
-    return candidate
-
-
-def _run_step(
-    runner: CmdRunner,
-    argv: list[str],
-    *,
-    timeout: int = 30,
-    env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    kwargs: dict[str, Any] = {"capture_output": True, "text": True, "check": False, "timeout": timeout}
-    if env is not None:
-        kwargs["env"] = env
-    return runner(argv, **kwargs)
-
-
-def _rollback_systemd_swap(
-    *,
-    live: Path,
-    prev_dir: Path,
-    moved_live: bool,
-    stamp: str,
-    unit_name: str,
-    mode: str,
-    error_code: str,
-    backup_path: Path | None,
-    runner: CmdRunner,
-    steps: list[dict[str, Any]],
-) -> dict[str, Any]:
-    failed_dir = _unique_sibling(live.parent, live.name, f"failed-{stamp}")
-    if live.exists():
-        os.rename(live, failed_dir)
-    if moved_live and prev_dir.exists():
-        os.rename(prev_dir, live)
-        if mode == "systemd_uv":
-            _run_step(runner, ["uv", "tool", "install", "--force", str(live)], timeout=120)
-    rb_proc = _run_step(runner, ["systemctl", "--user", "restart", "--", unit_name])
-    journal_proc = _run_step(runner, ["journalctl", "--user", "-u", unit_name, "-n", "30", "--no-pager"], timeout=15)
-    steps.append({"name": "rollback", "ok": rb_proc.returncode == 0, "restored": str(prev_dir)})
-    return {
-        "ok": False,
-        "error": error_code,
-        "rolled_back": True,
-        "rollback": {"ok": rb_proc.returncode == 0, "restored": str(prev_dir)},
-        "backup_db": str(backup_path) if backup_path else "",
-        "journal": (journal_proc.stdout or journal_proc.stderr or "").strip(),
-        "steps": steps,
-    }
-
-
 def execute_systemd_hub_swap(
     live_dir: Path | str,
     staged_dir: Path | str,
@@ -168,198 +76,50 @@ def execute_systemd_hub_swap(
     cmd_runner: CmdRunner | None = None,
     health_check: HealthCheckFn | None = None,
     max_prev: int = _MAX_PREV_TREES,
+    hub_url: str = "http://127.0.0.1:8421",
+    exec_host: str = "",
+    exec_port: str = "",
+    token_file: str = "",
+    git_sha: str = "",
+    healthz_timeout_sec: float = 30.0,
+    copy_fn: Callable[[str, str], Any] | None = None,
+    _lock_held: bool = False,
 ) -> dict[str, Any]:
-    """Run cold-import validation, SQLite backup, atomic directory swap, restart, and auto-rollback."""
+    """Run the unified transactional hub swap engine on a local systemd unit."""
     clean_unit = validate_systemd_unit(unit_name)
-    live, staged, db, py_exe = Path(live_dir), Path(staged_dir), Path(db_path), Path(venv_python)
-    runner: CmdRunner = cmd_runner or subprocess.run
-    steps: list[dict[str, Any]] = []
-
-    cold_env = {**os.environ, "PYTHONPATH": str(staged / "src")}
-    imp_proc = _run_step(runner, [str(py_exe), "-c", "import herdr_team.hub_server, herdr_team.cli"], env=cold_env)
-    steps.append({"name": "cold_import", "ok": imp_proc.returncode == 0})
-    if imp_proc.returncode != 0:
-        return {
-            "ok": False,
-            "error": "cold_import_failed",
-            "detail": (imp_proc.stderr or imp_proc.stdout).strip(),
-            "rolled_back": False,
-            "steps": steps,
-        }
-
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
-    backup_path = _backup_sqlite_db(db, stamp)
-    steps.append({"name": "backup_db", "ok": True, "path": str(backup_path) if backup_path else ""})
-
-    prev_dir = _unique_sibling(live.parent, live.name, f"prev-{stamp}")
-    moved_live = False
-    try:
-        if live.exists():
-            os.rename(live, prev_dir)
-            moved_live = True
-        os.rename(staged, live)
-    except OSError as exc:
-        if moved_live and prev_dir.exists() and not live.exists():
-            os.rename(prev_dir, live)
-        return {
-            "ok": False,
-            "error": "swap_failed",
-            "detail": str(exc),
-            "rolled_back": moved_live,
-            "backup_db": str(backup_path) if backup_path else "",
-            "steps": steps,
-        }
-    steps.append({"name": "atomic_swap", "ok": True, "prev_dir": str(prev_dir) if moved_live else ""})
-
-    if mode == "systemd_uv":
-        uv_proc = _run_step(runner, ["uv", "tool", "install", "--force", str(live)], timeout=120)
-        steps.append({"name": "install_uv_tool", "ok": uv_proc.returncode == 0})
-        if uv_proc.returncode != 0:
-            return _rollback_systemd_swap(
-                live=live,
-                prev_dir=prev_dir,
-                moved_live=moved_live,
-                stamp=stamp,
-                unit_name=clean_unit,
-                mode=mode,
-                error_code="uv_install_failed",
-                backup_path=backup_path,
-                runner=runner,
-                steps=steps,
-            )
-
-    restart_ok = _run_step(runner, ["systemctl", "--user", "restart", "--", clean_unit]).returncode == 0
-    steps.append({"name": "restart_unit", "ok": restart_ok})
-
-    healthy = False
-    if restart_ok:
-        try:
-            healthy = bool(health_check()) if health_check is not None else True
-        except Exception:
-            healthy = False
-    steps.append({"name": "healthz", "ok": healthy})
-
-    if not healthy:
-        return _rollback_systemd_swap(
-            live=live,
-            prev_dir=prev_dir,
-            moved_live=moved_live,
-            stamp=stamp,
-            unit_name=clean_unit,
-            mode=mode,
-            error_code="healthz_failed" if restart_ok else "restart_failed",
-            backup_path=backup_path,
-            runner=runner,
-            steps=steps,
-        )
-
-    _prune_prev_dirs(live.parent, live.name, keep=max_prev)
-    return {
-        "ok": True,
-        "rolled_back": False,
-        "backup_db": str(backup_path) if backup_path else "",
-        "prev_dir": str(prev_dir) if moved_live else "",
-        "live_dir": str(live),
-        "cold_import_ok": True,
-        "restarted": True,
-        "healthz_ok": True,
-        "steps": steps,
+    home = effective_user_home()
+    cfg = {
+        "mode": mode,
+        "unit": clean_unit,
+        "src_dir": str(live_dir),
+        "staged_dir": str(staged_dir),
+        "venv_dir": str(Path(venv_python).parent.parent) if venv_python else "",
+        "venv_python": str(venv_python),
+        "db_path": str(db_path),
+        "hub_url": hub_url,
+        "exec_host": exec_host,
+        "exec_port": exec_port,
+        "token_file": token_file,
+        "git_sha": git_sha,
+        "healthz_timeout_sec": healthz_timeout_sec,
+        "max_prev": max_prev,
     }
-
-
-def _parse_exec_start(exec_raw: str) -> tuple[str, str, str, str]:
-    match = re.search(r"argv\[\]=([^;]+)", exec_raw)
-    argv_str = match.group(1).strip() if match else exec_raw
-    try:
-        tokens = shlex.split(argv_str)
-    except ValueError:
-        tokens = argv_str.split()
-    exe_path = tokens[0] if tokens else ""
-    exec_host, exec_port, token_file = "", "", ""
-    for idx, tok in enumerate(tokens):
-        if tok == "--host" and idx + 1 < len(tokens):
-            exec_host = tokens[idx + 1]
-        elif tok.startswith("--host="):
-            exec_host = tok.split("=", 1)[1]
-        elif tok == "--port" and idx + 1 < len(tokens):
-            exec_port = tokens[idx + 1]
-        elif tok.startswith("--port="):
-            exec_port = tok.split("=", 1)[1]
-        elif tok == "--token-file" and idx + 1 < len(tokens):
-            token_file = tokens[idx + 1]
-        elif tok.startswith("--token-file="):
-            token_file = tok.split("=", 1)[1]
-    return exe_path, exec_host, exec_port, token_file
+    swap_ns = load_swap_namespace()
+    return swap_ns["run_swap_transaction"](
+        cfg,
+        run_cmd=cmd_runner,
+        health_check=health_check,
+        copy_fn=copy_fn,
+        home=home,
+        lock_held=_lock_held,
+    )
 
 
 def _probe_local_systemd(unit_name: str) -> dict[str, Any]:
     clean_unit = validate_systemd_unit(unit_name)
-    if not sys.platform.startswith("linux"):
-        return {"os": sys.platform, "layout": "unsupported", "reason": f"Non-Linux hub OS: {sys.platform}"}
-    show_cmd = [
-        "systemctl",
-        "--user",
-        "show",
-        "-p",
-        "LoadState",
-        "-p",
-        "WorkingDirectory",
-        "-p",
-        "ExecStart",
-        "-p",
-        "EnvironmentFile",
-        "--",
-        clean_unit,
-    ]
-    proc = _run_step(subprocess.run, show_cmd, timeout=15)
-    if proc.returncode != 0:
-        return {"os": "Linux", "layout": "unsupported", "reason": "systemctl --user unavailable"}
-    props = {
-        k.strip(): v.strip()
-        for line in (proc.stdout or "").splitlines()
-        if "=" in line
-        for k, v in [line.split("=", 1)]
-    }
-    if props.get("LoadState") != "loaded":
-        return {"os": "Linux", "layout": "unsupported", "reason": f"Unit {clean_unit} is not loaded"}
-
-    home = effective_user_home()
-    exe_path, exec_host, exec_port, token_file = _parse_exec_start(props.get("ExecStart", ""))
-    is_uv_exec = ("uv/tools/herdr-team" in exe_path) or exe_path.endswith("/.local/bin/team-hub")
-    default_src = home / ".local" / "share" / "herdr-team-src"
-    uv_tool_venv = home / ".local" / "share" / "uv" / "tools" / "herdr-team"
-
-    src_dir, venv_dir, layout = "", "", "systemd_uv"
-    if is_uv_exec:
-        src_dir = str(default_src)
-        venv_dir = str(uv_tool_venv) if uv_tool_venv.is_dir() else ""
-    else:
-        cands: list[Path] = []
-        if exe_path and "/.venv/bin/" in exe_path:
-            cands.append(Path(exe_path).parent.parent.parent)
-        if props.get("WorkingDirectory"):
-            cands.append(Path(props["WorkingDirectory"]))
-        cands.append(default_src)
-        for cand in cands:
-            if (cand / "pyproject.toml").is_file():
-                src_dir = str(cand)
-                venv_dir = str(cand / ".venv") if (cand / ".venv").is_dir() else ""
-                layout = "systemd_src"
-                break
-        if layout == "systemd_uv" and uv_tool_venv.is_dir():
-            venv_dir = str(uv_tool_venv)
-
-    return {
-        "os": "Linux",
-        "layout": layout,
-        "unit": clean_unit,
-        "src_dir": src_dir,
-        "venv_dir": venv_dir,
-        "db_path": str(home / ".local" / "state" / "herdr-team" / "hub.db"),
-        "exec_host": exec_host,
-        "exec_port": exec_port,
-        "token_file": token_file,
-    }
+    os_name = "Linux" if sys.platform.startswith("linux") else sys.platform
+    detect_ns = load_detect_namespace()
+    return detect_ns["detect_systemd_unit"](clean_unit, home=effective_user_home(), os_name=os_name)
 
 
 def _resolve_hub_machine_target(raw_machine: str, hc_runner: HcRunner | None) -> tuple[str, str | None]:
@@ -466,6 +226,7 @@ def _upgrade_local_systemd_hub(
     target_ref: str,
     git_sha: str,
     sha256sums_url: str,
+    hub_url: str,
     hub_client: HubClient | None,
     cmd_runner: CmdRunner | None,
 ) -> dict[str, Any]:
@@ -473,59 +234,75 @@ def _upgrade_local_systemd_hub(
     live_dir = Path(probe["src_dir"] or (home / ".local" / "share" / "herdr-team-src"))
     venv_dir = Path(probe["venv_dir"] or (live_dir / ".venv"))
     db_path = Path(probe["db_path"] or (home / ".local" / "state" / "herdr-team" / "hub.db"))
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
-    staged_dir, _ = download_and_extract_source(
-        repo=repo,
-        channel=channel,
-        target_ref=target_ref,
-        git_sha=git_sha,
-        sha256sums_url=sha256sums_url,
-        parent_dir=live_dir.parent,
-        staged_name=f"{live_dir.name}.new-{stamp}",
-    )
+    lock_path = home / ".local" / "state" / "herdr-team" / "deploy.lock"
+    swap_ns = load_swap_namespace()
+    try:
+        with swap_ns["deploy_lock"](lock_path):
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
+            staged_dir, _ = download_and_extract_source(
+                repo=repo,
+                channel=channel,
+                target_ref=target_ref,
+                git_sha=git_sha,
+                sha256sums_url=sha256sums_url,
+                parent_dir=live_dir.parent,
+                staged_name=f"{live_dir.name}.new-{stamp}",
+            )
+            py_cands = [
+                staged_dir / ".venv" / "bin" / "python",
+                venv_dir / "bin" / "python",
+                home / ".local" / "share" / "uv" / "tools" / "herdr-team" / "bin" / "python",
+                Path(sys.executable),
+            ]
+            venv_python = next((c for c in py_cands if c.is_file()), Path(sys.executable))
 
-    if probe["mode"] == "systemd_src" and (live_dir / ".venv").is_dir() and not (staged_dir / ".venv").exists():
-        try:
-            shutil.copytree(live_dir / ".venv", staged_dir / ".venv", symlinks=True)
-        except OSError as exc:
-            shutil.rmtree(staged_dir, ignore_errors=True)
-            return {"ok": False, "error": "venv_copy_failed", "detail": str(exc), "rolled_back": False, "steps": []}
+            health_holder: dict[str, Any] = {}
+            health_cb: HealthCheckFn | None = None
+            if hub_client is not None:
 
-    py_cands = [
-        staged_dir / ".venv" / "bin" / "python",
-        venv_dir / "bin" / "python",
-        home / ".local" / "share" / "uv" / "tools" / "herdr-team" / "bin" / "python",
-        Path(sys.executable),
-    ]
-    venv_python = next((c for c in py_cands if c.is_file()), Path(sys.executable))
+                def _health(*, is_rollback: bool = False) -> bool:
+                    found = _poll_client_healthz(hub_client, timeout_sec=30.0)
+                    if found is None:
+                        return False
+                    if not is_rollback and not swap_ns["sha_matches"](found.get("git_sha"), git_sha):
+                        return False
+                    health_holder.update(found)
+                    return True
 
-    health_holder: dict[str, Any] = {}
+                _health._supports_is_rollback = True  # type: ignore[attr-defined]
+                health_cb = _health
 
-    def _health() -> bool:
-        if hub_client is None:
-            return True
-        found = _poll_client_healthz(hub_client, timeout_sec=30.0)
-        if found is not None:
-            health_holder.update(found)
-            return True
-        return False
-
-    res = execute_systemd_hub_swap(
-        live_dir,
-        staged_dir,
-        db_path=db_path,
-        venv_python=venv_python,
-        unit_name=probe["unit"],
-        mode=probe["mode"],
-        cmd_runner=cmd_runner,
-        health_check=_health,
-    )
-    if not res.get("ok") and res.get("error") in ("cold_import_failed", "swap_failed") and staged_dir.exists():
-        shutil.rmtree(staged_dir, ignore_errors=True)
-    if res.get("ok"):
-        res["hub_version"] = str(health_holder.get("version") or "")
-        res["hub_git_sha"] = str(health_holder.get("git_sha") or "")
-    return res
+            res = execute_systemd_hub_swap(
+                live_dir,
+                staged_dir,
+                db_path=db_path,
+                venv_python=venv_python,
+                unit_name=probe["unit"],
+                mode=probe["mode"],
+                cmd_runner=cmd_runner,
+                health_check=health_cb,
+                hub_url=hub_url,
+                exec_host=probe.get("exec_host", ""),
+                exec_port=probe.get("exec_port", ""),
+                token_file=probe.get("token_file", ""),
+                git_sha=git_sha,
+                _lock_held=True,
+            )
+            if not res.get("ok") and staged_dir.exists():
+                shutil.rmtree(staged_dir, ignore_errors=True)
+            if res.get("ok"):
+                hz_data = health_holder or (res.get("healthz") if isinstance(res.get("healthz"), dict) else {})
+                res["hub_version"] = str(hz_data.get("version") or "")
+                res["hub_git_sha"] = str(hz_data.get("git_sha") or "")
+            return res
+    except BlockingIOError as exc:
+        return {
+            "ok": False,
+            "error": "deploy_in_progress",
+            "detail": str(exc) or "another hub deploy is already in progress",
+            "rolled_back": False,
+            "steps": [],
+        }
 
 
 def _execute_remote_hub_upgrade(
@@ -687,6 +464,7 @@ def upgrade_server(
             target_ref=clean_ref,
             git_sha=git_sha,
             sha256sums_url=sha256sums_url,
+            hub_url=cfg.hub_url,
             hub_client=hub_client,
             cmd_runner=cmd_runner,
         )

@@ -11,6 +11,7 @@ from typing import Any
 from herdr_team.core.errors import BeadsError
 from herdr_team.core.time import _parse_iso, _utc_iso, _utc_now
 from herdr_team.herdr import HcRunner, hc_ls
+from herdr_team.hub._bd_ops import get_issue_with_comments, list_issues_filtered
 from herdr_team.hub._reconciler_bead_notices_fmt import (
     extract_project_and_stage as _extract_project_and_stage,
 )
@@ -305,13 +306,9 @@ def _fetch_issue_comments(bd_client: Any, bead_id: str, raw_issue: Mapping[str, 
     declared_count = int(raw_issue.get("comment_count") or 0)
     if isinstance(raw_comments, list) and (declared_count == 0 or len(raw_comments) >= declared_count):
         return [dict(c) for c in raw_comments if isinstance(c, Mapping)]
-    get_issue = getattr(bd_client, "get_issue", None)
-    if not callable(get_issue):
+    if not callable(getattr(bd_client, "get_issue", None)):
         return [dict(c) for c in raw_comments if isinstance(c, Mapping)] if isinstance(raw_comments, list) else None
-    try:
-        detail = get_issue(bead_id, include_comments=True)
-    except TypeError:
-        detail = get_issue(bead_id)
+    detail = get_issue_with_comments(bd_client, bead_id)
     if isinstance(detail, Mapping) and isinstance(detail.get("comments"), list):
         return [dict(c) for c in detail["comments"] if isinstance(c, Mapping)]
     return None
@@ -385,17 +382,7 @@ def _fetch_issues_incremental(
                 if exc.status_code not in (400, 404):
                     raise
 
-    list_fn = getattr(bd_client, "list_issues", None)
-    if not callable(list_fn):
-        return None
-    try:
-        raw = list_fn(all_issues=True, limit=100)
-    except TypeError:
-        try:
-            raw = list_fn(all_issues=True)
-        except TypeError:
-            raw = list_fn()
-    return [dict(it) for it in raw if isinstance(it, Mapping)] if isinstance(raw, list) else None
+    return list_issues_filtered(bd_client, all_issues=True, limit=100)
 
 
 def _collect_new_comment_events(
@@ -407,14 +394,14 @@ def _collect_new_comment_events(
     prev_comment_count: int,
     comment_count: int,
     is_new_issue: bool,
-) -> tuple[list[dict[str, Any]], int, str]:
+) -> tuple[list[dict[str, Any]], int, str, bool]:
     try:
         fetched_comments = _fetch_issue_comments(bd_client, bid, issue)
     except Exception as exc:
         logger.debug("bead_notices comment fetch failed for %s: %s", bid, exc)
-        return [], prev_comment_count, prev_last_cid
+        return [], prev_comment_count, prev_last_cid, True
     if fetched_comments is None:
-        return [], prev_comment_count, prev_last_cid
+        return [], prev_comment_count, prev_last_cid, True
     new_comments, new_last_cid = _slice_new_comments(
         fetched_comments,
         prev_last_comment_id=prev_last_cid,
@@ -435,7 +422,7 @@ def _collect_new_comment_events(
                     "is_human": author.lower() in _HUMAN_AUTHORS,
                 }
             )
-    return events, comment_count, new_last_cid
+    return events, comment_count, new_last_cid, False
 
 
 def _build_child_batch_appends(
@@ -550,7 +537,8 @@ def _process_bead_watch_issue(
     index: TerminalIndex,
     lead_term_addrs: Sequence[str],
     now_iso: str,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    precomputed_field_events: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
     is_new_issue = prev is None
     prev_comment_count = int(prev.get("comment_count") or 0) if prev else 0
     prev_last_cid = str(prev.get("last_comment_id") or "") if prev else ""
@@ -579,9 +567,10 @@ def _process_bead_watch_issue(
     issue_actor = _issue_actor(issue)
     new_last_cid = prev_last_cid
     effective_comment_count = nf["comment_count"]
+    comment_failed = False
 
     if comments_changed and lead_targets:
-        c_events, effective_comment_count, new_last_cid = _collect_new_comment_events(
+        c_events, effective_comment_count, new_last_cid, comment_failed = _collect_new_comment_events(
             bd_client,
             bid,
             issue,
@@ -611,7 +600,10 @@ def _process_bead_watch_issue(
             )
         )
     elif prev is not None:
-        events.extend(_build_field_change_events(nf, prev, issue_actor=issue_actor))
+        if precomputed_field_events is not None:
+            events.extend(precomputed_field_events)
+        else:
+            events.extend(_build_field_change_events(nf, prev, issue_actor=issue_actor))
 
     if events and lead_targets:
         for lead in lead_targets:
@@ -640,7 +632,7 @@ def _process_bead_watch_issue(
                     }
                 )
 
-    return _make_fp(bid, nf, effective_comment_count, new_last_cid), appends
+    return _make_fp(bid, nf, effective_comment_count, new_last_cid), appends, comment_failed
 
 
 def poll_and_notify_bead_notices(
@@ -701,10 +693,14 @@ def poll_and_notify_bead_notices(
     lead_term_addrs: list[str] | None = None
     upserts: list[dict[str, Any]] = []
     batch_appends: list[dict[str, Any]] = []
+    prev_cursor_updated_at = max_updated_at
+    seen_updated_ats: list[str] = []
+    failed_updated_ats: list[str] = []
 
     for bid, issue in issues_by_id.items():
         nf = _normalize_issue_fields(issue)
-        max_updated_at = max(max_updated_at, nf["updated_at"])
+        if nf["updated_at"]:
+            seen_updated_ats.append(nf["updated_at"])
         prev = fingerprints.get(bid)
         if not initialized:
             raw_comments = nf["raw_comments"]
@@ -717,28 +713,26 @@ def poll_and_notify_bead_notices(
             continue
 
         is_new_issue = prev is None
-        prev_status = str(prev.get("status") or "") if prev else ""
         prev_labels = list(prev.get("labels") or ()) if prev else []
-        prev_project, _, _ = _extract_project_and_stage(prev_status, prev_labels) if prev else ("", "", "")
         comments_changed = nf["comment_count"] > (int(prev.get("comment_count") or 0) if prev else 0)
-        fields_changed = is_new_issue or (
-            nf["status"] != prev_status
-            or nf["labels"] != prev_labels
-            or nf["assignee"] != str(prev.get("assignee") or "")
-            or nf["priority"] != prev.get("priority")
-            or nf["project"] != prev_project
-            or nf["parent_id"] != str(prev.get("parent_id") or "")
-        )
-        if not comments_changed and not fields_changed:
-            if nf["updated_at"] != str((prev or {}).get("updated_at") or "") or nf["title"] != str(
-                (prev or {}).get("title") or ""
+        has_new_child = is_new_issue and bool(nf["parent_id"])
+        field_events = [] if prev is None else _build_field_change_events(nf, prev, issue_actor=_issue_actor(issue))
+        if not comments_changed and not has_new_child and not field_events:
+            if (
+                prev is None
+                or nf["updated_at"] != str(prev.get("updated_at") or "")
+                or nf["title"] != str(prev.get("title") or "")
+                or nf["labels"] != prev_labels
+                or nf["parent_id"] != str(prev.get("parent_id") or "")
             ):
-                upserts.append(_make_fp(bid, nf, nf["comment_count"], str((prev or {}).get("last_comment_id") or "")))
+                prev_cc = int(prev.get("comment_count") or 0) if prev else nf["comment_count"]
+                prev_lcid = str(prev.get("last_comment_id") or "") if prev else ""
+                upserts.append(_make_fp(bid, nf, prev_cc, prev_lcid))
             continue
 
         if lead_term_addrs is None:
             lead_term_addrs = _query_lead_terminal_addrs(all_active_runs, index, hc_runner)
-        fp, appends = _process_bead_watch_issue(
+        fp, appends, comment_failed = _process_bead_watch_issue(
             bid,
             issue,
             nf,
@@ -751,13 +745,26 @@ def poll_and_notify_bead_notices(
             index=index,
             lead_term_addrs=lead_term_addrs,
             now_iso=now_iso,
+            precomputed_field_events=field_events,
         )
+        if comment_failed and nf["updated_at"]:
+            failed_updated_ats.append(nf["updated_at"])
         upserts.append(fp)
         batch_appends.extend(appends)
 
+    if failed_updated_ats:
+        min_failed = min(failed_updated_ats)
+        if min_failed <= prev_cursor_updated_at:
+            next_cursor = prev_cursor_updated_at
+        else:
+            safe_ts = [ts for ts in seen_updated_ats if ts < min_failed]
+            next_cursor = max([prev_cursor_updated_at, *safe_ts])
+    else:
+        next_cursor = max([prev_cursor_updated_at, *seen_updated_ats])
+
     store.save_bead_watch_state(
         initialized=True,
-        cursor_updated_at=max_updated_at,
+        cursor_updated_at=next_cursor,
         last_polled_at=now_iso,
         upserts=upserts,
         batch_appends=batch_appends,

@@ -13,6 +13,7 @@ import {
   inputBox,
   textareaBox,
   setField,
+  requestHubRefresh,
 } from "../ui.js";
 import {
   formatShortTime,
@@ -198,11 +199,7 @@ export function saveChain(view, cx, state) {
       if (isCreate) {
         const created = await view.client.createChain(payload, sleepOpts);
         if ((st.loadSeq || 0) !== myLoadSeq) {
-          if (typeof view.refreshHubAfterMutation === "function") {
-            await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-          } else {
-            view.bumpRefresh();
-          }
+          requestHubRefresh(view);
           return;
         }
         loadChainIntoEditor(view, created || payload, false, { preserveFeedback: true });
@@ -210,21 +207,13 @@ export function saveChain(view, cx, state) {
       } else {
         const updated = await view.client.updateChain(targetId, payload, sleepOpts);
         if ((st.loadSeq || 0) !== myLoadSeq) {
-          if (typeof view.refreshHubAfterMutation === "function") {
-            await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-          } else {
-            view.bumpRefresh();
-          }
+          requestHubRefresh(view);
           return;
         }
         loadChainIntoEditor(view, updated || payload, false, { preserveFeedback: true });
         st.status = `Saved chain "${updated?.name || name}"`;
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }
@@ -243,19 +232,11 @@ export function triggerSelectedChain(view, cx) {
     async (_asyncCx, sleepOpts) => {
       const cr = await view.client.triggerChain(targetId, {}, sleepOpts);
       if ((st.loadSeq || 0) !== myLoadSeq) {
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
         return;
       }
       st.status = `Started chain run ${cr?.id || ""} at step '${cr?.current_step_id || ""}'`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }
@@ -420,19 +401,11 @@ function runChainAction(view, evCx, st, crId, fn) {
     async (_asyncCx, sleepOpts) => {
       const msg = await fn(sleepOpts);
       if ((st.loadSeq || 0) !== myLoadSeq) {
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
         return;
       }
       st.status = msg;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }

@@ -14,6 +14,7 @@ import {
   renderMarkdownBox,
   runOptimistic,
   toggleExpandedKey,
+  requestHubRefresh,
 } from "../ui.js";
 import { renderLaunchFailedCard, retryLaunchFailure } from "../overlays/shell.js";
 import { formatFailedDeliveryError, formatShortTime } from "../helpers.js";
@@ -67,11 +68,7 @@ function mutateFailedMessage(view, evCx, state, m, toName, mode) {
       ib.askStatus = isRetry
         ? `Re-queued message to ${recipient}`
         : `Dismissed failed message to ${recipient}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       busySet?.delete(`failed_msg:${m.id}`);
@@ -281,11 +278,7 @@ export function renderLaunchFailureCards(view, t, state, launchFailures, openBea
         if (checking() || ib.askBusy || isBusyKey(ib, `launch:${f.id}`, "askBusyKeys")) return;
         view.client.dismissLaunchFailure(f.id);
         ib.askStatus = "Dismissed launch failure notice";
-        if (typeof view.refreshHubAfterMutation === "function") {
-          void view.refreshHubAfterMutation().catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
         evCx.notify();
       },
     }),

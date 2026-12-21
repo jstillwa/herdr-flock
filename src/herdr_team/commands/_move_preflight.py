@@ -108,6 +108,13 @@ def verify_destination_reachable(
     return dest_machine, dest_hc_on, dest_display, cfg_aliases
 
 
+def _run_belongs_to_terminal(run: dict[str, Any], canon_terminal: str, idx: TerminalIndex) -> bool:
+    r_term = str(run.get("terminal") or "").strip()
+    if not r_term:
+        return False
+    return r_term == canon_terminal or idx.same_terminal(r_term, canon_terminal)
+
+
 def _lookup_active_run_for_terminal(
     canon_terminal: str,
     labels: dict[str, Any],
@@ -119,17 +126,25 @@ def _lookup_active_run_for_terminal(
     all_runs: Sequence[dict[str, Any]] = (),
     allow_exited: bool = False,
 ) -> dict[str, Any] | None:
-    if matched_run is not None:
+    if matched_run is not None and _run_belongs_to_terminal(matched_run, canon_terminal, idx):
         return matched_run
     allowed_statuses = _RESUMABLE_RUN_STATUSES if allow_exited else _ACTIVE_RUN_STATUSES
     label_run_id = str(labels.get("team.run") or "").strip()
     if label_run_id:
         for r in (*active_runs, *all_runs):
-            if str(r.get("id") or "").strip() == label_run_id:
+            if (
+                str(r.get("id") or "").strip() == label_run_id
+                and r.get("status") in allowed_statuses
+                and _run_belongs_to_terminal(r, canon_terminal, idx)
+            ):
                 return r
         try:
             fetched = hub_client.get_run(label_run_id)
-            if isinstance(fetched, dict) and fetched.get("status") in allowed_statuses:
+            if (
+                isinstance(fetched, dict)
+                and fetched.get("status") in allowed_statuses
+                and _run_belongs_to_terminal(fetched, canon_terminal, idx)
+            ):
                 return fetched
         except HubError:
             pass

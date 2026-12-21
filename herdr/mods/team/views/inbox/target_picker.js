@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input } from "gpui-base";
 import { agents, checking, terminals, focused, machines } from "herdr";
-import { btn, renderCopyableErrorBanner, runOptimisticSend } from "../ui.js";
+import { btn, renderCopyableErrorBanner, runOptimisticSend, requestHubRefresh } from "../ui.js";
 import { renderDropdown } from "../dropdown.js";
 import {
   collectAgentCards,
@@ -182,11 +182,7 @@ export function submitInboxComposer(view, cx, state) {
         ib.composerError = "";
         ib.composerStatus = result.data?.queued ? "Queued for delivery when idle" : "";
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       ib.sendingAddrs.delete(targetKey);

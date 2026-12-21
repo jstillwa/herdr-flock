@@ -89,8 +89,12 @@ export const LOCAL_UL_CHUNK_SH = [
 ].join("\n");
 
 export const LOCAL_FINALIZE_SH = [
-  'tmp="$1"; dest="$2"',
-  'mv -f -- "$tmp" "$dest"',
+  'tmp="$1"; dest="$2"; overwrite="${3:-0}"',
+  'if [ "$overwrite" = "1" ]; then mv -f -- "$tmp" "$dest"; exit $?; fi',
+  'if err="$(ln -- "$tmp" "$dest" 2>&1)"; then rm -f -- "$tmp" || true; exit 0; fi',
+  'if [ -e "$dest" ] || [ -L "$dest" ]; then echo "RF_EXISTS: destination already exists" >&2; exit 17; fi',
+  'printf "%s\\n" "$err" >&2',
+  "exit 1",
 ].join("\n");
 
 export const LOCAL_STAGE_WRITE_SH = [
@@ -457,13 +461,24 @@ export async function saveRemoteTextFile(machine, resolvedPath, newText, opts = 
       ...hcOpts,
       withHash: Boolean(expectedSha256),
     });
-    if (st.ok) {
-      if (!expectedSha256 && st.exists && expectedText === null) {
-        return { ok: false, conflict: true, error: "Remote file already exists on disk." };
-      }
-      if (expectedSha256 && (!st.exists || st.sha256 !== expectedSha256)) {
-        return { ok: false, conflict: true, error: "Remote file changed on disk since you opened it." };
-      }
+    if (!st.ok) {
+      return {
+        ok: false,
+        error: st.error || "Cannot verify remote file before saving (conflict check failed).",
+      };
+    }
+    if (!expectedSha256 && st.exists) {
+      return {
+        ok: false,
+        conflict: true,
+        error:
+          expectedText === null
+            ? "Remote file already exists on disk."
+            : "Cannot verify remote file checksum before overwriting; confirm force overwrite.",
+      };
+    }
+    if (expectedSha256 && (!st.exists || !st.sha256 || st.sha256 !== expectedSha256)) {
+      return { ok: false, conflict: true, error: "Remote file changed on disk since you opened it." };
     }
   }
 
@@ -559,6 +574,9 @@ export async function downloadRemoteFile(machine, remotePath, localDest, opts = 
     }
 
     const localVerify = await statLocalFile(tmpDest, { withHash: true });
+    if (typeof opts.isCancelled === "function" && opts.isCancelled()) {
+      return { ok: false, cancelled: true, error: "Download cancelled" };
+    }
     if (!localVerify.ok || localVerify.size !== size || localVerify.sha256 !== expectedSha) {
       return {
         ok: false,
@@ -566,9 +584,16 @@ export async function downloadRemoteFile(machine, remotePath, localDest, opts = 
       };
     }
 
-    const mvRes = await exec("sh", ["-c", LOCAL_FINALIZE_SH, "rf-dl-mv", tmpDest, dest], { timeout: 15000 });
+    const overwriteFlag = opts.overwrite ? "1" : "0";
+    const mvRes = await exec("sh", ["-c", LOCAL_FINALIZE_SH, "rf-dl-mv", tmpDest, dest, overwriteFlag], {
+      timeout: 15000,
+    });
     if (!mvRes || mvRes.code !== 0) {
-      return { ok: false, error: String(mvRes?.stderr || "Failed to rename downloaded file").trim() };
+      const stderr = String(mvRes?.stderr || "").trim();
+      if (!opts.overwrite && (mvRes?.code === 17 || stderr.includes("RF_EXISTS"))) {
+        return { ok: false, exists: true, dest, error: `Destination already exists: ${basenamePosix(dest)}` };
+      }
+      return { ok: false, error: stderr || "Failed to rename downloaded file" };
     }
     renamed = true;
     return { ok: true, path: dest, size, sha256: expectedSha };
@@ -669,6 +694,9 @@ export async function uploadLocalFile(machine, localSrc, remoteDest, opts = {}) 
     }
 
     const verify = await statRemoteFile(mc.machine, remoteTmp, { ...hcOpts, withHash: true });
+    if (typeof opts.isCancelled === "function" && opts.isCancelled()) {
+      return { ok: false, cancelled: true, error: "Upload cancelled" };
+    }
     if (!verify.ok || verify.size !== size || verify.sha256 !== expectedSha) {
       return {
         ok: false,
@@ -676,9 +704,17 @@ export async function uploadLocalFile(machine, localSrc, remoteDest, opts = {}) 
       };
     }
 
-    const mvRes = await runHc(["exec", "--on", mc.machine, "--", "mv", "-f", "--", remoteTmp, targetPath], hcOpts);
+    const overwriteFlag = opts.overwrite ? "1" : "0";
+    const mvRes = await runHc(
+      ["exec", "--on", mc.machine, "--", "sh", "-c", LOCAL_FINALIZE_SH, "rf-ul-mv", remoteTmp, targetPath, overwriteFlag],
+      hcOpts,
+    );
     if (!mvRes || mvRes.code !== 0) {
-      return { ok: false, error: formatHcError(mvRes, "Failed to finalize remote upload").message };
+      const err = formatHcError(mvRes, "Failed to finalize remote upload");
+      if (!opts.overwrite && (mvRes?.code === 17 || err.message.includes("RF_EXISTS"))) {
+        return { ok: false, exists: true, dest: targetPath, error: `Remote file already exists: ${targetPath}` };
+      }
+      return { ok: false, error: err.message };
     }
     renamed = true;
     return { ok: true, path: targetPath, size, sha256: expectedSha };

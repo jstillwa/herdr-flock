@@ -359,6 +359,110 @@ def attach_repair_metadata(
     return items
 
 
+def _check_duplicate_repair_entry(
+    entry: dict[str, Any],
+    seen_targets: dict[tuple[str, str, str], dict[str, Any]],
+) -> dict[str, Any] | None:
+    target_key = (entry["entity_type"], entry["row_id"], entry["field"])
+    prev_entry = seen_targets.get(target_key)
+    if prev_entry is None:
+        seen_targets[target_key] = entry
+        return None
+    if prev_entry["replacement"] != entry["replacement"] or (
+        prev_entry["expected_old_value"] != entry["expected_old_value"]
+    ):
+        return {
+            **entry,
+            "status": "conflict",
+            "reason": (
+                f"duplicate conflicting mapping for {entry['entity_type']}.{entry['row_id']}.{entry['field']}: "
+                f"({prev_entry['expected_old_value']} -> {prev_entry['replacement']}) vs "
+                f"({entry['expected_old_value']} -> {entry['replacement']})"
+            ),
+        }
+    return {
+        **entry,
+        "status": "already_applied",
+        "reason": "duplicate identical mapping in repair plan",
+    }
+
+
+def _evaluate_repair_entry(
+    conn: sqlite3.Connection,
+    entry: dict[str, Any],
+    projected_run_machines: dict[str, str],
+) -> dict[str, Any]:
+    entity_type = entry["entity_type"]
+    row_id = entry["row_id"]
+    field = entry["field"]
+    expected_old = entry["expected_old_value"]
+    replacement = entry["replacement"]
+
+    if entity_type not in _SELECT_ROW_SQL or (entity_type, field) not in _UPDATE_FIELD_SQL:
+        return {**entry, "status": "invalid", "reason": f"unknown entity/field '{entity_type}.{field}'"}
+
+    row = conn.execute(_SELECT_ROW_SQL[entity_type], (row_id,)).fetchone()
+    if row is None:
+        return {**entry, "status": "not_found", "reason": f"{entity_type} row '{row_id}' not found"}
+
+    current_val = str(row[field] or "")
+    audit = conn.execute(
+        "SELECT * FROM identity_repairs WHERE entity_type = ? AND row_id = ? AND field = ?",
+        (entity_type, row_id, field),
+    ).fetchone()
+    eff_run_machine = projected_run_machines.get(row_id, str(row["machine"] or "")) if entity_type == "runs" else ""
+
+    if (
+        audit is not None
+        and audit["status"] == "repaired"
+        and str(audit["old_value"]) == expected_old
+        and str(audit["replacement_value"]) == replacement
+        and current_val == replacement
+    ):
+        if entity_type == "runs" and field == "machine":
+            projected_run_machines[row_id] = replacement
+        return {
+            **entry,
+            "current_value": current_val,
+            "status": "already_applied",
+            "reason": "already repaired to target value",
+        }
+
+    if audit is not None:
+        if audit["status"] == "unresolved":
+            actual_old = str(audit["old_value"])
+        else:
+            return {
+                **entry,
+                "current_value": current_val,
+                "recorded_old_value": str(audit["old_value"]),
+                "status": "conflict",
+                "reason": (
+                    f"row already repaired to '{current_val}'; "
+                    f"expected_old_value='{expected_old}', replacement='{replacement}'"
+                ),
+            }
+    else:
+        actual_old = current_val
+
+    if actual_old != expected_old:
+        return {
+            **entry,
+            "current_value": current_val,
+            "recorded_old_value": actual_old,
+            "status": "conflict",
+            "reason": f"expected_old_value '{expected_old}' != recorded value '{actual_old}'",
+        }
+
+    ok_rep, rep_reason = _validate_repair_replacement(entity_type, field, replacement, run_machine=eff_run_machine)
+    if not ok_rep:
+        return {**entry, "current_value": current_val, "status": "invalid", "reason": rep_reason}
+
+    if entity_type == "runs" and field == "machine":
+        projected_run_machines[row_id] = replacement
+    return {**entry, "current_value": current_val, "status": "would_apply", "reason": ""}
+
+
 def evaluate_repair_plan(
     conn: sqlite3.Connection,
     mappings: list[dict[str, Any]],
@@ -366,6 +470,7 @@ def evaluate_repair_plan(
     """Evaluate a repair batch read-only without mutating the database."""
     normalized = [_normalize_mapping_entry(m, idx) for idx, m in enumerate(mappings)]
     projected_run_machines: dict[str, str] = {}
+    seen_targets: dict[tuple[str, str, str], dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
     counts = {
         "would_apply": 0,
@@ -374,141 +479,13 @@ def evaluate_repair_plan(
         "invalid": 0,
         "not_found": 0,
     }
-
     for entry in normalized:
-        entity_type = entry["entity_type"]
-        row_id = entry["row_id"]
-        field = entry["field"]
-        expected_old = entry["expected_old_value"]
-        replacement = entry["replacement"]
-
-        if entity_type not in _SELECT_ROW_SQL or (entity_type, field) not in _UPDATE_FIELD_SQL:
-            counts["invalid"] += 1
-            results.append(
-                {
-                    **entry,
-                    "status": "invalid",
-                    "reason": f"unknown entity/field '{entity_type}.{field}'",
-                }
-            )
-            continue
-
-        row = conn.execute(_SELECT_ROW_SQL[entity_type], (row_id,)).fetchone()
-        if row is None:
-            counts["not_found"] += 1
-            results.append(
-                {
-                    **entry,
-                    "status": "not_found",
-                    "reason": f"{entity_type} row '{row_id}' not found",
-                }
-            )
-            continue
-
-        current_val = str(row[field] or "")
-        audit = conn.execute(
-            """
-            SELECT * FROM identity_repairs
-            WHERE entity_type = ? AND row_id = ? AND field = ?
-            """,
-            (entity_type, row_id, field),
-        ).fetchone()
-
-        eff_run_machine = ""
-        if entity_type == "runs":
-            eff_run_machine = projected_run_machines.get(row_id, str(row["machine"] or ""))
-
-        if (
-            audit is not None
-            and audit["status"] == "repaired"
-            and str(audit["old_value"]) == expected_old
-            and str(audit["replacement_value"]) == replacement
-            and current_val == replacement
-        ):
-            counts["already_applied"] += 1
-            if entity_type == "runs" and field == "machine":
-                projected_run_machines[row_id] = replacement
-            results.append(
-                {
-                    **entry,
-                    "current_value": current_val,
-                    "status": "already_applied",
-                    "reason": "already repaired to target value",
-                }
-            )
-            continue
-
-        if audit is not None:
-            if audit["status"] == "unresolved":
-                actual_old = str(audit["old_value"])
-            else:
-                # Already repaired to a different value -> conflict.
-                counts["conflict"] += 1
-                results.append(
-                    {
-                        **entry,
-                        "current_value": current_val,
-                        "recorded_old_value": str(audit["old_value"]),
-                        "status": "conflict",
-                        "reason": (
-                            f"row already repaired to '{current_val}'; "
-                            f"expected_old_value='{expected_old}', replacement='{replacement}'"
-                        ),
-                    }
-                )
-                continue
-        else:
-            actual_old = current_val
-
-        if actual_old != expected_old:
-            counts["conflict"] += 1
-            results.append(
-                {
-                    **entry,
-                    "current_value": current_val,
-                    "recorded_old_value": actual_old,
-                    "status": "conflict",
-                    "reason": f"expected_old_value '{expected_old}' != recorded value '{actual_old}'",
-                }
-            )
-            continue
-
-        ok_rep, rep_reason = _validate_repair_replacement(
-            entity_type,
-            field,
-            replacement,
-            run_machine=eff_run_machine,
-        )
-        if not ok_rep:
-            counts["invalid"] += 1
-            results.append(
-                {
-                    **entry,
-                    "current_value": current_val,
-                    "status": "invalid",
-                    "reason": rep_reason,
-                }
-            )
-            continue
-
-        if entity_type == "runs" and field == "machine":
-            projected_run_machines[row_id] = replacement
-
-        counts["would_apply"] += 1
-        results.append(
-            {
-                **entry,
-                "current_value": current_val,
-                "status": "would_apply",
-                "reason": "",
-            }
-        )
-
-    return {
-        "dry_run": True,
-        "changes": results,
-        **counts,
-    }
+        res = _check_duplicate_repair_entry(entry, seen_targets)
+        if res is None:
+            res = _evaluate_repair_entry(conn, entry, projected_run_machines)
+        counts[res["status"]] += 1
+        results.append(res)
+    return {"dry_run": True, "changes": results, **counts}
 
 
 def apply_repair_plan(

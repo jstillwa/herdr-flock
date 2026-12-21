@@ -4,7 +4,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState } from "gpui-base";
 import { checking, closeOverlay, notify, props, terminals } from "herdr";
 import { makeSleepOpts, runHc } from "../../client_transport.js";
-import { btn, bindField, bumpDataVersion } from "../ui.js";
+import { btn, bindField, bumpDataVersion, requestHubRefresh } from "../ui.js";
 import {
   partitionBulkTargets,
   syncExplicitRenameToHerdr,
@@ -64,11 +64,7 @@ export function submitRenameTerminal(view, cx) {
         body: cleaned ? `${addr} -> ${cleaned}` : `${addr} restored to default name`,
         level: "success",
       });
-      if (typeof view.refreshHubAfterMutation === "function") {
-        void view.refreshHubAfterMutation().catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
       if (ovId) {
         closed = true;
         closeOverlay(ovId);

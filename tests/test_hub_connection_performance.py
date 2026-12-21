@@ -137,7 +137,9 @@ def test_snapshot_304_skips_bd_and_locks_and_200_releases_locks_before_sqlite(
         assert bd.list_issues_calls == 1
         assert bd.list_ready_calls == 1
         assert ctx.has_fresh_bd_snapshot() is True
-        assert lock_states_during_sqlite == [(False, False)]
+        # INV-HUB-17 / C-013: snapshot_lock stays held across store.snapshot_state()
+        # for atomic roster+ETag capture; activity_lock is released before SQLite.
+        assert lock_states_during_sqlite == [(True, False)]
 
         # 304 fast path must not hit bd serve or block on activity_lock / db.lock.
         result_box: list[int] = []

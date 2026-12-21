@@ -7,12 +7,13 @@ from collections.abc import Sequence
 from typing import Any
 
 from herdr_team._worktree_probe import (
+    GIT_STATUS_PORCELAIN_ALL,
     WorktreeError,
     _run_cmd,
     normalize_worktree_path,
+    qualify_local_branch_ref,
 )
 from herdr_team._worktree_removal import (
-    _DISALLOWED_BRANCH_REFS,
     _parse_porcelain_path,
     inspect_branch_status,
 )
@@ -24,25 +25,15 @@ from herdr_team.identity import (
     resolve_observer_machine_route,
 )
 
-_INVALID_BRANCH_CHARS = ("~", "^", ":", "?", "*", "[", "\\")
 _CONFLICT_IN_RE = re.compile(r"^CONFLICT\s*\([^)]*\):.*?\bin\s+(.+)$")
 
 
 def validate_merge_branch(branch: str | None) -> str:
     """Validate a git branch name for safe use in merge commands."""
     clean = (branch or "").strip()
-    if (
-        not clean
-        or clean in _DISALLOWED_BRANCH_REFS
-        or clean.startswith(("-", "/"))
-        or clean.endswith(("/", ".", ".lock"))
-        or ".." in clean
-        or "//" in clean
-        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean)
-        or any(ch in clean for ch in _INVALID_BRANCH_CHARS)
-    ):
-        raise WorktreeError(f"Refusing invalid branch name: '{clean or ''}'")
-    return clean
+    if clean.startswith("refs/"):
+        raise WorktreeError(f"Refusing invalid branch name: '{clean}'")
+    return qualify_local_branch_ref(clean).removeprefix("refs/heads/")
 
 
 def _parse_merge_tree_conflicts(output: str) -> list[str]:
@@ -93,7 +84,7 @@ def inspect_repo_merge_state(
     into_branch = (getattr(head_proc, "stdout", "") or "").strip() or "HEAD"
     detached_head = into_branch == "HEAD"
 
-    status_proc = _run_cmd(["git", "status", "--porcelain", "--ignore-submodules=none"], **kw)
+    status_proc = _run_cmd(list(GIT_STATUS_PORCELAIN_ALL), **kw)
     if int(getattr(status_proc, "returncode", 1)) != 0:
         err = (getattr(status_proc, "stderr", "") or getattr(status_proc, "stdout", "") or "git status failed").strip()
         raise WorktreeError(err)
@@ -128,7 +119,7 @@ def inspect_repo_merge_state(
             "committed_files": [],
         }
 
-    ref_name = f"refs/heads/{clean_branch}"
+    ref_name = qualify_local_branch_ref(clean_branch)
     clean_base = (base_commit or "").strip()
     diff_range = (
         f"{clean_base}...{ref_name}" if (clean_base and not clean_base.startswith("-")) else f"HEAD...{ref_name}"
@@ -188,7 +179,7 @@ def inspect_run_changed_files(
     try:
         if wt and run.get("worktree_kept", True):
             kw: dict[str, Any] = {"machine": machine, "cwd": wt, "runner": runner}
-            st_proc = _run_cmd(["git", "status", "--porcelain", "--ignore-submodules=none"], **kw)
+            st_proc = _run_cmd(list(GIT_STATUS_PORCELAIN_ALL), **kw)
             if int(getattr(st_proc, "returncode", 1)) == 0:
                 for line in (getattr(st_proc, "stdout", "") or "").splitlines():
                     p = _parse_porcelain_path(line)
@@ -202,7 +193,7 @@ def inspect_run_changed_files(
                             committed.add(line.strip())
         elif repo and branch:
             clean_branch = validate_merge_branch(branch)
-            ref_name = f"refs/heads/{clean_branch}"
+            ref_name = qualify_local_branch_ref(clean_branch)
             diff_range = (
                 f"{base_commit}...{ref_name}"
                 if (base_commit and not base_commit.startswith("-"))
@@ -363,9 +354,10 @@ def execute_git_merge(
     if not clean_repo:
         raise WorktreeError("Repository path is empty.")
     clean_branch = validate_merge_branch(branch)
+    ref_name = qualify_local_branch_ref(clean_branch)
     kw: dict[str, Any] = {"machine": machine, "cwd": clean_repo, "runner": runner}
 
-    proc = _run_cmd(["git", "merge", "--no-ff", "--", clean_branch], **kw)
+    proc = _run_cmd(["git", "merge", "--no-ff", "--", ref_name], **kw)
     rc = int(getattr(proc, "returncode", 1))
     if rc != 0:
         err_msg = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"git merge failed ({rc})").strip()

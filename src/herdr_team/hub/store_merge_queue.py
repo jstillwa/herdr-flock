@@ -55,6 +55,7 @@ class MergeQueueRepo:
             "project": str(d.get("project") or ""),
             "branch": str(d["branch"]),
             "base_branch": str(d.get("base_branch") or "main"),
+            "require_checked_out_base": bool(d.get("require_checked_out_base", 0)),
             "worktree": str(d.get("worktree") or ""),
             "verify_cmd": str(d.get("verify_cmd") or ""),
             "allow_unverified": bool(d.get("allow_unverified", 0)),
@@ -80,12 +81,37 @@ class MergeQueueRepo:
             "completed_at": d.get("completed_at"),
         }
 
+    @staticmethod
+    def _find_active_duplicate_locked(
+        conn: sqlite3.Connection,
+        *,
+        repo_key: str,
+        branch: str,
+        bead_id: str,
+        exclude_id: str = "",
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            """
+            SELECT * FROM merge_queue
+            WHERE status IN ('queued', 'processing')
+              AND (? = '' OR id != ?)
+              AND (
+                (repo_key = ? AND branch = ?)
+                OR (? != '' AND bead_id = ?)
+              )
+            ORDER BY created_at ASC, rowid ASC
+            LIMIT 1
+            """,
+            (exclude_id, exclude_id, repo_key, branch, bead_id, bead_id),
+        ).fetchone()
+
     def enqueue_merge_queue_item(
         self,
         *,
         repo: str,
         branch: str,
         base_branch: str = "main",
+        require_checked_out_base: bool = False,
         worktree: str = "",
         machine: str = "",
         run_id: str = "",
@@ -127,19 +153,12 @@ class MergeQueueRepo:
         now = _utc_iso()
         item_id = secrets.token_hex(6)
         with self.db.tx(bump_revision=False) as conn:
-            dup_row = conn.execute(
-                """
-                SELECT * FROM merge_queue
-                WHERE status IN ('queued', 'processing')
-                  AND (
-                    (repo_key = ? AND branch = ?)
-                    OR (? != '' AND bead_id = ?)
-                  )
-                ORDER BY created_at ASC, rowid ASC
-                LIMIT 1
-                """,
-                (repo_key, clean_branch, clean_bead_id, clean_bead_id),
-            ).fetchone()
+            dup_row = self._find_active_duplicate_locked(
+                conn,
+                repo_key=repo_key,
+                branch=clean_branch,
+                bead_id=clean_bead_id,
+            )
             if dup_row is not None:
                 return 409, {
                     "detail": "merge_already_queued",
@@ -150,10 +169,10 @@ class MergeQueueRepo:
                 """
                 INSERT INTO merge_queue (
                     id, repo, repo_key, machine, run_id, bead_id, agent, terminal,
-                    lead_addr, project, branch, base_branch, worktree, verify_cmd,
+                    lead_addr, project, branch, base_branch, require_checked_out_base, worktree, verify_cmd,
                     allow_unverified, close_on_merge, yes, status, phase, attempt, max_attempts,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?)
                 """,
                 (
                     item_id,
@@ -168,6 +187,7 @@ class MergeQueueRepo:
                     clean_project,
                     clean_branch,
                     clean_base,
+                    1 if require_checked_out_base else 0,
                     clean_wt,
                     clean_verify,
                     1 if allow_unverified else 0,
@@ -492,6 +512,18 @@ class MergeQueueRepo:
                 return 409, {
                     "detail": f"cannot_retry_status:{cur_status}",
                     "item": self._row_to_merge_queue_item(row),
+                }
+            dup_row = self._find_active_duplicate_locked(
+                conn,
+                repo_key=str(row["repo_key"]),
+                branch=str(row["branch"]),
+                bead_id=str(row["bead_id"] or ""),
+                exclude_id=item_id,
+            )
+            if dup_row is not None:
+                return 409, {
+                    "detail": "merge_already_queued",
+                    "existing": self._row_to_merge_queue_item(dup_row),
                 }
             eff_verify = row["verify_cmd"] if verify_cmd is None else str(verify_cmd).strip()
             eff_allow = row["allow_unverified"] if allow_unverified is None else (1 if allow_unverified else 0)

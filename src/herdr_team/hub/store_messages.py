@@ -17,9 +17,13 @@ from herdr_team.hub.identity_repairs import attach_repair_metadata
 from herdr_team.hub.store_messages_delivery import (
     _MESSAGE_STATUSES,
     ack_message_delivery,
+    check_claim_fence_and_fifo_conn,
     delete_message,
     expand_terminal_variants,
+    find_silence_evidence_conn,
+    list_exit_candidates_conn,
     reclaim_expired_leases_locked,
+    resolve_replacement_run_id_conn,
     resolve_retarget_destination,
     update_message,
 )
@@ -58,7 +62,12 @@ class MessagesRepo:
         status: str | None = None,
         project: str | None = None,
         to_addr: str | None = None,
+        order: str = "desc",
     ) -> list[dict[str, Any]]:
+        clean_order = str(order or "desc").strip().lower()
+        if clean_order not in ("asc", "desc"):
+            raise _BadRequest(f"invalid_message_order: {order}")
+        order_sql = "ASC" if clean_order == "asc" else "DESC"
         clauses: list[str] = []
         params: list[Any] = []
         for col, val in (("bead_id", bead_id), ("status", status), ("project", project), ("to_addr", to_addr)):
@@ -74,8 +83,8 @@ class MessagesRepo:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(_clamp_limit(limit))
         rows = self.db.conn.execute(
-            f"SELECT * FROM messages {where} ORDER BY created_at DESC LIMIT ?", params
-        ).fetchall()  # nosec B608  # where built from hardcoded column predicates
+            f"SELECT * FROM messages {where} ORDER BY created_at {order_sql}, rowid {order_sql} LIMIT ?", params
+        ).fetchall()  # nosec B608  # where built from hardcoded column predicates and order_sql is ASC/DESC
         return attach_repair_metadata(self.db.conn, "messages", [self.row_to_message(r) for r in rows])
 
     def list_messages(
@@ -86,6 +95,7 @@ class MessagesRepo:
         status: str | None = None,
         project: str | None = None,
         to_addr: str | None = None,
+        order: str = "desc",
     ) -> list[dict[str, Any]]:
         with self.db.lock:
             return self.list_messages_locked(
@@ -95,7 +105,39 @@ class MessagesRepo:
                 status=status,
                 project=project,
                 to_addr=to_addr,
+                order=order,
             )
+
+    def list_pending_dispatch_beads_for_run(self, run_id: str) -> set[str]:
+        """Return all bead IDs with queued or delivering dispatches for a specific run."""
+        clean_run_id = str(run_id or "").strip()
+        if not clean_run_id:
+            return set()
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                """
+                SELECT DISTINCT TRIM(bead_id) AS bead_id
+                FROM messages
+                WHERE run_id = ?
+                  AND kind = 'dispatch'
+                  AND status IN ('queued', 'delivering')
+                  AND TRIM(bead_id) != ''
+                """,
+                (clean_run_id,),
+            ).fetchall()
+        return {str(r["bead_id"]) for r in rows}
+
+    def list_exit_candidates(self, *, run_id: str, bare_term: str, limit: int = 200) -> list[dict[str, Any]]:
+        """Return recent note/request messages that may be an `/exit` command targeting a run."""
+        with self.db.lock:
+            return list_exit_candidates_conn(self.db.conn, run_id=run_id, bare_term=bare_term, limit=limit)
+
+    def find_silence_evidence(
+        self, *, run_id: str, bare_ids: Iterable[str]
+    ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Atomically fetch pending recipients, delivered requests, replies, and questions."""
+        with self.db.lock:
+            return find_silence_evidence_conn(self.db.conn, run_id=run_id, bare_ids=list(bare_ids))
 
     def list_queued_messages(self, limit: int = 200) -> list[dict[str, Any]]:
         with self.db.lock:
@@ -231,6 +273,8 @@ class MessagesRepo:
     ) -> tuple[list[str], list[Any], str, str]:
         if status not in _MESSAGE_STATUSES:
             raise _BadRequest(f"invalid_message_status: {status}")
+        if status == "delivering":
+            raise _BadRequest("cannot_set_delivering_without_claim")
         if self.db.strict_identity:
             validate_message_identity(from_addr, to_addr)
         eff_attempts = _parse_int(attempts, "attempts", default=0, minimum=0)
@@ -405,14 +449,17 @@ class MessagesRepo:
         lease_sec: float = _DEFAULT_MESSAGE_LEASE_SEC,
         require_fifo: bool = False,
         target_aliases: list[str] | tuple[str, ...] | set[str] | None = None,
+        expected_to_addrs: list[str] | tuple[str, ...] | set[str] | None = None,
         now_iso: str | None = None,
+        force_now: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         clean_owner = (owner or "").strip() or "client"
         eff_lease = max(0.01, min(3600.0, float(lease_sec)))
-        ref = _parse_iso(now_iso) if now_iso else _utc_now()
-        lease_until = _utc_iso(ref + timedelta(seconds=eff_lease))
+        forced_ref = _parse_iso(now_iso) if (now_iso and force_now) else None
         token = secrets.token_hex(8)
         with self.db.tx(bump_revision=False) as conn:
+            ref = forced_ref if forced_ref is not None else _utc_now()
+            lease_until = _utc_iso(ref + timedelta(seconds=eff_lease))
             reclaimed = reclaim_expired_leases_locked(self.db, conn, ref)
             row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
             if row is None:
@@ -432,39 +479,32 @@ class MessagesRepo:
                     "message": self.row_to_message(row),
                 }
             status = str(row["status"])
-            if status == "delivering":
-                if reclaimed:
-                    self.db.advance_revision_locked()
-                else:
-                    conn.execute("ROLLBACK")
-                return 409, {"detail": "message_already_delivering", "message": dict(row)}
-            if status == "delivered":
-                if reclaimed:
-                    self.db.advance_revision_locked()
-                else:
-                    conn.execute("ROLLBACK")
-                return 409, {"detail": "message_already_delivered", "message": dict(row)}
             if status != "queued":
+                detail = (
+                    "message_already_delivering"
+                    if status == "delivering"
+                    else ("message_already_delivered" if status == "delivered" else "message_not_queued")
+                )
                 if reclaimed:
                     self.db.advance_revision_locked()
                 else:
                     conn.execute("ROLLBACK")
-                return 409, {"detail": "message_not_queued", "message": dict(row)}
+                return 409, {"detail": detail, "message": dict(row)}
 
-            if require_fifo:
-                aliases = {str(a).strip() for a in (target_aliases or ()) if str(a).strip()}
-                aliases.add(str(row["to_addr"]).strip())
-                slots = ", ".join("?" for _ in aliases)
-                in_flight = conn.execute(
-                    f"SELECT id FROM messages WHERE status = 'delivering' AND to_addr IN ({slots}) LIMIT 1",  # nosec B608  # slots is '?' placeholders
-                    tuple(sorted(aliases)),
-                ).fetchone()
-                if in_flight is not None:
-                    if reclaimed:
-                        self.db.advance_revision_locked()
-                    else:
-                        conn.execute("ROLLBACK")
-                    return 409, {"detail": "target_delivery_in_progress", "message": dict(row)}
+            fifo_err = check_claim_fence_and_fifo_conn(
+                conn,
+                msg_id=msg_id,
+                row=row,
+                require_fifo=require_fifo,
+                target_aliases=target_aliases,
+                expected_to_addrs=expected_to_addrs,
+            )
+            if fifo_err is not None:
+                if reclaimed:
+                    self.db.advance_revision_locked()
+                else:
+                    conn.execute("ROLLBACK")
+                return 409, fifo_err
 
             new_attempts = int(row["attempts"] or 0) + 1
             cur = conn.execute(
@@ -562,6 +602,7 @@ class MessagesRepo:
         to_terminal: str,
         to_machine: str = "",
         *,
+        to_run_id: str = "",
         project: str | None = None,
         now_iso: str | None = None,
     ) -> dict[str, Any]:
@@ -570,6 +611,7 @@ class MessagesRepo:
             from_terminals,
             to_terminal,
             to_machine,
+            to_run_id=to_run_id,
             project=project,
             now_iso=now_iso,
         )
@@ -582,6 +624,7 @@ def _retarget_messages_conn(
     to_terminal: str,
     to_machine: str = "",
     *,
+    to_run_id: str = "",
     project: str | None = None,
     now_iso: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
@@ -590,6 +633,19 @@ def _retarget_messages_conn(
         to_machine,
         strict_identity=db.strict_identity,
     )
+    if to_run_id is None:
+        clean_to_run_id = ""
+    elif isinstance(to_run_id, str):
+        clean_to_run_id = to_run_id.strip()
+    else:
+        raise _BadRequest("to_run_id_must_be_string")
+    if clean_to_run_id:
+        to_run_row = conn.execute("SELECT id, status FROM runs WHERE id = ?", (clean_to_run_id,)).fetchone()
+        if to_run_row is None:
+            raise _BadRequest(f"to_run_id_not_found: {clean_to_run_id}")
+        if str(to_run_row["status"] or "") not in ("starting", "running"):
+            raise _BadRequest(f"to_run_id_not_active: {clean_to_run_id}")
+        clean_to_run_id = str(to_run_row["id"])
     variants = sorted(expand_terminal_variants(from_terminals))
     if not variants:
         return {
@@ -599,6 +655,7 @@ def _retarget_messages_conn(
             "reclaimed_ids": [],
             "to_terminal": eff_terminal,
             "to_machine": eff_machine,
+            "to_run_id": clean_to_run_id,
         }, False
 
     ref = _parse_iso(now_iso) if now_iso else _utc_now()
@@ -617,7 +674,7 @@ def _retarget_messages_conn(
         params.append(clean_project)
 
     rows = conn.execute(
-        f"SELECT id, run_id, bead_id, to_addr FROM messages WHERE {' AND '.join(clauses)} ORDER BY created_at ASC, rowid ASC",  # nosec B608  # clauses built from hardcoded predicates and '?' slots
+        f"SELECT id, run_id, bead_id, to_addr, kind, project FROM messages WHERE {' AND '.join(clauses)} ORDER BY created_at ASC, rowid ASC",  # nosec B608  # clauses built from hardcoded predicates and '?' slots
         params,
     ).fetchall()
 
@@ -626,10 +683,22 @@ def _retarget_messages_conn(
     for row in rows:
         msg_id = str(row["id"])
         old_to = str(row["to_addr"] or "")
+        old_run_id = str(row["run_id"] or "")
+        if str(row["kind"] or "") == "dispatch":
+            new_run_id = clean_to_run_id or resolve_replacement_run_id_conn(
+                conn,
+                old_run_id=old_run_id,
+                eff_terminal=eff_terminal,
+                eff_machine=eff_machine,
+                row_project=str(row["project"] or ""),
+            )
+        else:
+            new_run_id = old_run_id
         cur = conn.execute(
             """
             UPDATE messages
             SET to_addr = ?,
+                run_id = ?,
                 next_retry_at = NULL,
                 bounced_to = '',
                 delivery_owner = '',
@@ -637,19 +706,21 @@ def _retarget_messages_conn(
                 lease_expires_at = NULL
             WHERE id = ? AND status = 'queued'
             """,
-            (eff_terminal, msg_id),
+            (eff_terminal, new_run_id, msg_id),
         )
         if cur.rowcount > 0:
             retargeted_ids.append(msg_id)
             db.append_run_event_locked(
                 conn,
-                run_id=str(row["run_id"] or ""),
+                run_id=new_run_id or old_run_id,
                 kind="message.retargeted",
                 payload={
                     "message_id": msg_id,
                     "from_addr": old_to,
                     "to_addr": eff_terminal,
                     "to_machine": eff_machine,
+                    "from_run_id": old_run_id,
+                    "to_run_id": new_run_id,
                     "bead_id": str(row["bead_id"] or ""),
                 },
                 ts=now_ts,
@@ -663,6 +734,7 @@ def _retarget_messages_conn(
         "reclaimed_ids": reclaimed,
         "to_terminal": eff_terminal,
         "to_machine": eff_machine,
+        "to_run_id": clean_to_run_id,
     }, changed
 
 
@@ -672,6 +744,7 @@ def retarget_messages(
     to_terminal: str,
     to_machine: str = "",
     *,
+    to_run_id: str = "",
     project: str | None = None,
     now_iso: str | None = None,
 ) -> dict[str, Any]:
@@ -684,6 +757,7 @@ def retarget_messages(
             from_terminals,
             to_terminal,
             to_machine,
+            to_run_id=to_run_id,
             project=project,
             now_iso=now_iso,
         )
@@ -695,6 +769,7 @@ def retarget_messages(
             from_terminals,
             to_terminal,
             to_machine,
+            to_run_id=to_run_id,
             project=project,
             now_iso=now_iso,
         )

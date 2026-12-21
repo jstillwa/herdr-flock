@@ -710,6 +710,35 @@ class RunsRepo:
                 )
             return 200, row_to_run(updated)
 
+    def list_runs_by_terminal_suffix_conn(
+        self,
+        conn: sqlite3.Connection,
+        addr: str,
+        bare_id: str,
+    ) -> list[dict[str, Any]]:
+        """Return compact run records matching exact terminal or bare suffix using an open connection."""
+        rows = conn.execute(
+            "SELECT id, machine, terminal, status, identity_state "
+            "FROM runs "
+            "WHERE terminal = ? OR substr(terminal, instr(terminal, '/') + 1) = ?",
+            (addr, bare_id),
+        ).fetchall()
+        return [
+            {
+                "id": str(row["id"]),
+                "machine": str(row["machine"] or ""),
+                "terminal": str(row["terminal"] or ""),
+                "status": str(row["status"] or ""),
+                "identity_state": row_identity_state(row),
+            }
+            for row in rows
+        ]
+
+    def list_runs_by_terminal_suffix(self, addr: str, bare_id: str) -> list[dict[str, Any]]:
+        """Return compact run records matching exact terminal or bare suffix."""
+        with self.db.lock:
+            return self.list_runs_by_terminal_suffix_conn(self.db.conn, addr, bare_id)
+
 
 __all__ = [
     "DEFAULT_CRASH_REARM_COOLDOWN_SEC",

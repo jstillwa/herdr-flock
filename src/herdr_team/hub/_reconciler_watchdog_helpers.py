@@ -9,7 +9,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from herdr_team.herdr import HcRunner, hc_read
+from herdr_team.herdr import HcRunner, hc_interrupt, hc_read
+from herdr_team.hub._bd_ops import get_issue_brief, list_issues_filtered
 from herdr_team.hub._reconciler_exit_and_lead import resolve_live_lead_target
 from herdr_team.hub.store_core import HubStore
 from herdr_team.identity import (
@@ -346,6 +347,51 @@ def _can_notify_lead(
     )
 
 
+def _qualify_watchdog_sender(
+    run: dict[str, Any],
+    *,
+    index: TerminalIndex | None = None,
+) -> str:
+    raw_from_term = str(run.get("terminal") or "").strip()
+    if not raw_from_term:
+        return "watchdog"
+    try:
+        return (
+            qualify_run_terminal(
+                run.get("machine") or "",
+                raw_from_term,
+                identity_ctx=index.identity_ctx if index is not None else None,
+            )
+            or "watchdog"
+        )
+    except InvalidIdentityError:
+        return "watchdog"
+
+
+def _build_watchdog_report_message(
+    run: dict[str, Any],
+    body_text: str,
+    *,
+    to_addr: str,
+    to_agent: str,
+    status: str,
+    index: TerminalIndex | None = None,
+) -> dict[str, Any]:
+    return {
+        "from_addr": _qualify_watchdog_sender(run, index=index),
+        "to_addr": to_addr,
+        "from_agent": str(run.get("agent") or ""),
+        "to_agent": to_agent,
+        "project": str(run.get("project") or ""),
+        "bead_id": str(run.get("bead_id") or ""),
+        "run_id": str(run.get("id") or ""),
+        "kind": "report",
+        "mode": "send",
+        "status": status,
+        "body": f"[kind=report: terminal, do not reply with ack] {body_text}",
+    }
+
+
 def _prepare_lead_watchdog_notice(
     store: HubStore,
     run: dict[str, Any],
@@ -368,36 +414,14 @@ def _prepare_lead_watchdog_notice(
         return None
     normalized_to_addr, lead_run = resolved
     to_agent = str(lead_run.get("agent") or "").strip() if lead_run is not None else ""
-
-    raw_from_term = str(run.get("terminal") or "").strip()
-    if raw_from_term:
-        try:
-            from_addr = (
-                qualify_run_terminal(
-                    run.get("machine") or "",
-                    raw_from_term,
-                    identity_ctx=index.identity_ctx if index is not None else None,
-                )
-                or "watchdog"
-            )
-        except InvalidIdentityError:
-            from_addr = "watchdog"
-    else:
-        from_addr = "watchdog"
-
-    return {
-        "from_addr": from_addr,
-        "to_addr": normalized_to_addr,
-        "from_agent": str(run.get("agent") or ""),
-        "to_agent": to_agent,
-        "project": str(run.get("project") or ""),
-        "bead_id": str(run.get("bead_id") or ""),
-        "run_id": str(run.get("id") or ""),
-        "kind": "report",
-        "mode": "send",
-        "status": "queued",
-        "body": f"[kind=report: terminal, do not reply with ack] {body_text}",
-    }
+    return _build_watchdog_report_message(
+        run,
+        body_text,
+        to_addr=normalized_to_addr,
+        to_agent=to_agent,
+        status="queued",
+        index=index,
+    )
 
 
 def _prepare_human_watchdog_notice(
@@ -406,34 +430,14 @@ def _prepare_human_watchdog_notice(
     *,
     index: TerminalIndex | None = None,
 ) -> dict[str, Any]:
-    raw_from_term = str(run.get("terminal") or "").strip()
-    if raw_from_term:
-        try:
-            from_addr = (
-                qualify_run_terminal(
-                    run.get("machine") or "",
-                    raw_from_term,
-                    identity_ctx=index.identity_ctx if index is not None else None,
-                )
-                or "watchdog"
-            )
-        except InvalidIdentityError:
-            from_addr = "watchdog"
-    else:
-        from_addr = "watchdog"
-    return {
-        "from_addr": from_addr,
-        "to_addr": HUMAN_SENTINEL,
-        "from_agent": str(run.get("agent") or ""),
-        "to_agent": HUMAN_SENTINEL,
-        "project": str(run.get("project") or ""),
-        "bead_id": str(run.get("bead_id") or ""),
-        "run_id": str(run.get("id") or ""),
-        "kind": "report",
-        "mode": "send",
-        "status": "delivered",
-        "body": f"[kind=report: terminal, do not reply with ack] {body_text}",
-    }
+    return _build_watchdog_report_message(
+        run,
+        body_text,
+        to_addr=HUMAN_SENTINEL,
+        to_agent=HUMAN_SENTINEL,
+        status="delivered",
+        index=index,
+    )
 
 
 def _lookup_terminal_activity(
@@ -537,52 +541,41 @@ def _bead_has_open_children(
 
     has_open = False
     saw_authoritative = False
-    get_issue = getattr(bd_client, "get_issue", None)
-    if callable(get_issue):
+    if callable(getattr(bd_client, "get_issue", None)):
         try:
-            try:
-                issue = get_issue(
-                    clean_bead,
-                    include_comments=False,
-                    include_dependents=True,
-                    brief_deps=True,
-                )
-            except TypeError:
-                issue = get_issue(clean_bead)
+            issue = get_issue_brief(
+                bd_client,
+                clean_bead,
+                include_comments=False,
+                include_dependents=True,
+                brief_deps=True,
+            )
             if isinstance(issue, dict):
                 has_open, saw_authoritative = _issue_has_open_children(issue, clean_bead)
         except Exception:
             cache[clean_bead] = False
             return False
 
-    if not has_open and not saw_authoritative:
-        list_issues = getattr(bd_client, "list_issues", None)
-        if callable(list_issues):
-            try:
-                try:
-                    items = list_issues(all_issues=False, parent=clean_bead, brief=True)
-                except TypeError:
-                    try:
-                        items = list_issues(all_issues=False, parent=clean_bead)
-                    except TypeError:
-                        items = list_issues(parent=clean_bead)
-                if isinstance(items, list):
-                    prefix = f"{clean_bead}."
-                    for item in items:
-                        if not isinstance(item, dict):
-                            continue
-                        cid = str(item.get("id") or "").strip()
-                        if not cid or cid == clean_bead:
-                            continue
-                        status = str(item.get("status") or "").strip().lower()
-                        if status == "closed":
-                            continue
-                        parent_val = str(item.get("parent_id") or item.get("parent") or "").strip()
-                        if parent_val == clean_bead or cid.startswith(prefix):
-                            has_open = True
-                            break
-            except Exception:
-                has_open = False
+    if not has_open and not saw_authoritative and callable(getattr(bd_client, "list_issues", None)):
+        try:
+            items = list_issues_filtered(bd_client, all_issues=False, parent=clean_bead, brief=True)
+            if isinstance(items, list):
+                prefix = f"{clean_bead}."
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    cid = str(item.get("id") or "").strip()
+                    if not cid or cid == clean_bead:
+                        continue
+                    status = str(item.get("status") or "").strip().lower()
+                    if status == "closed":
+                        continue
+                    parent_val = str(item.get("parent_id") or item.get("parent") or "").strip()
+                    if parent_val == clean_bead or cid.startswith(prefix):
+                        has_open = True
+                        break
+        except Exception:
+            has_open = False
 
     cache[clean_bead] = has_open
     return has_open
@@ -635,7 +628,9 @@ class ReconcileTick:
     errors: list[str] = field(default_factory=list)
 
 
-_LEAD_ROLES: frozenset[str] = frozenset({"team lead", "lead", "orchestrator"})
+LEAD_ROLES: frozenset[str] = frozenset({"team lead", "lead", "orchestrator"})
+LEAD_ROLE_LABEL_VALUES: tuple[str, ...] = ("Team Lead", "team lead", "Lead", "lead", "Orchestrator", "orchestrator")
+_LEAD_ROLES = LEAD_ROLES
 
 
 def _is_truthy_label(val: Any) -> bool:
@@ -737,6 +732,31 @@ def _reset_non_working_activity(
     if reset_idle_turn:
         kwargs["notified_idle_turn"] = -1
     return tick.store.update_run_activity(run_id, **kwargs)
+
+
+def _dispatch_hc_interrupt(
+    tick: ReconcileTick,
+    addr: str,
+    *,
+    error_prefix: str = "breaker_interrupt",
+    run_id: str = "",
+) -> bool:
+    """Dispatch an `hc interrupt` to `addr`; return True iff invoked without error."""
+    target = str(addr or "").strip()
+    if not target:
+        return False
+    try:
+        if tick.hc_interrupter is not None:
+            tick.hc_interrupter(target)
+        elif tick.hc_runner is not None:
+            hc_interrupt(target, runner=tick.hc_runner)
+        else:
+            hc_interrupt(target)
+        return True
+    except Exception as exc:
+        label = f"{error_prefix}:{run_id}:{target}" if run_id else f"{error_prefix}:{target}"
+        tick.errors.append(f"{label}: {exc}")
+        return False
 
 
 def _effective_working_watchdog_sec(

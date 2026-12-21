@@ -30,6 +30,7 @@ import {
   panelHeader,
   renderMarkdownBox,
   toggleExpandedKey,
+  requestHubRefresh,
 } from "./ui.js";
 import {
   iconPath,
@@ -176,8 +177,7 @@ function deleteMemoryEntry(view, mem, item, isBd, evCx) {
           commitOverlayInState(view.client, spec, token);
         }
         clearPendingOverlay(view.client, spec.entityType, spec.entityId, token);
-        if (typeof view.refreshHubAfterMutation === "function") await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        else view.bumpRefresh();
+        requestHubRefresh(view);
       }
       mem.status = `Deleted "${item.title}"`;
     },
@@ -281,12 +281,8 @@ function renderMemoryCard(view, t, state, item, focusedCtx) {
               ) {
                 evCx.spawn(async (asyncCx) => {
                   try {
-                    await view.client.getAgentState(item.owner, item.scope || "global", makeSleepOpts(asyncCx));
-                    if (typeof view.refreshHubAfterMutation === "function") {
-                      await view.refreshHubAfterMutation(makeSleepOpts(asyncCx)).catch(() => null);
-                    } else {
-                      view.bumpRefresh();
-                    }
+                    await view.client.getAgentState(item.owner, makeSleepOpts(asyncCx));
+                    requestHubRefresh(view);
                   } catch {
                     // Keep preview content if full state fetch fails.
                   } finally {
@@ -318,7 +314,6 @@ function renderMemoryCard(view, t, state, item, focusedCtx) {
                 if (item.isSummary && typeof view.client?.getAgentState === "function") {
                   const fullRec = await view.client.getAgentState(
                     item.owner,
-                    "global",
                     sleepOpts,
                   );
                   fullContent = String(fullRec?.memory_md || item.content || "");
@@ -341,11 +336,7 @@ function renderMemoryCard(view, t, state, item, focusedCtx) {
                 if (!res.ok) mem.error = res.error || "Send failed";
                 else {
                   mem.status = `Sent "${item.title}" to ${focusedCtx.address}`;
-                  if (typeof view.refreshHubAfterMutation === "function") {
-                    await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-                  } else {
-                    view.bumpRefresh();
-                  }
+                  requestHubRefresh(view);
                 }
               });
             },
@@ -478,11 +469,7 @@ function renderMemoryHeaderActions(view, t, state, mem, { canAdd, hasCopilot, is
                 mem.status = res?.proposal
                   ? `Memory upkeep digest posted to Inbox (${res.summary || res.proposal.id})`
                   : (res?.summary || "All role memories and .agent/project/ docs are current.");
-                if (typeof view.refreshHubAfterMutation === "function") {
-                  await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-                } else {
-                  view.bumpRefresh();
-                }
+                requestHubRefresh(view);
               });
             },
             tooltip: "Run Shepherd memory tightening pass and post digest card to Inbox",

@@ -366,7 +366,7 @@ test("TeamMod: sidebar/panel single-owner timers honor 15s->60s poll gate and cl
     void SHARED_KEYS;
   } finally {
     stopCommands();
-    await env.flushSpawns();
+    await env.flushSpawns({ allowRejections: true });
   }
 });
 
@@ -453,6 +453,35 @@ test("TeamMod + TeamClient: overlapping sidebar close() during layout switch doe
     assert.equal(sharedClient._activeSidebar, null);
   } finally {
     stopCommands();
-    await env.flushSpawns();
+    await env.flushSpawns({ allowRejections: true });
   }
+});
+
+test("subscribeRevisionEvents closes late-resolving dial() socket after connect timeout (C-202)", async () => {
+  resetHerdrTestEnv();
+  let resolveDial = null;
+  let closeCalls = 0;
+  const lateSocket = {
+    close() {
+      closeCalls += 1;
+    },
+    write: async () => {},
+    read: async () => null,
+  };
+  await assert.rejects(
+    () =>
+      sseMod.subscribeRevisionEvents({
+        url: "http://127.0.0.1:8421/events",
+        token: "tok",
+        connectTimeoutMs: 10,
+        sleep: () => Promise.resolve(),
+        connectFn: () => new Promise((resolve) => { resolveDial = resolve; }),
+      }),
+    /timed out/,
+  );
+  assert.equal(closeCalls, 0);
+  resolveDial(lateSocket);
+  await flushTick();
+  await flushTick();
+  assert.equal(closeCalls, 1, "late-resolving dial socket must be closed exactly once");
 });

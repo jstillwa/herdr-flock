@@ -8,7 +8,7 @@ import sqlite3
 from typing import Any
 
 from herdr_team.agents import ROLE_MEMORY_CHAR_LIMIT, validate_agent_slug
-from herdr_team.core.errors import _BadRequest, _clamp_limit, _parse_bool
+from herdr_team.core.errors import _BadRequest, _clamp_limit, _Conflict, _parse_bool
 from herdr_team.core.time import _utc_iso
 from herdr_team.hub.db import HubDatabase
 from herdr_team.teams import TEAM_SLUG_RE, VALID_LAUNCH_MODES, team_from_dict, team_to_dict, validate_project_slug
@@ -327,11 +327,14 @@ class StateRepo:
         *,
         scope: str = "global",
         memory_md: str = "",
+        expected_memory_md: str | None = None,
     ) -> dict[str, Any]:
         clean_agent = validate_agent_slug(agent)
         self._validate_global_memory_scope(scope)
         if not isinstance(memory_md, str):
             raise _BadRequest("memory_md_must_be_string")
+        if expected_memory_md is not None and not isinstance(expected_memory_md, str):
+            raise _BadRequest("expected_memory_md_must_be_string")
         if len(memory_md) > ROLE_MEMORY_CHAR_LIMIT:
             raise _BadRequest(
                 f"role_memory_too_large: {len(memory_md)} chars exceeds budget of {ROLE_MEMORY_CHAR_LIMIT} chars; "
@@ -339,6 +342,14 @@ class StateRepo:
             )
         now = _utc_iso()
         with self.db.tx() as conn:
+            if expected_memory_md is not None:
+                cur_row = conn.execute(
+                    "SELECT memory_md FROM agent_state WHERE scope = 'global' AND agent = ?",
+                    (clean_agent,),
+                ).fetchone()
+                cur_md = str(cur_row["memory_md"] or "") if cur_row is not None else ""
+                if cur_md != expected_memory_md:
+                    raise _Conflict(f"role_memory_modified_since_proposal: {clean_agent}")
             conn.execute(
                 """
                 INSERT INTO agent_state (scope, agent, memory_md, updated_at)

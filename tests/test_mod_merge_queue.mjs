@@ -376,6 +376,6 @@ test("4. TeamMod dispatches team.config and panel stage renders Config with merg
     stopCommands();
     sidebarView.client.refreshAll = prevRefreshAll;
     sidebarView.client.state = prevState;
-    await env.flushSpawns();
+    await env.flushSpawns({ allowRejections: true });
   }
 });

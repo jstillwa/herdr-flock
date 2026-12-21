@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 
 from herdr_team.core.errors import _BadRequest, _clamp_limit, _parse_bool
 from herdr_team.hub.context import HubContext
-from herdr_team.hub.http import _parse_json_object
+from herdr_team.hub.http import _parse_json_object, save_file_then_upsert
 from herdr_team.teams import (
     TEAM_SLUG_RE,
     delete_team_file,
@@ -58,27 +58,14 @@ def build_router(ctx: HubContext) -> APIRouter:
                 preset = team_from_dict(body)
             except ValueError as exc:
                 raise _BadRequest(str(exc)) from exc
-            with ctx.snapshot_lock:
-                backup: tuple[Path, bytes | None] | None = None
-                if ctx.teams_dir is not None:
-                    dest_path = Path(ctx.teams_dir).expanduser() / f"{preset.slug}.yaml"
-                    prior_bytes = dest_path.read_bytes() if dest_path.is_file() else None
-                    backup = (dest_path, prior_bytes)
-                    save_team_file(preset, ctx.teams_dir)
-                try:
-                    saved = ctx.store.upsert_team(body)
-                except BaseException:
-                    if backup is not None:
-                        dest_path, prior_bytes = backup
-                        try:
-                            if prior_bytes is None:
-                                dest_path.unlink(missing_ok=True)
-                            else:
-                                dest_path.write_bytes(prior_bytes)
-                        except OSError:
-                            pass
-                    raise
-                ctx.refresh_roster_cache_locked()
+            teams_dir = ctx.teams_dir
+            dest_path = Path(teams_dir).expanduser() / f"{preset.slug}.yaml" if teams_dir is not None else None
+            saved = save_file_then_upsert(
+                ctx,
+                dest_path,
+                lambda: save_team_file(preset, teams_dir) if teams_dir is not None else None,
+                lambda: ctx.store.upsert_team(body),
+            )
             payload = dict(saved)
             payload["yaml"] = team_to_yaml(team_from_dict(saved))
             return payload

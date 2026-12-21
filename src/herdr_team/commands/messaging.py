@@ -182,6 +182,35 @@ def _resolve_send_target(
     return resolved, canonical
 
 
+def _label_needs_human_best_effort(bd_client: Any, bead_id: str) -> tuple[bool, str]:
+    if bd_client is None or not bead_id:
+        return False, ("bd_client unavailable" if bead_id else "")
+    try:
+        bd_client.add_label(bead_id, STAGE_NEEDS_HUMAN)
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _raise_max_hops_exceeded(bd_client: Any, *, run_id: str, bead_id: str) -> Any:
+    labeled, label_err = _label_needs_human_best_effort(bd_client, bead_id)
+    if labeled:
+        msg = f"Advisory max_hops exceeded; labeled bead {STAGE_NEEDS_HUMAN}"
+    elif label_err:
+        msg = f"Advisory max_hops exceeded; failed to label bead {STAGE_NEEDS_HUMAN} ({label_err})"
+    else:
+        msg = "Advisory max_hops exceeded"
+    payload: dict[str, Any] = {
+        "error": "max_hops_exceeded",
+        "run_id": run_id,
+        "bead_id": bead_id,
+        "labeled_needs_human": labeled,
+    }
+    if label_err:
+        payload["label_error"] = label_err
+    raise CliError(msg, payload=payload)
+
+
 def _recipient_has_pending_messages(
     *,
     hub_client: HubClient,
@@ -195,7 +224,11 @@ def _recipient_has_pending_messages(
     list_fn = getattr(hub_client, "list_messages", None)
     if not callable(list_fn):
         return False
-    pending = list(list_fn(status="queued", limit=500) or []) + list(list_fn(status="delivering", limit=500) or [])
+    addrs = list(dict.fromkeys(a for a in (canonical_to, logged_to_addr, resolved_target) if str(a or "").strip()))
+    pending: list[dict[str, Any]] = []
+    for st in ("queued", "delivering"):
+        for addr in addrs:
+            pending.extend(list_fn(status=st, to_addr=addr, limit=1, order="asc") or [])
     if not pending:
         return False
     eff_index = index or TerminalIndex.from_snapshot(
@@ -343,19 +376,7 @@ def send_message(
         max_hops = int(resolved_run.get("max_hops") or 0)
         current_hops = int(resolved_run.get("hops") or 0)
         if max_hops > 0 and current_hops >= max_hops:
-            if bd_client is not None and effective_bead_id:
-                try:
-                    bd_client.add_label(effective_bead_id, STAGE_NEEDS_HUMAN)
-                except Exception:
-                    pass
-            raise CliError(
-                f"Advisory max_hops exceeded; labeled bead {STAGE_NEEDS_HUMAN}",
-                payload={
-                    "error": "max_hops_exceeded",
-                    "run_id": effective_run_id,
-                    "bead_id": effective_bead_id,
-                },
-            )
+            _raise_max_hops_exceeded(bd_client, run_id=effective_run_id, bead_id=effective_bead_id)
 
     meta = _resolve_message_metadata(
         hub_client,
@@ -380,19 +401,10 @@ def send_message(
                 hub_client.hop(effective_run_id, action="increment")
             except HubError as exc:
                 if exc.status_code == 409:
-                    if bd_client is not None and effective_bead_id:
-                        try:
-                            bd_client.add_label(effective_bead_id, STAGE_NEEDS_HUMAN)
-                        except Exception:
-                            pass
-                    raise CliError(
-                        f"Advisory max_hops exceeded; labeled bead {STAGE_NEEDS_HUMAN}",
-                        payload={
-                            "error": "max_hops_exceeded",
-                            "run_id": effective_run_id,
-                            "bead_id": effective_bead_id,
-                        },
-                    ) from exc
+                    try:
+                        _raise_max_hops_exceeded(bd_client, run_id=effective_run_id, bead_id=effective_bead_id)
+                    except CliError as hop_exc:
+                        raise hop_exc from exc
                 raise
 
     def _queue_message() -> dict[str, Any]:

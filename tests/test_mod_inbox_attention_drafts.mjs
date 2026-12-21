@@ -409,7 +409,9 @@ test("74. Drafts stay keyed per target/question, composer shows 'to:' chip, post
   const sentArgs = [];
   roomView.client.runTeamCli = (args) => {
     sentArgs.push(args);
-    if (args[1] === "t1") {
+    const sepIdx = args.indexOf("--");
+    const targetArg = sepIdx >= 0 ? args[sepIdx + 1] : args[1];
+    if (targetArg === "t1") {
       return new Promise((resolve) => { resolveAliceSend = resolve; });
     }
     return Promise.resolve({ ok: true, code: 0, data: { sent: true, queued: false } });
@@ -771,4 +773,33 @@ test("74. Drafts stay keyed per target/question, composer shows 'to:' chip, post
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("collectAttentionItems surfaces older held webhook approval past 100 newer events (C-234)", () => {
+  const env = resetHerdrTestEnv();
+  const webhookEvents = [
+    ...Array.from({ length: 105 }, (_, i) => ({
+      id: `wh-new-${i}`,
+      webhook_id: "wh-1",
+      status: i % 2 === 0 ? "dispatched" : "filtered",
+      received_at: `2026-05-01T12:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`,
+    })),
+    {
+      id: "wh-held-old",
+      webhook_id: "wh-1",
+      status: "held",
+      bead_id: "bd-wh",
+      received_at: "2026-05-01T00:00:00Z",
+    },
+  ];
+  const state = makeBaseState({
+    hubFeatures: ["snapshot", "webhooks"],
+    webhooks: [{ id: "wh-1", slug: "gh", project: "alpha", require_approval: true }],
+    webhookEvents,
+  });
+  const items = helpersMod.collectAttentionItems(state, env.agents, env.terminals);
+  const held = items.filter((it) => it.kind === "webhook");
+  assert.deepEqual(held.map((it) => it.id), ["webhook:wh-held-old"]);
+  const alphaHeld = helpersMod.collectAttentionItems(state, env.agents, env.terminals, { project: "alpha" });
+  assert.deepEqual(alphaHeld.filter((it) => it.kind === "webhook").map((it) => it.id), ["webhook:wh-held-old"]);
 });

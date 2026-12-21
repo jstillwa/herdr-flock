@@ -1264,6 +1264,8 @@ def test_resume_exited_and_orphaned_lead_reparents_children_and_skips_stop(
     lead_term["pid"] = 0
     hub.update_run(lead_run["id"], status="completed", outcome="completed", exit_code=0)
 
+    child_cwd = move_env["tmp_path"] / "child_wt_111"
+    child_cwd.mkdir(parents=True, exist_ok=True)
     child_run = _seed_running_worker(
         move_env,
         bare_id="t111",
@@ -1272,6 +1274,7 @@ def test_resume_exited_and_orphaned_lead_reparents_children_and_skips_stop(
         lead_addr="core:local-core-1/t110",
         fg_pid=53001,
         session_id="dddddddd-dddd-4ddd-8ddd-ddddddddddd1",
+        cwd=str(child_cwd),
     )
 
     # Simulate PID session file cleaned up on clean exit -> fallback to session JSONL on disk
@@ -1574,6 +1577,8 @@ def test_swap_exited_and_orphaned_lead_reparents_and_supports_agy_fallback(move_
     lead_term["pid"] = 0
     hub.update_run(lead_run["id"], status="completed", outcome="completed", exit_code=0)
 
+    child_cwd = move_env["tmp_path"] / "child_wt_161"
+    child_cwd.mkdir(parents=True, exist_ok=True)
     child_run = _seed_running_worker(
         move_env,
         bare_id="t161",
@@ -1582,6 +1587,7 @@ def test_swap_exited_and_orphaned_lead_reparents_and_supports_agy_fallback(move_
         lead_addr="core:local-core-1/t160",
         fg_pid=58001,
         session_id="14141414-1414-4141-8141-141414141411",
+        cwd=str(child_cwd),
     )
     (move_env["local_home"] / ".claude" / "sessions" / "58000.json").unlink()
 

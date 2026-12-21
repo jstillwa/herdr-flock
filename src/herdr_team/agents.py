@@ -589,6 +589,25 @@ def _default_search_dirs() -> list[Path]:
     return [Path("agents"), Path("~/.config/herdr-team/agents")]
 
 
+def _load_validated_agent_file(md_file: Path, *, expected_slug: str | None = None) -> AgentProfile:
+    """Read, parse, and verify that an agent file's frontmatter slug matches its filename."""
+    target_slug = expected_slug if expected_slug is not None else md_file.stem
+    try:
+        raw = md_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise FileParseError(
+            f"{md_file}: failed to read agent file: {exc}",
+            path=md_file,
+        ) from exc
+    profile = parse_agent_markdown(raw, source_path=md_file)
+    if profile.slug != target_slug:
+        raise FileParseError(
+            f"{md_file}: agent frontmatter slug '{profile.slug}' does not match filename '{target_slug}'",
+            path=md_file,
+        )
+    return profile
+
+
 def load_agent(name: str, search_dirs: Iterable[str | Path] | None = None) -> AgentProfile:
     """Load and validate an agent profile by slug/name from search_dirs (first dir wins)."""
     if not AGENT_NAME_RE.fullmatch(name):
@@ -598,20 +617,7 @@ def load_agent(name: str, search_dirs: Iterable[str | Path] | None = None) -> Ag
     for d in dirs:
         candidate = Path(d).expanduser() / f"{name}.md"
         if candidate.is_file():
-            try:
-                raw = candidate.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise FileParseError(
-                    f"{candidate}: failed to read agent file: {exc}",
-                    path=candidate,
-                ) from exc
-            profile = parse_agent_markdown(raw, source_path=candidate)
-            if profile.slug != name:
-                raise FileParseError(
-                    f"{candidate}: agent frontmatter slug '{profile.slug}' does not match filename '{name}'",
-                    path=candidate,
-                )
-            return profile
+            return _load_validated_agent_file(candidate, expected_slug=name)
 
     searched = ", ".join(str(Path(d).expanduser()) for d in dirs)
     raise FileNotFoundError(f"Agent profile '{name}' not found in: {searched}")
@@ -632,8 +638,7 @@ def list_agents(
         seen_in_dir: set[str] = set()
         for md_file in sorted(dir_path.glob("*.md")):
             try:
-                raw = md_file.read_text(encoding="utf-8")
-                profile = parse_agent_markdown(raw, source_path=md_file)
+                profile = _load_validated_agent_file(md_file)
             except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
                 logger.warning("Skipping invalid agent file %s: %s", md_file, exc)
                 if diagnostics is not None:

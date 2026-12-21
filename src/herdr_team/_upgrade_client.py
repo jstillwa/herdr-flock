@@ -42,139 +42,88 @@ _MAX_SHA256SUMS_BYTES = 1 * 1024 * 1024
 _DOWNLOAD_TIMEOUT_SEC = 60.0
 _CMD_TIMEOUT_SEC = 120.0
 
-# Static PowerShell helper reading all dynamic parameters from sibling upgrade-handoff.json.
+# Static PowerShell helper reading all dynamic parameters from immutable per-run upgrade-handoff.json.
 _WINDOWS_HANDOFF_PS1 = r"""
-param(
-  [Parameter(Mandatory = $true)]
-  [string]$ConfigPath
-)
+param([Parameter(Mandatory = $true)][string]$ConfigPath)
 $ErrorActionPreference = 'Stop'
 $utf8NoBom = New-Object System.Text.UTF8Encoding $false
 $cfg = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $StatusPath = [string]$cfg.status_file
-$Steps = [System.Collections.ArrayList]@()
-foreach ($s in @($cfg.pre_steps)) {
-  if ($null -ne $s) { [void]$Steps.Add($s) }
-}
-
+$Steps = [System.Collections.ArrayList]@(@($cfg.pre_steps) | Where-Object { $null -ne $_ })
 function Write-Status([string]$State, [bool]$Ok, [string]$Err) {
-  $payload = [ordered]@{
-    status     = $State
-    ok         = $Ok
-    target     = [string]$cfg.target_ref
-    channel    = [string]$cfg.channel
-    started_at = [string]$cfg.started_at
-    steps      = @($Steps)
-    error      = $Err
-  }
-  if ($State -ne 'running') {
-    $payload['finished_at'] = (Get-Date).ToUniversalTime().ToString('o')
-  }
-  $tmp = "$StatusPath.tmp"
-  $json = ($payload | ConvertTo-Json -Depth 8) + "`n"
-  [System.IO.File]::WriteAllText($tmp, $json, $utf8NoBom)
-  Move-Item -LiteralPath $tmp -Destination $StatusPath -Force
+  $payload = [ordered]@{ status = $State; ok = $Ok; target = [string]$cfg.target_ref; channel = [string]$cfg.channel; started_at = [string]$cfg.started_at; steps = @($Steps); error = $Err }
+  if ($State -ne 'running') { $payload['finished_at'] = (Get-Date).ToUniversalTime().ToString('o') }
+  [System.IO.File]::WriteAllText("$StatusPath.tmp", (($payload | ConvertTo-Json -Depth 8) + "`n"), $utf8NoBom)
+  Move-Item -LiteralPath "$StatusPath.tmp" -Destination $StatusPath -Force
 }
-
+function Test-IsHerdrDrainProcess([string]$Name, [string]$ExecutablePath, [string]$CommandLine, [string]$UvToolDir, [string]$LocalBinDir) {
+  $exeNorm = ([string]$ExecutablePath).Replace('/', '\'); $cmd = [string]$CommandLine; $procName = [string]$Name
+  if ($UvToolDir) {
+    $uvPrefix = $UvToolDir.TrimEnd('\', '/').Replace('/', '\') + '\'
+    if ($exeNorm -and $exeNorm.StartsWith($uvPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+  }
+  if ($procName -ieq 'team.exe' -and $cmd -match '\bmessages\s+drain\b' -and $cmd -match '--watch\b') {
+    $localTeam = if ($LocalBinDir) { $LocalBinDir.TrimEnd('\', '/').Replace('/', '\') + '\team.exe' } else { '' }
+    if (-not $exeNorm -or ($localTeam -and $exeNorm -ieq $localTeam)) { return $true }
+  }
+  return ($procName -in @('powershell.exe', 'pwsh.exe', 'pwsh') -and $cmd -match '(?i)-File\s+["'']?[^"'']*[/\\]herdr-team[/\\]drain-runner\.ps1["'']?(?:\s|$)')
+}
 function Stop-DrainProcesses {
   $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
   if (-not $procs) { return }
+  $uvToolDir = if ($cfg.uv_tool_dir) { [string]$cfg.uv_tool_dir } elseif ($env:APPDATA) { Join-Path $env:APPDATA 'uv\tools\herdr-team' } else { '' }
+  $localBinDir = if ($cfg.local_bin_dir) { [string]$cfg.local_bin_dir } else { Join-Path $env:USERPROFILE '.local\bin' }
   $targets = @()
   foreach ($p in $procs) {
     if ($p.ProcessId -eq $PID) { continue }
-    $cmd = [string]$p.CommandLine
-    $name = [string]$p.Name
-    if (
-      $name -ieq 'team.exe' -or
-      $cmd -like '*drain-runner.ps1*' -or
-      $cmd -like '*messages drain*' -or
-      $cmd -like '*uv\tools\herdr-team*'
-    ) {
-      $targets += [int]$p.ProcessId
-      Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    if (Test-IsHerdrDrainProcess $p.Name $p.ExecutablePath $p.CommandLine $uvToolDir $localBinDir) {
+      $targets += [int]$p.ProcessId; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
     }
   }
   for ($i = 0; $i -lt 20 -and $targets.Count -gt 0; $i++) {
-    $alive = @($targets | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
-    if ($alive.Count -eq 0) { break }
+    if (@($targets | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }).Count -eq 0) { break }
     Start-Sleep -Milliseconds 250
   }
 }
-
-$localBin = Join-Path $env:USERPROFILE '.local\bin'
-if (Test-Path -LiteralPath $localBin) {
-  $env:PATH = "$localBin;$env:PATH"
+$lockStream = $null; $lockPath = [string]$cfg.lock_file
+if ($lockPath) {
+  for ($i = 0; $i -lt 50; $i++) {
+    try { $lockStream = [System.IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None'); break } catch [System.IO.IOException] { Start-Sleep -Milliseconds 100 }
+  }
+  if ($null -eq $lockStream) { exit 8 }
 }
-
+$localBin = if ($cfg.local_bin_dir) { [string]$cfg.local_bin_dir } else { Join-Path $env:USERPROFILE '.local\bin' }
+if (Test-Path -LiteralPath $localBin) { $env:PATH = "$localBin;$env:PATH" }
 $hadDrain = $null -ne (Get-ScheduledTask -TaskName 'HerdrTeamDrain' -ErrorAction SilentlyContinue)
 try {
-  for ($i = 0; $i -lt 60; $i++) {
-    if (-not (Get-Process -Id ([int]$cfg.parent_pid) -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 500
-  }
-  if ($hadDrain) {
-    Stop-ScheduledTask -TaskName 'HerdrTeamDrain' -ErrorAction SilentlyContinue
-    [void]$Steps.Add(@{ name = 'drain_stop'; ok = $true })
-  }
-  Stop-DrainProcesses
-  Write-Status 'running' $true ''
-
-  $srcDir = [string]$cfg.src_dir
-  $stagedDir = [string]$cfg.staged_dir
+  for ($i = 0; $i -lt 60 -and (Get-Process -Id ([int]$cfg.parent_pid) -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
+  if ($hadDrain) { Stop-ScheduledTask -TaskName 'HerdrTeamDrain' -ErrorAction SilentlyContinue; [void]$Steps.Add(@{ name = 'drain_stop'; ok = $true }) }
+  Stop-DrainProcesses; Write-Status 'running' $true ''
+  $srcDir = [string]$cfg.src_dir; $stagedDir = [string]$cfg.staged_dir
   if ($stagedDir -and (Test-Path -LiteralPath $stagedDir)) {
-    $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffZ')
-    $prevDir = "$srcDir.prev-$stamp"
-    $movedLive = $false
+    $prevDir = "$srcDir.prev-$((Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffZ'))"; $movedLive = $false
     try {
-      if (Test-Path -LiteralPath $srcDir) {
-        Move-Item -LiteralPath $srcDir -Destination $prevDir -Force
-        $movedLive = $true
-      }
+      if (Test-Path -LiteralPath $srcDir) { Move-Item -LiteralPath $srcDir -Destination $prevDir -Force; $movedLive = $true }
       Move-Item -LiteralPath $stagedDir -Destination $srcDir -Force
     } catch {
-      if ($movedLive -and (Test-Path -LiteralPath $prevDir) -and -not (Test-Path -LiteralPath $srcDir)) {
-        Move-Item -LiteralPath $prevDir -Destination $srcDir -Force
-      }
+      if ($movedLive -and (Test-Path -LiteralPath $prevDir) -and -not (Test-Path -LiteralPath $srcDir)) { Move-Item -LiteralPath $prevDir -Destination $srcDir -Force }
       throw
     }
-    $parentDir = Split-Path -Path $srcDir -Parent
-    $baseName = Split-Path -Path $srcDir -Leaf
-    $prevs = Get-ChildItem -LiteralPath $parentDir -Directory -ErrorAction SilentlyContinue |
-      Where-Object { $_.Name -like "$baseName.prev*" } |
-      Sort-Object Name -Descending
-    foreach ($stale in ($prevs | Select-Object -Skip 3)) {
-      Remove-Item -LiteralPath $stale.FullName -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    [void]$Steps.Add(@{ name = 'swap_source'; ok = $true; src_dir = $srcDir })
-    Write-Status 'running' $true ''
+    $prevs = Get-ChildItem -LiteralPath (Split-Path $srcDir -Parent) -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "$(Split-Path $srcDir -Leaf).prev*" } | Sort-Object Name -Descending
+    foreach ($stale in ($prevs | Select-Object -Skip 3)) { Remove-Item -LiteralPath $stale.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    [void]$Steps.Add(@{ name = 'swap_source'; ok = $true; src_dir = $srcDir }); Write-Status 'running' $true ''
   }
-
-  $uvBin = [string]$cfg.uv_bin
-  $uvArgs = @('tool', 'install', '--force')
-  if ($cfg.editable) { $uvArgs += '--editable' }
-  $uvArgs += $srcDir
-  & $uvBin @uvArgs
-  if ($LASTEXITCODE -ne 0) { throw "uv tool install failed with exit $LASTEXITCODE" }
-  [void]$Steps.Add(@{ name = 'install_cli'; ok = $true })
-  Write-Status 'running' $true ''
-
-  $modPy = 'import json, sys; from herdr_team._mod_installer import install_mods_from_source; ' +
-    'c = json.loads(open(sys.argv[1], encoding="utf-8-sig").read()); ' +
-    'install_mods_from_source(c["src_dir"], herdr_home=c["herdr_home"], ' +
-    'backup_root=c["backup_root"], install_meta=c["meta"], run_check=True)'
-  & ([string]$cfg.python_exe) -c $modPy $ConfigPath
-  if ($LASTEXITCODE -ne 0) { throw "mod install failed with exit $LASTEXITCODE" }
-  [void]$Steps.Add(@{ name = 'install_mods'; ok = $true })
-  Write-Status 'completed' $true ''
+  $uvArgs = @('tool', 'install', '--force') + $(if ($cfg.editable) { @('--editable') } else { @() }) + @($srcDir)
+  & ([string]$cfg.uv_bin) @uvArgs; if ($LASTEXITCODE -ne 0) { throw "uv tool install failed with exit $LASTEXITCODE" }
+  [void]$Steps.Add(@{ name = 'install_cli'; ok = $true }); Write-Status 'running' $true ''
+  $modPy = 'import json, sys; from herdr_team._mod_installer import install_mods_from_source; c = json.loads(open(sys.argv[1], encoding="utf-8-sig").read()); install_mods_from_source(c["src_dir"], herdr_home=c["herdr_home"], backup_root=c["backup_root"], install_meta=c["meta"], run_check=True)'
+  & ([string]$cfg.python_exe) -c $modPy $ConfigPath; if ($LASTEXITCODE -ne 0) { throw "mod install failed with exit $LASTEXITCODE" }
+  [void]$Steps.Add(@{ name = 'install_mods'; ok = $true }); Write-Status 'completed' $true ''
 } catch {
-  $msg = $_.Exception.Message
-  [void]$Steps.Add(@{ name = 'error'; ok = $false; detail = $msg })
-  Write-Status 'failed' $false $msg
-  exit 1
+  $msg = $_.Exception.Message; [void]$Steps.Add(@{ name = 'error'; ok = $false; detail = $msg }); Write-Status 'failed' $false $msg; exit 1
 } finally {
-  if ($hadDrain) {
-    Start-ScheduledTask -TaskName 'HerdrTeamDrain' -ErrorAction SilentlyContinue
-  }
+  if ($hadDrain) { Start-ScheduledTask -TaskName 'HerdrTeamDrain' -ErrorAction SilentlyContinue }
+  if ($null -ne $lockStream) { $lockStream.Dispose() }
 }
 """.lstrip()
 
@@ -429,6 +378,20 @@ def _manage_drain_service(action: str, *, home_dir: Path, runner: CmdRunner) -> 
     return None
 
 
+def _lock_fd_op(fd: int, *, unlock: bool = False) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        if not unlock and os.fstat(fd).st_size == 0:
+            os.write(fd, b" ")
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK if unlock else msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN if unlock else (fcntl.LOCK_EX | fcntl.LOCK_NB))
+
+
 def _handoff_windows_upgrade(
     *,
     src_dir: Path,
@@ -443,76 +406,106 @@ def _handoff_windows_upgrade(
     steps: list[dict[str, Any]],
 ) -> dict[str, Any]:
     state_dir = status_path.parent
-    state_dir.mkdir(parents=True, exist_ok=True)
-    backup_root = home_dir / ".local" / "state" / "herdr-team" / "mod-backups"
-    started_at = utc_iso()
-    script_path = state_dir / "upgrade-helper.ps1"
-    handoff_cfg_path = state_dir / "upgrade-handoff.json"
-
-    handoff_cfg = {
-        "parent_pid": os.getpid(),
-        "src_dir": str(src_dir),
-        "staged_dir": str(staged_dir) if staged_dir is not None else "",
-        "herdr_home": str(herdr_home),
-        "backup_root": str(backup_root),
-        "status_file": str(status_path),
-        "editable": editable,
-        "target_ref": target_ref,
-        "channel": channel,
-        "started_at": started_at,
-        "pre_steps": list(steps),
-        "uv_bin": shutil.which("uv") or "uv",
-        "python_exe": sys.executable,
-        "meta": dict(meta),
-    }
-    atomic_write_text(handoff_cfg_path, json.dumps(handoff_cfg, indent=2) + "\n", mode=0o600)
-    atomic_write_text(script_path, _WINDOWS_HANDOFF_PS1)
-
-    initial_status = {
-        "status": "running",
-        "ok": True,
-        "target": target_ref,
-        "channel": channel,
-        "steps": list(steps),
-        "error": "",
-        "started_at": started_at,
-    }
-    atomic_write_text(status_path, json.dumps(initial_status, indent=2) + "\n")
-
-    ps_exe = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
-    argv = [
-        ps_exe,
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(script_path),
-        "-ConfigPath",
-        str(handoff_cfg_path),
-    ]
-    win_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    popen_kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "close_fds": True,
-    }
-    if win_flags:
-        popen_kwargs["creationflags"] = win_flags
-    else:
-        popen_kwargs["start_new_session"] = True
-    proc = subprocess.Popen(argv, **popen_kwargs)
-    steps.append({"name": "windows_handoff", "ok": True, "pid": proc.pid, "script": str(script_path)})
-    return {
-        "ok": True,
-        "status": "handed_off",
-        "handed_off": True,
-        "status_file": str(status_path),
-        "helper_script": str(script_path),
-        "helper_pid": proc.pid,
-        "target": target_ref,
-        "steps": steps,
-    }
+    lock_path = state_dir / "upgrade.lock"
+    lock_fd: int | None = None
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        _lock_fd_op(lock_fd)
+    except OSError:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        return {
+            "ok": False,
+            "error": "upgrade_in_progress",
+            "detail": "Another client upgrade is already in progress",
+            "handed_off": False,
+            "status_file": str(status_path),
+            "steps": steps,
+        }
+    try:
+        backup_root = home_dir / ".local" / "state" / "herdr-team" / "mod-backups"
+        started_at = utc_iso()
+        runs_root = state_dir / "upgrade-runs"
+        runs_root.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
+        run_dir = next(p for n in range(1000) if not (p := runs_root / f"{stamp}-{os.getpid()}-{n}").exists())
+        run_dir.mkdir(parents=True, exist_ok=False)
+        script_path = run_dir / "upgrade-helper.ps1"
+        handoff_cfg_path = run_dir / "upgrade-handoff.json"
+        uv_base = os.environ.get("UV_TOOL_DIR") or (
+            str(Path(os.environ["APPDATA"]) / "uv" / "tools") if os.environ.get("APPDATA") else ""
+        )
+        handoff_cfg = {
+            "parent_pid": os.getpid(),
+            "src_dir": str(src_dir),
+            "staged_dir": str(staged_dir) if staged_dir is not None else "",
+            "herdr_home": str(herdr_home),
+            "backup_root": str(backup_root),
+            "status_file": str(status_path),
+            "lock_file": str(lock_path),
+            "uv_tool_dir": str(Path(uv_base) / "herdr-team") if uv_base else "",
+            "local_bin_dir": str(home_dir / ".local" / "bin"),
+            "editable": editable,
+            "target_ref": target_ref,
+            "channel": channel,
+            "started_at": started_at,
+            "pre_steps": list(steps),
+            "uv_bin": shutil.which("uv") or "uv",
+            "python_exe": sys.executable,
+            "meta": dict(meta),
+        }
+        atomic_write_text(handoff_cfg_path, json.dumps(handoff_cfg, indent=2) + "\n", mode=0o600)
+        atomic_write_text(script_path, _WINDOWS_HANDOFF_PS1)
+        initial_status = {
+            "status": "running",
+            "ok": True,
+            "target": target_ref,
+            "channel": channel,
+            "steps": list(steps),
+            "error": "",
+            "started_at": started_at,
+        }
+        atomic_write_text(status_path, json.dumps(initial_status, indent=2) + "\n")
+        ps_exe = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
+        argv = [
+            ps_exe,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script_path),
+            "-ConfigPath",
+            str(handoff_cfg_path),
+        ]
+        win_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        spawn_flag: dict[str, Any] = {"creationflags": win_flags} if win_flags else {"start_new_session": True}
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            **spawn_flag,
+        )
+        steps.append({"name": "windows_handoff", "ok": True, "pid": proc.pid, "script": str(script_path)})
+        return {
+            "ok": True,
+            "status": "handed_off",
+            "handed_off": True,
+            "status_file": str(status_path),
+            "helper_script": str(script_path),
+            "handoff_config": str(handoff_cfg_path),
+            "helper_pid": proc.pid,
+            "target": target_ref,
+            "steps": steps,
+        }
+    finally:
+        try:
+            _lock_fd_op(lock_fd, unlock=True)
+        except OSError:
+            pass
+        os.close(lock_fd)
 
 
 def _upgrade_editable_git_source(
@@ -534,21 +527,14 @@ def _upgrade_editable_git_source(
     if cli_info.get("dirty") or (st_proc is not None and (st_proc.returncode != 0 or (st_proc.stdout or "").strip())):
         return {"ok": False, "error": "dirty_checkout", "detail": f"Uncommitted changes in {repo_root}"}, False, {}
 
-    if channel == "main" and not explicit_ref:
-        branch = str(cli_info.get("branch") or "").strip()
-        if not branch:
-            br_proc = _run_cmd(runner, ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"])
-            branch = (br_proc.stdout or "").strip()
-        if branch != "main":
-            return (
-                {
-                    "ok": False,
-                    "error": "non_main_branch",
-                    "detail": f"Checkout at {repo_root} is on branch '{branch or 'detached'}', expected 'main'",
-                },
-                False,
-                {},
-            )
+    _ = explicit_ref
+    branch = str(cli_info.get("branch") or "").strip()
+    if not branch:
+        br_proc = _run_cmd(runner, ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"])
+        branch = (br_proc.stdout or "").strip() if br_proc.returncode == 0 else ""
+    if branch != "main":
+        detail = f"Checkout at {repo_root} is on branch '{branch or 'detached'}', expected 'main'"
+        return {"ok": False, "error": "non_main_branch", "detail": detail}, False, {}
 
     prev_sha = str(cli_info.get("git_sha") or "").strip()
     if not prev_sha:
@@ -559,16 +545,28 @@ def _upgrade_editable_git_source(
     steps.append({"name": "git_fetch", "ok": fetch_proc.returncode == 0})
     if fetch_proc.returncode != 0:
         return (
-            {
-                "ok": False,
-                "error": "git_fetch_failed",
-                "detail": (fetch_proc.stderr or fetch_proc.stdout).strip(),
-            },
+            {"ok": False, "error": "git_fetch_failed", "detail": (fetch_proc.stderr or fetch_proc.stdout).strip()},
             False,
             {},
         )
 
-    merge_ref = "origin/main" if channel == "main" and not explicit_ref else target_ref
+    merge_ref = target_ref
+    if HEX_SHA_RE.fullmatch(target_ref):
+        cat_proc = _run_cmd(runner, ["git", "-C", str(repo_root), "cat-file", "-e", f"{target_ref}^{{commit}}"])
+        if cat_proc.returncode != 0:
+            sha_fetch = _run_cmd(runner, ["git", "-C", str(repo_root), "fetch", "origin", target_ref])
+            steps.append({"name": "git_fetch_sha", "ok": sha_fetch.returncode == 0, "ref": target_ref})
+            if sha_fetch.returncode != 0:
+                return (
+                    {
+                        "ok": False,
+                        "error": "git_fetch_failed",
+                        "detail": (sha_fetch.stderr or sha_fetch.stdout).strip(),
+                    },
+                    False,
+                    {},
+                )
+
     anc_proc = _run_cmd(runner, ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", "HEAD", merge_ref])
     if anc_proc.returncode != 0:
         return (
@@ -585,11 +583,7 @@ def _upgrade_editable_git_source(
     steps.append({"name": "git_merge", "ok": merge_proc.returncode == 0, "ref": merge_ref})
     if merge_proc.returncode != 0:
         return (
-            {
-                "ok": False,
-                "error": "git_ff_failed",
-                "detail": (merge_proc.stderr or merge_proc.stdout).strip(),
-            },
+            {"ok": False, "error": "git_ff_failed", "detail": (merge_proc.stderr or merge_proc.stdout).strip()},
             False,
             {},
         )

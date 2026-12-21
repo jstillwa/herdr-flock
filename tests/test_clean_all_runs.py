@@ -141,6 +141,8 @@ def test_clean_all_runs_dry_run_and_safe_mode(
     assert dry_out["counts"]["would_clean"] == 4
     assert dry_out["counts"]["skipped_live"] == 1
     assert dry_out["counts"]["skipped_unmerged"] == 1
+    assert dry_out["skipped_unmerged_ids"] == [r_dirty["id"]]
+    assert dry_out["skipped_dirty_ids"] == [r_dirty["id"]]
     assert Path(wt_clean["worktree"]).exists()
     assert hub.get_run(r_clean["id"])["worktree_kept"] is True
 
@@ -150,6 +152,8 @@ def test_clean_all_runs_dry_run_and_safe_mode(
     assert safe_out["counts"]["cleaned"] == 4
     assert safe_out["counts"]["skipped_live"] == 1
     assert safe_out["counts"]["skipped_unmerged"] == 1
+    assert safe_out["skipped_unmerged_ids"] == [r_dirty["id"]]
+    assert safe_out["skipped_dirty_ids"] == [r_dirty["id"]]
     assert _branch_exists(repo, wt_miss["branch"])
     assert not Path(wt_clean["worktree"]).exists()
     assert not Path(wt_mrg["worktree"]).exists()

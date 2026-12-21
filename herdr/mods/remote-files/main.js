@@ -183,6 +183,7 @@ export default class RemoteFilesView extends View {
     this.errorMsg = "";
     this.statusMsg = "";
     this.pendingConfirm = null;
+    this.pendingLoad = null;
     this.uploadDraft = null;
     this.transfer = null;
     this.loadSeq = 0;
@@ -284,19 +285,24 @@ export default class RemoteFilesView extends View {
     }
   }
 
-  loadRemote(cx, { pathOverride = null, force = false } = {}) {
+  loadRemote(cx, { machineOverride = null, pathOverride = null, force = false } = {}) {
     if (checking()) return;
+    const nextMachine = String(machineOverride ?? this.machine ?? "").trim();
     const nextPath = String(pathOverride ?? this.pathVal ?? this.path ?? "").trim() || "~";
     if (this.dirty && !force) {
       this.pendingConfirm = {
         kind: "discard-edits",
+        nextMachine,
         nextPath,
-        message: "You have unsaved edits. Discard changes and load from remote?",
+        message:
+          nextMachine && nextMachine !== this.machine
+            ? `You have unsaved edits. Discard changes and switch to ${nextMachine}?`
+            : "You have unsaved edits. Discard changes and load from remote?",
       };
       cx?.notify?.();
       return;
     }
-    if (!this.machine) {
+    if (!nextMachine) {
       this.fileKind = "error";
       this.errorMsg = "Select a remote hc machine first.";
       cx?.notify?.();
@@ -304,8 +310,7 @@ export default class RemoteFilesView extends View {
     }
 
     const seq = ++this.loadSeq;
-    const machine = this.machine;
-    this.path = nextPath;
+    this.pendingLoad = { machine: nextMachine, path: nextPath };
     this.loading = true;
     this.errorMsg = "";
     this.statusMsg = "";
@@ -314,21 +319,31 @@ export default class RemoteFilesView extends View {
 
     cx.spawn(async (asyncCx) => {
       try {
-        const res = await readRemoteFileForView(machine, nextPath, {
+        const res = await readRemoteFileForView(nextMachine, nextPath, {
           sleep: makeSleepFn(asyncCx),
         });
         if (this.loadSeq !== seq) return;
         this.loading = false;
+        this.pendingLoad = null;
         if (!res || res.skipped) return;
 
         if (!res.ok) {
+          this.machine = nextMachine;
+          this.path = nextPath;
+          this._setPathInputValue(nextPath);
           this.fileKind = "error";
+          this.loadedText = null;
+          this.dirEntries = [];
+          this.size = null;
+          this.sha256 = "";
+          this.dirty = false;
           this.errorMsg = res.error || "Failed to read remote path";
           asyncCx.notify();
           return;
         }
 
         const resolved = res.resolvedPath || nextPath;
+        this.machine = nextMachine;
         this.path = resolved;
         this._setPathInputValue(resolved);
         this.size = res.size ?? null;
@@ -362,7 +377,16 @@ export default class RemoteFilesView extends View {
       } catch (e) {
         if (this.loadSeq !== seq) return;
         this.loading = false;
+        this.pendingLoad = null;
+        this.machine = nextMachine;
+        this.path = nextPath;
+        this._setPathInputValue(nextPath);
         this.fileKind = "error";
+        this.loadedText = null;
+        this.dirEntries = [];
+        this.size = null;
+        this.sha256 = "";
+        this.dirty = false;
         this.errorMsg = String(e?.message || e || "Failed to load remote file");
       } finally {
         if (this.loadSeq === seq) asyncCx.notify();
@@ -388,12 +412,22 @@ export default class RemoteFilesView extends View {
   }
 
   saveFile(cx, { forceOverwrite = false } = {}) {
-    if (checking() || this.saving || this.fileKind !== "text" || !this.machine) return;
+    if (
+      checking() ||
+      this.saving ||
+      this.loading ||
+      this.fileKind !== "text" ||
+      !this.machine ||
+      (!this.dirty && !forceOverwrite)
+    ) {
+      return;
+    }
     const newText = this.editorState ? this.editorState.value() : "";
     const machine = this.machine;
     const targetPath = this.path;
     const expectedText = this.loadedText;
     const expectedSha256 = this.sha256;
+    const loadSeq = this.loadSeq;
     const seq = ++this.opSeq;
 
     this.saving = true;
@@ -412,13 +446,27 @@ export default class RemoteFilesView extends View {
           sleep: makeSleepFn(asyncCx),
         });
         if (res?.skipped) return;
+        const sameDoc =
+          this.loadSeq === loadSeq &&
+          this.machine === machine &&
+          this.path === targetPath &&
+          this.fileKind === "text";
+        if (!sameDoc) {
+          if (!res?.ok) {
+            this.errorMsg = res?.error || "Save failed";
+          } else {
+            this.statusMsg = `Saved to ${machine}:${targetPath} (${formatBytes(res.size)})`;
+          }
+          return;
+        }
         if (res?.conflict) {
           this.pendingConfirm = { kind: "save-conflict", message: res.error };
         } else if (!res?.ok) {
           this.errorMsg = res?.error || "Save failed";
         } else {
           this.loadedText = newText;
-          this.dirty = false;
+          const curText = this.editorState ? this.editorState.value() : newText;
+          this.dirty = curText !== newText;
           this.size = res.size;
           this.sha256 = res.sha256 || "";
           this.statusMsg = `Saved to ${machine}:${targetPath} (${formatBytes(res.size)})`;
@@ -610,7 +658,12 @@ export default class RemoteFilesView extends View {
     const confirmEl = renderConfirmBanner(t, this.pendingConfirm, {
       onConfirmOverwriteSave: (cx) => this.saveFile(cx, { forceOverwrite: true }),
       onReloadDiscard: (cx) => this.loadRemote(cx, { pathOverride: this.path, force: true }),
-      onConfirmDiscard: (cx) => this.loadRemote(cx, { pathOverride: this.pendingConfirm?.nextPath, force: true }),
+      onConfirmDiscard: (cx) =>
+        this.loadRemote(cx, {
+          machineOverride: this.pendingConfirm?.nextMachine,
+          pathOverride: this.pendingConfirm?.nextPath,
+          force: true,
+        }),
       onDownloadConfirmOverwrite: (cx) =>
         this.startDownload(cx, { destOverride: this.pendingConfirm?.dest, overwrite: true }),
       onDownloadAsCopy: (cx) => {

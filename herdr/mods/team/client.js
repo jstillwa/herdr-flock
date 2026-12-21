@@ -42,9 +42,7 @@ import {
 import { teamClientActions } from "./client_actions.js";
 import {
   createBeadCacheState,
-  fetchAllBeadsCompat,
   fetchAllReadyBeadsCompat,
-  fetchPaginatedBdItems,
 } from "./client_beads.js";
 import { projectOptimisticState } from "./client_optimistic.js";
 import { createOverviewSummariesStore } from "./views/overview/state.js";
@@ -532,15 +530,6 @@ export class TeamClient {
     return buildSnapshotEnvelope(terminalsList, machinesList, idCtx, opts);
   }
 
-  async _fetchPaginatedBdItems(path, baseQuery, options = {}) {
-    const res = await fetchPaginatedBdItems(this, path, baseQuery, options);
-    return res.items;
-  }
-
-  async fetchAllBeads(options = {}) {
-    return fetchAllBeadsCompat(this, options);
-  }
-
   async fetchAllReadyBeads(options = {}) {
     return fetchAllReadyBeadsCompat(this, options);
   }
@@ -688,28 +677,23 @@ export class TeamClient {
     return this.hubRequest("POST", "/reconcile", { body: envelope, opts });
   }
 
-  async reconcileSnapshot(terminalsList, machinesList, localMachineOrOpts = null, maybeOpts = {}) {
+  async reconcileSnapshot(terminalsList, machinesList, opts = {}) {
     if (!Array.isArray(terminalsList) || terminalsList.length === 0) return null;
-    const isOptsObj = localMachineOrOpts && typeof localMachineOrOpts === "object";
-    const opts = isOptsObj ? localMachineOrOpts : (maybeOpts || {});
-    const requestedLocal = isOptsObj ? "" : String(localMachineOrOpts || "").trim();
+    const cleanOpts = opts && typeof opts === "object" ? opts : {};
     await this.loadConfig(false);
     if (!this.hubToken) return null;
     try {
-      const idCtx = await this.ensureIdentityContext(opts);
-      if (requestedLocal && requestedLocal !== "local" && requestedLocal !== idCtx.ownMachine) {
-        return null;
-      }
+      const idCtx = await this.ensureIdentityContext(cleanOpts);
       const envelope = this.buildSnapshotEnvelope(
         terminalsList,
         Array.isArray(machinesList) ? machinesList : [],
         idCtx,
         {
-          complete: opts?.complete !== false,
-          completeMachines: Array.isArray(opts?.completeMachines) ? opts.completeMachines : null,
+          complete: cleanOpts.complete !== false,
+          completeMachines: Array.isArray(cleanOpts.completeMachines) ? cleanOpts.completeMachines : null,
         },
       );
-      return await this.hubRequest("POST", "/reconcile", { body: envelope, opts });
+      return await this.hubRequest("POST", "/reconcile", { body: envelope, opts: cleanOpts });
     } catch {
       return null;
     }

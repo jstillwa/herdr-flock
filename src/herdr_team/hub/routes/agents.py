@@ -30,6 +30,18 @@ from herdr_team.hub.http import _parse_json_object
 from herdr_team.hub.roster_loader import _agent_payload, _list_agent_entries
 from herdr_team.teams import validate_project_slug
 
+_RESERVED_AGENT_SLUGS: frozenset[str] = frozenset({"export-roomodes", "import-roomodes", "convert"})
+
+
+def _validate_nonreserved_agent_slug(slug: str) -> str:
+    try:
+        clean_slug = validate_agent_slug(slug)
+    except ValueError as exc:
+        raise _BadRequest(str(exc)) from exc
+    if clean_slug in _RESERVED_AGENT_SLUGS:
+        raise _BadRequest(f"reserved_agent_slug: '{clean_slug}' is reserved for a hub endpoint")
+    return clean_slug
+
 
 def build_router(ctx: HubContext) -> APIRouter:
     router = APIRouter()
@@ -64,6 +76,8 @@ def build_router(ctx: HubContext) -> APIRouter:
             )
         except (ValueError, yaml.YAMLError) as exc:
             raise _BadRequest(str(exc)) from exc
+        for profile in profiles:
+            _validate_nonreserved_agent_slug(profile.slug)
 
         def _import_profiles() -> tuple[list[str], list[dict[str, Any]]]:
             assert ctx.agents_dir is not None
@@ -125,10 +139,7 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.get("/agents/{slug}")
     def get_agent_endpoint(slug: str) -> JSONResponse:
-        try:
-            clean_slug = validate_agent_slug(slug)
-        except ValueError as exc:
-            raise _BadRequest(str(exc)) from exc
+        clean_slug = _validate_nonreserved_agent_slug(slug)
         if ctx.agents_dir is None:
             return JSONResponse(status_code=404, content={"detail": "agent_not_found"})
         path = Path(ctx.agents_dir).expanduser() / f"{clean_slug}.md"
@@ -145,10 +156,7 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.put("/agents/{slug}")
     async def put_agent_endpoint(slug: str, request: Request) -> JSONResponse:
-        try:
-            clean_slug = validate_agent_slug(slug)
-        except ValueError as exc:
-            raise _BadRequest(str(exc)) from exc
+        clean_slug = _validate_nonreserved_agent_slug(slug)
         if ctx.agents_dir is None:
             return JSONResponse(status_code=500, content={"detail": "agents_dir_not_configured"})
         body = await _parse_json_object(request)
@@ -213,10 +221,7 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.delete("/agents/{slug}")
     def delete_agent_endpoint(slug: str) -> JSONResponse:
-        try:
-            clean_slug = validate_agent_slug(slug)
-        except ValueError as exc:
-            raise _BadRequest(str(exc)) from exc
+        clean_slug = _validate_nonreserved_agent_slug(slug)
         with ctx.snapshot_lock:
             if ctx.agents_dir is None or not delete_agent_file(clean_slug, ctx.agents_dir):
                 return JSONResponse(status_code=404, content={"detail": "agent_not_found"})

@@ -71,6 +71,7 @@ def test_retarget_messages_handles_variants_expired_leases_and_projects(tmp_path
             owner="hub",
             lease_sec=5.0,
             now_iso=(now - timedelta(seconds=40)).isoformat(),
+            force_now=True,
         )
         assert code_exp == 200
         assert claimed_exp["status"] == "delivering"
@@ -90,6 +91,7 @@ def test_retarget_messages_handles_variants_expired_leases_and_projects(tmp_path
             owner="hub",
             lease_sec=120.0,
             now_iso=(now - timedelta(seconds=40)).isoformat(),
+            force_now=True,
         )
         assert code_act == 200
         assert claimed_act["lease_expires_at"] >= active_iso
@@ -505,3 +507,197 @@ def test_hub_client_retarget_delivery_subclient_parity() -> None:
     assert len(seen) == 3
     assert seen[0][0:2] == ("POST", "/messages/retarget")
     assert seen[1][0:2] == ("POST", "/messages/retarget")
+
+
+def test_retarget_protects_human_sentinel(tmp_path: Path) -> None:
+    from herdr_team.hub.store_messages_delivery import expand_terminal_variants
+
+    assert "human" not in expand_terminal_variants(["human", "box/human"])
+    assert "local/human" not in expand_terminal_variants(["human", "box/human"])
+    assert expand_terminal_variants(["box/human"]) == {"box/human"}
+
+    app = create_app(
+        db_path=tmp_path / "retarget_human.db",
+        hub_token=HUB_TOKEN,
+        start_scheduler=False,
+        hub_machine="dev-box",
+    )
+    store = app.state.store
+    with _asgi_client(app) as client:
+        human_msg = store.post_message(
+            from_addr="dev-box/t1",
+            to_addr="human",
+            body="Do not retarget me",
+            status="queued",
+        )
+        human_q = store.create_question(
+            bead_id="b-human",
+            question="Need human decision?",
+            terminal="dev-box/t2",
+            lead_addr="human",
+        )
+        r_bad = client.post(
+            "/messages/retarget",
+            json={"from_terminals": ["human"], "to_terminal": "dev-box/t9"},
+            headers=_auth_headers(),
+        )
+        assert r_bad.status_code == 400
+        assert "cannot_retarget_human_sentinel" in r_bad.text
+
+        r_prefixed = client.post(
+            "/messages/retarget",
+            json={"from_terminals": ["box/human"], "to_terminal": "dev-box/t9"},
+            headers=_auth_headers(),
+        )
+        assert r_prefixed.status_code == 200
+        assert r_prefixed.json()["messages"] == 0
+        assert r_prefixed.json()["questions"] == 0
+        assert store.get_message(human_msg["id"])["to_addr"] == "human"
+        assert store.get_question(human_q["id"])["lead_addr"] == "human"
+
+
+def test_retarget_relinks_dispatch_run_id_explicit_and_auto(tmp_path: Path) -> None:
+    app = create_app(
+        db_path=tmp_path / "retarget_run_id.db",
+        hub_token=HUB_TOKEN,
+        start_scheduler=False,
+        hub_machine="dev-box",
+    )
+    store = app.state.store
+    with _asgi_client(app) as client:
+        _, r1 = store.create_run_intent(
+            bead_id="",
+            agent="coder",
+            machine="dev-box",
+            project="proj-a",
+            terminal="dev-box/t1",
+            is_temp=False,
+        )
+        store.update_run(r1["id"], {"status": "running"})
+        _, r2 = store.create_run_intent(
+            bead_id="",
+            agent="coder",
+            machine="dev-box",
+            project="proj-a",
+            terminal="dev-box/t2",
+            is_temp=False,
+        )
+        store.update_run(r2["id"], {"status": "running"})
+        _, r_stopped = store.create_run_intent(
+            bead_id="",
+            agent="coder",
+            machine="dev-box",
+            project="proj-a",
+            terminal="dev-box/t3",
+            is_temp=False,
+        )
+        store.stop_run(r_stopped["id"], reason="moved")
+
+        # 1. Explicit to_run_id relinks dispatch message; non-dispatch keeps source run_id
+        d_explicit = store.post_message(
+            from_addr="dev-box/lead",
+            to_addr="dev-box/t1",
+            body="Assigned bd-exp",
+            bead_id="bd-exp",
+            run_id=r1["id"],
+            kind="dispatch",
+            project="proj-a",
+            status="queued",
+        )
+        req_msg = store.post_message(
+            from_addr="dev-box/lead",
+            to_addr="dev-box/t1",
+            body="FYI note",
+            run_id=r1["id"],
+            kind="request",
+            project="proj-a",
+            status="queued",
+        )
+        r_bad_run = client.post(
+            "/messages/retarget",
+            json={
+                "from_terminals": ["dev-box/t1"],
+                "to_terminal": "dev-box/t2",
+                "to_run_id": "missing-run",
+            },
+            headers=_auth_headers(),
+        )
+        assert r_bad_run.status_code == 400
+        assert "to_run_id_not_found" in r_bad_run.text
+
+        r_stopped_target = client.post(
+            "/messages/retarget",
+            json={
+                "from_terminals": ["dev-box/t1"],
+                "to_terminal": "dev-box/t2",
+                "to_run_id": r_stopped["id"],
+            },
+            headers=_auth_headers(),
+        )
+        assert r_stopped_target.status_code == 400
+        assert "to_run_id_not_active" in r_stopped_target.text
+
+        r_ok = client.post(
+            "/messages/retarget",
+            json={
+                "from_terminals": ["dev-box/t1"],
+                "to_terminal": "dev-box/t2",
+                "to_machine": "dev-box",
+                "to_run_id": r2["id"],
+                "project": "proj-a",
+            },
+            headers=_auth_headers(),
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["to_run_id"] == r2["id"]
+        assert store.get_message(d_explicit["id"])["run_id"] == r2["id"]
+        assert store.get_message(req_msg["id"])["run_id"] == r1["id"]
+
+        code, claimed = store.claim_message(d_explicit["id"], owner="hub")
+        assert code == 200
+        ack_code, _ = store.ack_message_delivery(
+            d_explicit["id"],
+            status="delivered",
+            claim_token=claimed["claim_token"],
+            recipient_addr="dev-box/t2",
+            local_machine="dev-box",
+        )
+        assert ack_code == 200
+        assert store.get_run(r2["id"])["bead_id"] == "bd-exp"
+        assert store.get_run(r1["id"])["bead_id"] == ""
+
+        # 2. Auto-relink when source run is stopped and target terminal has unique active persistent run
+        store.update_run(r2["id"], {"bead_id": ""})
+        d_auto = store.post_message(
+            from_addr="dev-box/lead",
+            to_addr="dev-box/t3",
+            body="Assigned bd-auto",
+            bead_id="bd-auto",
+            run_id=r_stopped["id"],
+            kind="dispatch",
+            project="proj-a",
+            status="queued",
+        )
+        r_auto = client.post(
+            "/messages/retarget",
+            json={
+                "from_terminals": ["dev-box/t3"],
+                "to_terminal": "dev-box/t2",
+                "to_machine": "dev-box",
+                "project": "proj-a",
+            },
+            headers=_auth_headers(),
+        )
+        assert r_auto.status_code == 200
+        assert store.get_message(d_auto["id"])["run_id"] == r2["id"]
+        code2, claimed2 = store.claim_message(d_auto["id"], owner="hub")
+        assert code2 == 200
+        ack_code2, _ = store.ack_message_delivery(
+            d_auto["id"],
+            status="delivered",
+            claim_token=claimed2["claim_token"],
+            recipient_addr="dev-box/t2",
+            local_machine="dev-box",
+        )
+        assert ack_code2 == 200
+        assert store.get_run(r2["id"])["bead_id"] == "bd-auto"

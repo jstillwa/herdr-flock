@@ -1,4 +1,9 @@
-"""Historical SQLite schema migrations v1 through v20."""
+"""Historical SQLite schema migrations v1 through v20.
+
+Note: `_BASE_SCHEMA_STMTS` includes columns historically back-folded from migrations
+2, 8, 11, 12, 14, 18, and 24 so legacy v0/v1-era tables initialize cleanly. Fresh-vs-upgraded
+schema parity (columns and indexes) is verified by `tests/test_hub_migrations.py`.
+"""
 
 from __future__ import annotations
 

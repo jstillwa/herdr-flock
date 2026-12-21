@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from herdr_team.core.errors import _BadRequest
+from herdr_team.core.untrusted import fence_untrusted_block
 
 _WEBHOOK_EVENT_STATUSES = frozenset({"held", "approved", "dispatching", "dispatched", "rejected", "failed", "filtered"})
 _WEBHOOK_SLUG_RE = re.compile(r"^[a-z0-9-]{1,48}$")
@@ -177,6 +178,7 @@ _WEBHOOK_PUBLIC_COLS = (
     "require_approval, target_mode, agent, team_slug, project, machine, repo, "
     "bypass_permissions, allow_unscoped, prompt_template, last_triggered_at, created_at, updated_at"
 )
+_WEBHOOK_SELECT_COLS = f"{_WEBHOOK_PUBLIC_COLS}, ci_loop, ci_max_retries, payload_filter_json, identity_state"
 
 
 def _sanitize_webhook_event_label(value: str) -> str:
@@ -235,18 +237,25 @@ def _render_webhook_prompt(
 ) -> str:
     effective_template = template if (template or "").strip() else _DEFAULT_WEBHOOK_TEMPLATE
     if payload_obj is not None:
-        formatted_payload = json.dumps(payload_obj, indent=2, ensure_ascii=True)
+        try:
+            formatted_payload = json.dumps(payload_obj, indent=2, ensure_ascii=True, allow_nan=False)
+        except ValueError:
+            formatted_payload = payload_text
     else:
         formatted_payload = payload_text
-    if len(formatted_payload) > _MAX_WEBHOOK_PREVIEW_CHARS:
-        formatted_payload = formatted_payload[:_MAX_WEBHOOK_PREVIEW_CHARS]
     if not formatted_payload.strip():
         formatted_payload = "(empty payload)"
+    fenced_payload = fence_untrusted_block(
+        "Webhook payload",
+        formatted_payload,
+        source_type="webhook",
+        limit=_MAX_WEBHOOK_PREVIEW_CHARS,
+    )
     replacements = {
         "webhook": slug or name,
         "webhook_name": name or slug,
         "event": event_type or "webhook",
-        "payload": formatted_payload,
+        "payload": fenced_payload,
     }
     return re.sub(
         r"\{\{(webhook|webhook_name|event|payload)\}\}",
@@ -270,6 +279,7 @@ __all__ = [
     "_WEBHOOK_EVENT_HEADER_ALLOWLISTS",
     "_WEBHOOK_EVENT_STATUSES",
     "_WEBHOOK_PUBLIC_COLS",
+    "_WEBHOOK_SELECT_COLS",
     "_WEBHOOK_SLUG_RE",
     "_render_webhook_prompt",
     "_resolve_webhook_event_metadata",

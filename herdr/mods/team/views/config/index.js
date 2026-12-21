@@ -68,8 +68,10 @@ function bindCfgTextarea(cfgSt, key, placeholder, rows = 3, opts = {}) {
   });
 }
 
-export function statusPill(t, label, ok, neutral = false) {
-  const color = neutral ? t.muted : (ok ? t.done : t.blocked);
+export function statusPill(t, label, tone = "neutral") {
+  let color = t.muted;
+  if (tone === "ok") color = t.done;
+  else if (tone === "error") color = t.blocked;
   return div()
     .px(6)
     .py(2)

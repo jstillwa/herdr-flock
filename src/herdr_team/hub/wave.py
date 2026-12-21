@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from herdr_team._dispatch_cmds import build_temp_spawn_cmd
 from herdr_team._worktree_merge import (
     execute_git_merge,
     inspect_repo_merge_state,
@@ -12,6 +13,7 @@ from herdr_team._worktree_merge import (
 )
 from herdr_team._worktree_probe import WorktreeError
 from herdr_team._worktree_removal import _parse_porcelain_path
+from herdr_team.core.identifiers import validate_bead_id
 from herdr_team.core.stage_labels import is_reserved_stage_label
 from herdr_team.core.stage_labels import (
     strip_stage_labels as _strip_stage_labels,
@@ -19,6 +21,7 @@ from herdr_team.core.stage_labels import (
 from herdr_team.dispatch import _resolve_dispatch_cli_machine
 from herdr_team.handoffs import is_passing_verification
 from herdr_team.herdr import HcRunner
+from herdr_team.hub._bd_ops import close_issue_safe, get_issue_brief, list_issues_filtered, list_ready_filtered
 from herdr_team.hub.store_core import HubStore
 from herdr_team.identity import (
     IdentityContext,
@@ -38,22 +41,21 @@ def build_wave_child_spawn_cmd(
     machine: str = "",
     repo: str = "",
     project: str = "",
+    no_worktree: bool = False,
     bypass_permissions: bool = False,
 ) -> list[str]:
     """Build `team spawn` argv for dispatching a wave child bead."""
-    cli_args = ["spawn", agent, "--bead", bead_id]
-    if prompt:
-        cli_args.extend(["--task", prompt])
-    if machine:
-        cli_args.extend(["--on", machine])
-    if repo:
-        cli_args.extend(["--repo", repo])
-    if project:
-        cli_args.extend(["--project", project])
-    if bypass_permissions:
-        cli_args.append("--bypass-permissions")
-    cli_args.append("--json")
-    return cli_args
+    clean_bead = validate_bead_id(bead_id)
+    return build_temp_spawn_cmd(
+        agent,
+        prompt,
+        bead_id=clean_bead,
+        machine=machine,
+        repo=repo,
+        project=project,
+        no_worktree=no_worktree,
+        bypass_permissions=bypass_permissions,
+    )
 
 
 def dispatch_wave_child(
@@ -78,6 +80,7 @@ def dispatch_wave_child(
     repo = str(target_spec.get("repo") or "").strip()
     eff_project = (project or "").strip() or str(target_spec.get("project") or "").strip()
     bypass = bool(target_spec.get("bypass_permissions", False))
+    no_worktree = bool(target_spec.get("no_worktree", False))
 
     cli_args = build_wave_child_spawn_cmd(
         agent,
@@ -86,6 +89,7 @@ def dispatch_wave_child(
         machine=machine,
         repo=repo,
         project=eff_project,
+        no_worktree=no_worktree,
         bypass_permissions=bypass,
     )
     res = team_cli_runner(cli_args)
@@ -115,31 +119,34 @@ def is_epic_child(issue: Mapping[str, Any], epic_id: str) -> bool:
     return "." in cid and cid.rsplit(".", 1)[0] == clean_epic
 
 
+WaveChildSig = tuple[str, str, str, bool, str]
+
+
+def _wave_child_signature(
+    run: Mapping[str, Any],
+    handoff_id: str,
+    child_status: str,
+    automation: Mapping[str, Any],
+) -> WaveChildSig:
+    """Compute the memoization signature covering all wave child decision inputs."""
+    return (
+        str(run.get("id") or ""),
+        str(handoff_id or ""),
+        str(child_status or "").strip().lower(),
+        bool(automation.get("auto_merge", False)),
+        str(automation.get("merge_into") or "").strip(),
+    )
+
+
 def list_epic_children(bd_client: Any, epic_id: str) -> list[dict[str, Any]]:
     """Fetch all direct children of `epic_id` from `bd_client`."""
-    list_issues = getattr(bd_client, "list_issues", None)
-    if not callable(list_issues):
-        return []
-    try:
-        items = list_issues(all_issues=True, limit=500)
-    except TypeError:
-        try:
-            items = list_issues(all_issues=True)
-        except TypeError:
-            items = list_issues()
-    return [dict(item) for item in (items or ()) if isinstance(item, Mapping) and is_epic_child(item, epic_id)]
+    items = list_issues_filtered(bd_client, all_issues=True, limit=500)
+    return [item for item in (items or ()) if is_epic_child(item, epic_id)]
 
 
 def list_ready_items(bd_client: Any) -> list[dict[str, Any]]:
     """Fetch ready issues from `bd_client`."""
-    list_ready = getattr(bd_client, "list_ready", None)
-    if not callable(list_ready):
-        return []
-    try:
-        items = list_ready(limit=200)
-    except TypeError:
-        items = list_ready()
-    return [dict(item) for item in (items or ()) if isinstance(item, Mapping)]
+    return list_ready_filtered(bd_client, limit=200)
 
 
 def resolve_wave_child_agent(child: Mapping[str, Any], automation: Mapping[str, Any]) -> str:
@@ -286,12 +293,7 @@ def _close_merged_child(
     branch: str,
 ) -> None:
     if str(child.get("status") or "").strip().lower() != "closed":
-        close_fn = getattr(bd_client, "close_issue", None)
-        if callable(close_fn):
-            try:
-                close_fn(bead_id, reason=f"Merged verified branch {branch}")
-            except TypeError:
-                close_fn(bead_id)
+        close_issue_safe(bd_client, bead_id, reason=f"Merged verified branch {branch}")
     _strip_stage_labels(
         bd_client,
         bead_id,
@@ -471,7 +473,7 @@ def wave_has_pending_work(
     automation: Mapping[str, Any],
     *,
     bd_client: Any,
-    seen_state: dict[str, dict[str, tuple[str, str, str]]] | None = None,
+    seen_state: dict[str, dict[str, WaveChildSig]] | None = None,
 ) -> bool:
     """Return True if a background wave automation has spawnable work or unexamined completed runs."""
     if bd_client is None:
@@ -507,7 +509,7 @@ def wave_has_pending_work(
         c_status = str(child.get("status") or "").strip().lower()
         handoffs = store.list_handoffs(bead_id=cid, limit=1)
         hid = str(handoffs[0]["id"]) if handoffs else ""
-        sig = (str(run.get("id") or ""), hid, c_status)
+        sig = _wave_child_signature(run, hid, c_status, automation)
         if prev_seen.get(cid) != sig:
             return True
 
@@ -531,14 +533,15 @@ def wave_has_pending_work(
 
 
 def _record_wave_seen(
-    seen_state: dict[str, dict[str, tuple[str, str, str]]] | None,
+    seen_state: dict[str, dict[str, WaveChildSig]] | None,
     aid: str,
     store: HubStore,
     children: list[dict[str, Any]],
+    automation: Mapping[str, Any],
 ) -> None:
     if seen_state is None or not aid:
         return
-    snapshot: dict[str, tuple[str, str, str]] = {}
+    snapshot: dict[str, WaveChildSig] = {}
     for child in children:
         cid = str(child.get("id") or "").strip()
         if not cid:
@@ -548,10 +551,11 @@ def _record_wave_seen(
             continue
         handoffs = store.list_handoffs(bead_id=cid, limit=1)
         hid = str(handoffs[0]["id"]) if handoffs else ""
-        snapshot[cid] = (
-            str(run.get("id") or ""),
+        snapshot[cid] = _wave_child_signature(
+            run,
             hid,
             str(child.get("status") or "").strip().lower(),
+            automation,
         )
     seen_state[aid] = snapshot
 
@@ -567,7 +571,7 @@ def run_wave_automation(
     hub_machine: str = "local",
     identity_ctx: IdentityContext | None = None,
     merge_runner: Callable[..., dict[str, Any]] | None = None,
-    seen_state: dict[str, dict[str, tuple[str, str, str]]] | None = None,
+    seen_state: dict[str, dict[str, WaveChildSig]] | None = None,
 ) -> dict[str, Any]:
     """Execute one wave pass over `epic_id`: evaluate/gate/merge verified runs, re-query ready, spawn up to cap."""
     del hc_runner
@@ -581,12 +585,7 @@ def run_wave_automation(
     auto_merge = bool(automation.get("auto_merge", False))
     merge_into = str(automation.get("merge_into") or "").strip()
 
-    get_issue = getattr(bd_client, "get_issue", None)
-    if callable(get_issue):
-        try:
-            get_issue(epic_id, include_comments=False)
-        except TypeError:
-            get_issue(epic_id)
+    get_issue_brief(bd_client, epic_id)
 
     children = list_epic_children(bd_client, epic_id)
     merged: list[dict[str, Any]] = []
@@ -610,7 +609,7 @@ def run_wave_automation(
             prev_seen = seen_state.get(aid, {}) if seen_state is not None else {}
             handoffs = store.list_handoffs(bead_id=cid, limit=1)
             hid = str(handoffs[0]["id"]) if handoffs else ""
-            if prev_seen.get(cid) == (str(run.get("id") or ""), hid, "closed"):
+            if prev_seen.get(cid) == _wave_child_signature(run, hid, "closed", automation):
                 continue
             if not auto_merge:
                 continue
@@ -686,7 +685,7 @@ def run_wave_automation(
                 break
             errors.append({"bead_id": cid, "error": msg})
 
-    _record_wave_seen(seen_state, aid, store, children)
+    _record_wave_seen(seen_state, aid, store, children, automation)
 
     first = spawned[0] if spawned else {}
     ready_remaining = max(0, len(ready_children) - len(spawned))

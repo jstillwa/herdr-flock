@@ -32,4 +32,4 @@ Review changes for the assigned bead in its worktree.
 - Inspect `git diff` and `git status` against the base commit before commenting.
 - Run the test suite to confirm claims independently.
 - Post structured findings via `team beads comment $TEAM_BEAD_ID "..."`.
-- Finish with `team complete $TEAM_BEAD_ID --outcome review --note "..."` (or `needs-human` if blockers remain).
+- Send the verdict (`approve`, `changes_requested`, or `blocked`) via `team send lead "$TEAM_BEAD_ID: ..."` instead of claiming or completing the bead.

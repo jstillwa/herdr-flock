@@ -5,10 +5,12 @@ import assert from "node:assert/strict";
 import { resetHerdrTestEnv, findById, collectText } from "./_mod_test_helpers.mjs";
 
 const voiceAgentMod = await import("../plugins/voice-agent/mods/voice-agent/main.js");
+const voiceBannerMod = await import("../plugins/voice-agent/mods/voice-agent/banner.js");
 const voiceAgentsMod = await import("../plugins/voice-agent/mods/voice-agent-agents/main.js");
 const voiceVoicesMod = await import("../plugins/voice-agent/mods/voice-agent-voices/main.js");
 
 const VoiceAgent = voiceAgentMod.default;
+const { describeAgentsChip } = voiceBannerMod;
 const VoiceAgentAgents = voiceAgentsMod.default;
 const VoiceAgentVoices = voiceVoicesMod.default;
 
@@ -706,4 +708,265 @@ test("Wake toggle runs on-demand setup, starts daemon, delivers transcript via h
   // Closing the mod stops the wake daemon cleanly
   await view.close();
   assert.equal(env.execCalls.some((c) => c.args?.[0]?.endsWith("wake.py") && c.args?.[1] === "--stop"), true);
+});
+
+test("Read last passes scrollback via private temp file instead of argv and cleans it up (C-136)", async () => {
+  const secretScrollback = "SUPER_SECRET_SCROLLBACK_TOKEN_XYZ_987654321";
+  let execSawInputFile = null;
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    hcImpl: async (args) => (args[0] === "read" ? { code: 0, stdout: secretScrollback, stderr: "" } : { code: 0, stdout: "", stderr: "" }),
+    execImpl: async (_cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("read_last.py")) {
+        assert.equal(args.some((a) => String(a).includes(secretScrollback)), false);
+        assert.equal(args[1], "--input-file");
+        execSawInputFile = args[2];
+        assert.match(execSawInputFile, /\/state\/read-last-.*\.txt$/);
+        return { code: 0, stdout: JSON.stringify({ summary: "Clean.", full: "Clean." }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  // ensureDirs must lock down spool and state dirs as private (0700 on POSIX)
+  const mkdirCall = env.execCalls.find((c) => c.args?.[0] === "-c" && String(c.args?.[1] || "").includes("0o700"));
+  assert.ok(mkdirCall);
+  assert.match(String(mkdirCall.args[2]), /\/spool/);
+  assert.match(String(mkdirCall.args[2]), /\/state/);
+
+  view.readLast(env.createCx());
+  await env.flushSpawns();
+
+  assert.ok(execSawInputFile);
+  assert.equal(env.writeTextFileCalls.some((w) => w.path === execSawInputFile && w.text.includes(secretScrollback)), true);
+  assert.equal(env.execCalls.some((c) => String(c.args?.[1] || "").includes("os.unlink") && c.args?.[2] === execSawInputFile), true);
+  assert.equal(env.execCalls.some((c) => c.args?.some((a) => String(a).includes(secretScrollback))), false);
+});
+
+test("talk() startup cancel, close(), and rapid restart never orphan ffmpeg (C-135)", async () => {
+  const startResolvers = [];
+  const listenCalls = [];
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    execImpl: async (_cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("listen.py")) {
+        listenCalls.push(args.slice(1));
+        if (args[1] === "start") {
+          return new Promise((resolve) => startResolvers.push(resolve));
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  const tick = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  };
+
+  // 1. Cancel during slow listen.py start -> second session-scoped cancel after start resolves
+  view.talk(env.createCx());
+  assert.equal(view.mic, "starting");
+  const startingTree = view.render(env.createCx());
+  assert.ok(findById(startingTree, "cancel"), "Cancel chip must be visible while starting");
+  await tick();
+  assert.equal(startResolvers.length, 1);
+  const s1 = listenCalls[0][2];
+  assert.equal(listenCalls[0][1], "--session");
+
+  // send() during starting is a safe no-op (must not fire listen.py stop before PID exists)
+  view.send(env.createCx());
+  assert.equal(listenCalls.some((c) => c[0] === "stop"), false);
+
+  view.cancelTalk(env.createCx());
+  await tick();
+  assert.equal(view.mic, "idle");
+  const cancelCountBeforeResolve = listenCalls.filter((c) => c[0] === "cancel").length;
+  assert.equal(cancelCountBeforeResolve, 1);
+
+  startResolvers.shift()({ code: 0, stdout: JSON.stringify({ mic: "Built-in" }), stderr: "" });
+  await env.flushSpawns();
+  assert.equal(view.mic, "idle");
+  const s1Cancels = listenCalls.filter((c) => c[0] === "cancel" && c[1] === "--session" && c[2] === s1);
+  assert.equal(s1Cancels.length, 2);
+
+  // 2. Rapid restart (cancel s2 -> start s3 before s2 resolves): s2 cancel must NOT cancel s3
+  listenCalls.length = 0;
+  view.talk(env.createCx());
+  await tick();
+  const s2 = listenCalls[0][2];
+  view.cancelTalk(env.createCx());
+  view.talk(env.createCx());
+  await tick();
+  const s3 = listenCalls.find((c) => c[0] === "start" && c[2] !== s2)[2];
+  assert.notEqual(s2, s3);
+
+  startResolvers.shift()({ code: 0, stdout: JSON.stringify({ mic: "Built-in" }), stderr: "" });
+  await tick();
+  assert.equal(listenCalls.some((c) => c[0] === "cancel" && c[2] === s3), false);
+  assert.equal(listenCalls.filter((c) => c[0] === "cancel" && c[2] === s2).length, 2);
+
+  startResolvers.shift()({ code: 0, stdout: JSON.stringify({ mic: "Built-in" }), stderr: "" });
+  await env.flushSpawns();
+  assert.equal(view.mic, "recording");
+
+  // 3. close() during starting cancels the spawned recorder cleanly
+  listenCalls.length = 0;
+  view.cancelTalk(env.createCx());
+  await env.flushSpawns();
+  view.talk(env.createCx());
+  await tick();
+  const s4 = listenCalls.find((c) => c[0] === "start")[2];
+  assert.equal(view.mic, "starting");
+  await view.close();
+  assert.equal(view.mic, "idle");
+  startResolvers.shift()({ code: 0, stdout: JSON.stringify({ mic: "Built-in" }), stderr: "" });
+  await env.flushSpawns();
+  assert.equal(view.mic, "idle");
+  assert.equal(listenCalls.filter((c) => c[0] === "cancel" && c[2] === s4).length, 2);
+});
+
+test("Global mute blocks Read all, mid-readLast, and mid-pollSelection playback (F-024)", async () => {
+  let resolveExtract = null;
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    window: { platform: "macos", titlebar: "none", buttons: true, maximized: false, fullscreen: false, active: true, visible: true },
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    hcImpl: async (args) => {
+      if (args[0] === "read") {
+        return { code: 0, stdout: "Some assistant output", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    execImpl: async (_cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("read_last.py")) {
+        return new Promise((resolve) => { resolveExtract = resolve; });
+      }
+      if (args?.[0]?.endsWith("clipread.py")) {
+        return { code: 0, stdout: JSON.stringify({ primary: "", clipboard: "copied from screen" }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  // 1. Read all refuses when muted and preserves summarized: true and current playback
+  view.lastReply = { terminal: "remote-1/t2", text: "Full text reply.", summarized: true };
+  env.sharedMap.set("voice-agent.muted", true);
+  view.readAll(env.createCx());
+  await env.flushSpawns();
+  assert.equal(view.current, null);
+  assert.equal(view.jobs.length, 0);
+  assert.deepEqual(view.held, {});
+  assert.equal(view.lastReply.summarized, true);
+  assert.match(view.heard?.text || "", /muted/i);
+
+  // 2. Read all still works for disabled agents when unmuted (bypassRouting is separate from mute)
+  env.sharedMap.set("voice-agent.muted", false);
+  assert.equal(view.isEnabled("remote-1/t2"), false);
+  view.readAll(env.createCx());
+  await env.flushSpawns();
+  assert.equal(view.lastReply.summarized, false);
+  assert.equal(view.current?.terminal, "remote-1/t2");
+  view.current = null;
+  view.jobs = [];
+
+  // 3. Muting mid-readLast suppresses playback (TOCTOU)
+  view.readLast(env.createCx());
+  for (let i = 0; i < 10 && !resolveExtract; i += 1) await Promise.resolve();
+  assert.ok(resolveExtract);
+  env.sharedMap.set("voice-agent.muted", true);
+  resolveExtract({ code: 0, stdout: JSON.stringify({ summary: "Late.", full: "Late full." }), stderr: "" });
+  await env.flushSpawns();
+  assert.equal(view.current, null);
+  assert.equal(view.jobs.length, 0);
+  assert.deepEqual(view.held, {});
+  assert.match(view.heard?.text || "", /muted/i);
+
+  // 4. Muting mid-pollSelection suppresses playback (TOCTOU)
+  env.sharedMap.set("voice-agent.muted", false);
+  view.current = null;
+  view.jobs = [];
+  view.lastSpoken = "";
+  view.wasActive = true;
+  view.clipLast = { primary: "", clipboard: "before" };
+  let releaseTerm;
+  view.inTerminal = () => new Promise((r) => { releaseTerm = r; });
+  const p2 = view.pollSelection(env.createCx());
+  for (let i = 0; i < 10 && !releaseTerm; i += 1) await Promise.resolve();
+  assert.ok(releaseTerm);
+  env.sharedMap.set("voice-agent.muted", true);
+  releaseTerm(true);
+  await p2;
+  await env.flushSpawns();
+  assert.equal(view.current, null);
+  assert.equal(view.jobs.length, 0);
+  assert.equal(view.lastSpoken, "");
+});
+
+test("describeAgentsChip handles all routing combinations (F-095)", () => {
+  const list = sampleAgents();
+  const who = (addr) => list.find((a) => a.address === addr)?.space_name ?? addr;
+
+  assert.deepEqual(describeAgentsChip({ sc: "focused", fAddr: "t1", list, enabled: [], who }), {
+    on: true,
+    label: "Agents: work",
+    tip: "Following focused agent (work \u00b7 t1). Click to search & select agents",
+  });
+  assert.deepEqual(describeAgentsChip({ sc: "focused", fAddr: null, list, enabled: [], who }), {
+    on: false,
+    label: "Agents: Focused",
+    tip: "Following focused agent. Click to search & select agents",
+  });
+  assert.deepEqual(describeAgentsChip({ sc: "all", fAddr: null, list, enabled: list, who }), {
+    on: true,
+    label: "Agents: All (2)",
+    tip: "Speaking all 2 agents. Click to search & select agents",
+  });
+  assert.deepEqual(describeAgentsChip({ sc: "selected", fAddr: null, list, enabled: [], who }), {
+    on: false,
+    label: "Agents: Off",
+    tip: "All agents off by default. Click to search and pick which agents speak",
+  });
+  assert.deepEqual(describeAgentsChip({ sc: "selected", fAddr: null, list, enabled: [list[0]], who }), {
+    on: true,
+    label: "Agents: work",
+    tip: "Speaking: work (t1). Click to change",
+  });
+  assert.deepEqual(describeAgentsChip({ sc: "selected", fAddr: null, list, enabled: list, who }), {
+    on: true,
+    label: "Agents: 2 on",
+    tip: "Speaking: work (t1), api-service (remote-1/t2). Click to change",
+  });
 });

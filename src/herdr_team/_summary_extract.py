@@ -30,8 +30,129 @@ from herdr_team._summary_extract_common import (
 )
 from herdr_team.prompt_parsers.jsonl import encode_claude_project_dir, pi_dir_candidates
 
-
 # --- BEGIN EXTRACTOR ---
+_PI_MAP_MAX_BYTES = 65536
+_PI_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_CODEX_VALUE_FLAGS = frozenset(
+    {
+        "-m",
+        "--model",
+        "-c",
+        "--config",
+        "-s",
+        "--sandbox",
+        "-a",
+        "--ask-for-approval",
+        "-p",
+        "--profile",
+        "-C",
+        "--cd",
+        "-i",
+        "--image",
+        "-o",
+        "--output-last-message",
+        "--add-dir",
+        "--enable",
+        "--disable",
+        "--local-provider",
+        "--output-schema",
+        "--color",
+        "--session",
+        "--session-id",
+    }
+)
+
+
+def _ext_pi_map_pid_alive(pid: int) -> bool:
+    if pid <= 0 or os.name == "nt":
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _ext_is_secure_pi_path(st: os.stat_result, *, is_dir: bool) -> bool:
+    import stat
+
+    m = st.st_mode
+    type_ok = not stat.S_ISLNK(m) and (stat.S_ISDIR(m) if is_dir else stat.S_ISREG(m))
+    return type_ok and (not hasattr(os, "getuid") or st.st_uid == os.getuid()) and (os.name == "nt" or not (m & 0o077))
+
+
+def _ext_open_pi_map(map_dir: Path, name: str) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    dir_fd = -1
+    try:
+        if os.name != "nt" and os.open in os.supports_dir_fd:
+            dflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+            dir_fd = os.open(map_dir, dflags)
+            return os.open(name, flags, dir_fd=dir_fd) if _ext_is_secure_pi_path(os.fstat(dir_fd), is_dir=True) else -1
+        if not _ext_is_secure_pi_path(os.lstat(map_dir), is_dir=True):
+            return -1
+        mf = map_dir / name
+        if os.name == "nt" and not _ext_is_secure_pi_path(os.lstat(mf), is_dir=False):
+            return -1
+        return os.open(mf, flags)
+    except OSError:
+        return -1
+    finally:
+        if dir_fd >= 0:
+            os.close(dir_fd)
+
+
+def _ext_read_secure_pi_map(
+    map_dir: Path, name: str, *, is_pid_file: bool, bare_id: str, pids: list[int]
+) -> Path | None:
+    import stat
+
+    if (fd := _ext_open_pi_map(map_dir, name)) < 0:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not _ext_is_secure_pi_path(st, is_dir=False) or st.st_size > _PI_MAP_MAX_BYTES:
+            return None
+        raw_bytes = b""
+        while len(raw_bytes) <= _PI_MAP_MAX_BYTES and (chunk := os.read(fd, _PI_MAP_MAX_BYTES + 1 - len(raw_bytes))):
+            raw_bytes += chunk
+        if len(raw_bytes) > _PI_MAP_MAX_BYTES:
+            return None
+        raw = raw_bytes.decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+    try:
+        meta = json.loads(raw) if raw.startswith("{") else None
+    except ValueError:
+        return None
+    mp = meta.get("pid") if isinstance(meta, dict) else None
+    if not isinstance(mp, int) or isinstance(mp, bool) or mp <= 0:
+        return None
+    if is_pid_file and str(mp) != name:
+        return None
+    if not is_pid_file:
+        raw_hc_id = meta.get("hcTerminalId")
+        clean_hc_id = raw_hc_id.strip() if isinstance(raw_hc_id, str) else ""
+        if (raw_hc_id is not None and clean_hc_id != bare_id) or (
+            mp not in pids if pids else (clean_hc_id != bare_id or not _ext_pi_map_pid_alive(mp))
+        ):
+            return None
+    raw_sf = meta.get("sessionFile") or meta.get("session_file") or meta.get("path")
+    if not isinstance(raw_sf, str) or not (sf := raw_sf.strip()):
+        return None
+    cand = _ext_expand_path(sf)
+    try:
+        cst = os.lstat(cand)
+        ok = not stat.S_ISLNK(cst.st_mode) and stat.S_ISREG(cst.st_mode)
+        return cand if ok and (not hasattr(os, "getuid") or cst.st_uid == os.getuid()) else None
+    except OSError:
+        return None
+
+
 def _ext_find_pi_verified(item: dict[str, Any]) -> Path | None:
     uid_dir = f"/run/user/{os.getuid()}" if hasattr(os, "getuid") else None
     rdirs = list(
@@ -52,36 +173,14 @@ def _ext_find_pi_verified(item: dict[str, Any]) -> Path | None:
         for k in ("fg_pid", "pid")
         if isinstance(item.get(k), int) and not isinstance(item.get(k), bool) and item[k] > 0
     ]
-    names: list[tuple[str, bool]] = ([(f"hc-{item['bare_id']}", False)] if item.get("bare_id") else []) + [
-        (str(p), True) for p in pids
-    ]
+    raw_bare = str(item.get("bare_id") or "").strip()
+    bare_id = raw_bare if raw_bare and raw_bare not in (".", "..") and _PI_SAFE_ID_RE.fullmatch(raw_bare) else ""
+    names: list[tuple[str, bool]] = [(str(p), True) for p in pids] + ([(f"hc-{bare_id}", False)] if bare_id else [])
     for rdir in rdirs:
         for name, is_pid_file in names:
-            if not (mf := Path(rdir) / "herdr-pi" / name).is_file():
-                continue
-            try:
-                raw = mf.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                continue
-            if raw.startswith("{"):
-                try:
-                    p = json.loads(raw)
-                    if isinstance(p, dict):
-                        mp = p.get("pid")
-                        if (
-                            not is_pid_file
-                            and pids
-                            and isinstance(mp, int)
-                            and not isinstance(mp, bool)
-                            and mp not in pids
-                        ):
-                            continue
-                        raw = str(p.get("sessionFile") or p.get("session_file") or p.get("path") or "").strip()
-                    else:
-                        raw = ""
-                except ValueError:
-                    raw = ""
-            if raw and (cand := _ext_expand_path(raw)).is_file():
+            if cand := _ext_read_secure_pi_map(
+                Path(rdir) / "herdr-pi", name, is_pid_file=is_pid_file, bare_id=bare_id, pids=pids
+            ):
                 return cand
     return None
 
@@ -147,13 +246,7 @@ def _ext_extract_pi(
     else:
         branch = raw_objs
     events = _ext_parse_chat_objs(branch, skip_xml_user=False)
-    return {
-        "sig": sig,
-        "events": events,
-        "transcript": _ext_trim_window(events, max_turns),
-        "session_id": sid,
-        "session_verified": verified,
-    }
+    return _ext_res(sig, events, max_turns, sid, verified)
 
 
 def _ext_find_claude_verified(item: dict[str, Any]) -> tuple[Path | None, str]:
@@ -228,13 +321,7 @@ def _ext_extract_claude(
         return early
     assert path is not None
     events = _ext_parse_chat_objs(_ext_tail_objs(path), skip_xml_user=True)
-    return {
-        "sig": sig,
-        "events": events,
-        "transcript": _ext_trim_window(events, max_turns),
-        "session_id": eff_sid,
-        "session_verified": verified,
-    }
+    return _ext_res(sig, events, max_turns, eff_sid, verified)
 
 
 def _ext_push_codex_event(events: list[tuple[str, str]], kind: str, txt: str) -> None:
@@ -290,16 +377,8 @@ def _ext_parse_codex_objs(objs: list[dict[str, Any]]) -> list[tuple[str, str]]:
     return events
 
 
-def _ext_find_codex_open_rollout(item: dict[str, Any]) -> Path | None:
-    sroot = _ext_home_dir() / ".codex" / "sessions"
-    roots = [str(sroot)]
-    if sroot.exists():
-        try:
-            res = str(sroot.resolve())
-            if res not in roots:
-                roots.append(res)
-        except OSError:
-            pass
+def _ext_iter_pid_open_paths(item: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
     for pid in dict.fromkeys(
         item[k]
         for k in ("fg_pid", "pid")
@@ -310,17 +389,9 @@ def _ext_find_codex_open_rollout(item: dict[str, Any]) -> Path | None:
             try:
                 for entry in fd_dir.iterdir():
                     try:
-                        target = os.readlink(entry)
+                        paths.append(os.readlink(entry))
                     except OSError:
                         continue
-                    if (
-                        target.endswith(".jsonl")
-                        and "rollout-" in Path(target).name
-                        and (not sroot.exists() or target.startswith(tuple(roots)))
-                    ):
-                        cand = Path(target)
-                        if cand.is_file():
-                            return cand
             except OSError:
                 pass
         try:
@@ -334,33 +405,78 @@ def _ext_find_codex_open_rollout(item: dict[str, Any]) -> Path | None:
                 check=False,
             )
             if proc.returncode == 0:
-                for line in (proc.stdout or "").splitlines():
-                    if not line.startswith("n"):
-                        continue
-                    target = line[1:].strip()
-                    if (
-                        target.endswith(".jsonl")
-                        and "rollout-" in Path(target).name
-                        and (not sroot.exists() or target.startswith(tuple(roots)))
-                    ):
-                        cand = Path(target)
-                        if cand.is_file():
-                            return cand
+                paths.extend(ln[1:].strip() for ln in (proc.stdout or "").splitlines() if ln.startswith("n"))
         except (OSError, subprocess.SubprocessError):
             pass
+    return paths
+
+
+def _ext_find_codex_open_rollout(item: dict[str, Any]) -> Path | None:
+    sroot = _ext_home_dir() / ".codex" / "sessions"
+    roots = [str(sroot)]
+    if sroot.exists():
+        try:
+            if (res := str(sroot.resolve())) not in roots:
+                roots.append(res)
+        except OSError:
+            pass
+    root_t = tuple(roots)
+    for target in _ext_iter_pid_open_paths(item):
+        if (
+            target.endswith(".jsonl")
+            and "rollout-" in Path(target).name
+            and (not sroot.exists() or target.startswith(root_t))
+            and (cand := Path(target)).is_file()
+        ):
+            return cand
     return None
+
+
+def _ext_skip_codex_flag(argv: list[str], idx: int) -> int:
+    tok = argv[idx].strip()
+    return idx + 2 if tok in _CODEX_VALUE_FLAGS else (idx + 1 if tok.startswith("-") else idx)
 
 
 def _ext_find_codex_argv_tid(item: dict[str, Any]) -> str:
     if sid := _ext_argv_flag_value(item, "--session", "--session-id"):
         return sid
-    raw_argv = item.get("fg_argv") if isinstance(item.get("fg_argv"), list) else []
-    argv = [str(a) for a in raw_argv]
-    for idx, tok in enumerate(argv):
-        if tok == "resume" and idx + 1 < len(argv):
-            val = argv[idx + 1].strip()
-            if val and not val.startswith("-") and val != "--last":
-                return val
+    argv = [str(a) for a in (item.get("fg_argv") if isinstance(item.get("fg_argv"), list) else [])]
+    if not argv:
+        return ""
+    idx = next(
+        (
+            i + 1
+            for i, t in enumerate(argv)
+            if t.strip().rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower() in ("codex", "codex.exe")
+        ),
+        1,
+    )
+    while idx < len(argv):
+        if not (tok := argv[idx].strip()):
+            idx += 1
+        elif tok == "--":
+            return ""
+        elif tok == "resume":
+            idx += 1
+            break
+        elif (nxt := _ext_skip_codex_flag(argv, idx)) == idx:
+            return ""
+        else:
+            idx = nxt
+    else:
+        return ""
+    while idx < len(argv):
+        if not (tok := argv[idx].strip()):
+            idx += 1
+        elif tok == "--":
+            val = argv[idx + 1].strip() if idx + 1 < len(argv) else ""
+            return val if val and val != "--last" else ""
+        elif tok == "--last":
+            return ""
+        elif (nxt := _ext_skip_codex_flag(argv, idx)) == idx:
+            return tok
+        else:
+            idx = nxt
     return ""
 
 
@@ -425,6 +541,16 @@ def _ext_find_codex_cwd(item: dict[str, Any], blocked_cwds: set[str], claimed: s
     return cand
 
 
+def _ext_res(sig: str, events: list[tuple[str, str]], max_turns: int, sid: str, verified: bool) -> dict[str, Any]:
+    return {
+        "sig": sig,
+        "events": events,
+        "transcript": _ext_trim_window(events, max_turns),
+        "session_id": sid,
+        "session_verified": verified,
+    }
+
+
 def _ext_extract_codex(
     item: dict[str, Any],
     max_turns: int,
@@ -445,45 +571,14 @@ def _ext_extract_codex(
         return early
     assert path is not None
     events = _ext_parse_codex_objs(_ext_tail_objs(path))
-    return {
-        "sig": sig,
-        "events": events,
-        "transcript": _ext_trim_window(events, max_turns),
-        "session_id": sid,
-        "session_verified": verified,
-    }
+    return _ext_res(sig, events, max_turns, sid, verified)
 
 
 def _ext_find_agy_conv(item: dict[str, Any]) -> str:
     lock_re = re.compile(r"antigravity-cli[/\\]presence[/\\]([^/\\]+)\.lock$")
-    for pid in dict.fromkeys(item[k] for k in ("fg_pid", "pid") if isinstance(item.get(k), int) and item[k] > 0):
-        fd_dir = Path(f"/proc/{pid}/fd")
-        if fd_dir.is_dir():
-            try:
-                for entry in fd_dir.iterdir():
-                    try:
-                        if m := lock_re.search(os.readlink(entry)):
-                            return m.group(1)
-                    except OSError:
-                        continue
-            except OSError:
-                pass
-        try:
-            proc = subprocess.run(
-                ["lsof", "-Fn", "-p", str(pid)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=2.0,
-                check=False,
-            )
-            if proc.returncode == 0:
-                for line in (proc.stdout or "").splitlines():
-                    if line.startswith("n") and (m := lock_re.search(line[1:])):
-                        return m.group(1)
-        except (OSError, subprocess.SubprocessError):
-            pass
+    for target in _ext_iter_pid_open_paths(item):
+        if m := lock_re.search(target):
+            return m.group(1)
     return ""
 
 
@@ -523,13 +618,7 @@ def _ext_extract_agy(item: dict[str, Any], max_turns: int, force: bool) -> dict[
             pr = obj.get("plannerResponse") if isinstance(obj.get("plannerResponse"), dict) else obj
             if txt := _ext_extract_text(pr.get("response") or pr.get("text") or pr.get("content") or obj.get("text")):
                 events.append(("AGENT", txt))
-    return {
-        "sig": sig,
-        "events": events,
-        "transcript": _ext_trim_window(events, max_turns),
-        "session_id": conv,
-        "session_verified": True,
-    }
+    return _ext_res(sig, events, max_turns, conv, True)
 
 
 def _ext_find_opencode_verified_sid(item: dict[str, Any]) -> str:
@@ -549,8 +638,9 @@ def _ext_extract_opencode(
     db_path = (_ext_expand_path(xdg) if xdg else _ext_home_dir() / ".local" / "share") / "opencode" / "opencode.db"
     raw_cwds = _ext_item_cwds(item)
     verified_sid = _ext_find_opencode_verified_sid(item)
+    empty_res: dict[str, Any] = {"sig": "", "events": [], "transcript": "", "session_id": "", "session_verified": False}
     if not db_path.is_file() or (not raw_cwds and not verified_sid):
-        return {"sig": "", "events": [], "transcript": "", "session_id": "", "session_verified": False}
+        return empty_res
     events, sig = [], ""
     session_verified = False
     try:
@@ -610,14 +700,8 @@ def _ext_extract_opencode(
         finally:
             conn.close()
     except sqlite3.Error:
-        return {"sig": "", "events": [], "transcript": "", "session_id": "", "session_verified": False}
-    return {
-        "sig": sig,
-        "events": events,
-        "transcript": _ext_trim_window(events, max_turns),
-        "session_id": sid,
-        "session_verified": session_verified,
-    }
+        return empty_res
+    return _ext_res(sig, events, max_turns, sid, session_verified)
 
 
 def extract_terminal_batch(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -640,43 +724,42 @@ def extract_terminal_batch(payload: dict[str, Any]) -> dict[str, dict[str, Any]]
 
     for addr, harness, item in valid_items:
         is_verified = False
-        if harness == "pi":
-            if p := _ext_find_pi_verified(item):
-                verified_pi[addr] = p
-                claimed["pi"].add(_ext_realpath_key(p))
-                is_verified = True
-        elif harness == "claude":
-            p, sid = _ext_find_claude_verified(item)
-            if p is not None:
-                verified_claude[addr] = (p, sid)
-                claimed["claude"].add(_ext_realpath_key(p))
-                is_verified = True
-        elif harness == "codex":
-            if p := _ext_find_codex_verified(item):
-                verified_codex[addr] = p
-                claimed["codex"].add(_ext_realpath_key(p))
-                is_verified = True
+        if harness == "pi" and (p := _ext_find_pi_verified(item)):
+            verified_pi[addr] = p
+            claimed["pi"].add(_ext_realpath_key(p))
+            is_verified = True
+        elif harness == "claude" and (cp := _ext_find_claude_verified(item))[0] is not None:
+            verified_claude[addr] = (cp[0], cp[1])
+            claimed["claude"].add(_ext_realpath_key(cp[0]))
+            is_verified = True
+        elif harness == "codex" and (p := _ext_find_codex_verified(item)):
+            verified_codex[addr] = p
+            claimed["codex"].add(_ext_realpath_key(p))
+            is_verified = True
         elif harness == "opencode" and (sid := _ext_find_opencode_verified_sid(item)):
             claimed["opencode"].add(sid)
             is_verified = True
         if not is_verified and harness in unverified_cwd_counts:
-            norm_set = {nc for raw in _ext_item_cwds(item) for nc in _ext_norm_cwds(raw)}
-            for nc in norm_set:
+            for nc in {nc for raw in _ext_item_cwds(item) for nc in _ext_norm_cwds(raw)}:
                 unverified_cwd_counts[harness][nc] = unverified_cwd_counts[harness].get(nc, 0) + 1
 
     blocked_cwds: dict[str, set[str]] = {
         h: {nc for nc, cnt in counts.items() if cnt > 1} for h, counts in unverified_cwd_counts.items()
     }
 
+    raw_targets = payload.get("target_addresses")
+    target_set = {str(a).strip() for a in raw_targets if str(a).strip()} if isinstance(raw_targets, list) else None
     results: dict[str, dict[str, Any]] = {}
     for addr, harness, item in valid_items:
+        if target_set is not None and addr not in target_set:
+            continue
         if harness == "pi":
-            if addr in verified_pi:
-                res = _ext_extract_pi(item, max_turns, force, resolved=(verified_pi[addr], True))
-            else:
-                res = _ext_extract_pi(
-                    item, max_turns, force, resolved=(_ext_find_pi_cwd(item, blocked_cwds["pi"], claimed["pi"]), False)
-                )
+            resolved_pi = (
+                (verified_pi[addr], True)
+                if addr in verified_pi
+                else (_ext_find_pi_cwd(item, blocked_cwds["pi"], claimed["pi"]), False)
+            )
+            res = _ext_extract_pi(item, max_turns, force, resolved=resolved_pi)
         elif harness == "claude":
             if addr in verified_claude:
                 p, sid = verified_claude[addr]
@@ -685,15 +768,12 @@ def extract_terminal_batch(payload: dict[str, Any]) -> dict[str, dict[str, Any]]
                 p = _ext_find_claude_cwd(item, blocked_cwds["claude"], claimed["claude"])
                 res = _ext_extract_claude(item, max_turns, force, resolved=(p, p.stem if p is not None else "", False))
         elif harness == "codex":
-            if addr in verified_codex:
-                res = _ext_extract_codex(item, max_turns, force, resolved=(verified_codex[addr], True))
-            else:
-                res = _ext_extract_codex(
-                    item,
-                    max_turns,
-                    force,
-                    resolved=(_ext_find_codex_cwd(item, blocked_cwds["codex"], claimed["codex"]), False),
-                )
+            resolved_cx = (
+                (verified_codex[addr], True)
+                if addr in verified_codex
+                else (_ext_find_codex_cwd(item, blocked_cwds["codex"], claimed["codex"]), False)
+            )
+            res = _ext_extract_codex(item, max_turns, force, resolved=resolved_cx)
         elif harness == "agy":
             res = _ext_extract_agy(item, max_turns, force)
         else:

@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Editor } from "gpui-base";
 import { checking, machines, closeOverlay, notify, props, shared } from "herdr";
-import { SHARED_KEYS, SENTINELS } from "../../constants.js";
+import { AGENT_SLUG_RE as TEMP_SLUG_RE, SHARED_KEYS, SENTINELS } from "../../constants.js";
 import { btn, pill, bindField, fieldLabel, inputBox, setField } from "../ui.js";
 import { createDropdownSearchState } from "../dropdown.js";
 import { createPathBrowseState, renderPathInput } from "../path_picker.js";
@@ -43,8 +43,6 @@ import {
   renderLaunchStepProgress,
   renderLaunchOverlayFeedback,
 } from "./shell.js";
-
-const TEMP_SLUG_RE = /^[a-z0-9-]{1,32}$/;
 
 function deriveTempSlug(ed) {
   const rawSlug = String(ed?.slugVal || "").trim();

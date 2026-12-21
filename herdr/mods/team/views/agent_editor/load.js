@@ -7,6 +7,7 @@ import {
   KEEP_MODES,
   GROUP_NAMES,
   createAutoSaveBuckets,
+  formatArgvText,
 } from "./form.js";
 
 function fastTextHash(str) {
@@ -74,12 +75,14 @@ export function applyProfileToForm(ed, profile) {
     ed.modelPicker.modelMenuOpen = false;
     ed.modelPicker.thinkingMenuOpen = false;
   }
+  ed.extraArgsOrig = Array.isArray(p.extra_args) ? p.extra_args.map((a) => String(a)) : [];
+  ed.extraArgsDirty = false;
   const normPairs = [
     ["slugVal", ed.slugInput, slug], ["displayNameVal", ed.displayNameInput, p.display_name || p.name || slug],
     ["folderVal", ed.folderInput, p.folder || ""], ["modelVal", ed.modelInput, p.model || "sonnet"],
     ["roleVal", ed.roleInput, p.role || "Worker"], ["maxHopsVal", ed.maxHopsInput, String(p.max_hops ?? 20)],
     ["editRegexVal", ed.editRegexInput, editRegex], ["editDescVal", ed.editDescInput, editDesc],
-    ["extraArgsVal", ed.extraArgsInput, Array.isArray(p.extra_args) ? p.extra_args.join(" ") : ""],
+    ["extraArgsVal", ed.extraArgsInput, formatArgvText(ed.extraArgsOrig)],
     ["descriptionVal", ed.descriptionInput, p.description || ""], ["whenToUseVal", ed.whenToUseInput, p.when_to_use || ""],
     ["roleDefVal", ed.roleDefInput, p.role_definition || ""], ["bodyVal", ed.bodyInput, p.body || ""],
     ["customInstrVal", ed.customInstrInput, p.custom_instructions || ""],

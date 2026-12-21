@@ -3,6 +3,7 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { home, window } from "herdr";
+import { PROJECT_SLUG_RE } from "../../constants.js";
 import {
   iconPath,
   isMachineOffline,
@@ -104,7 +105,7 @@ export function getLaunchPreflightChecks(state, opts) {
     blockers.push("Team name must be 1-60 printable ASCII characters.");
   }
 
-  if (cleanProject && !/^[a-z0-9-]{1,64}$/.test(cleanProject)) {
+  if (cleanProject && !PROJECT_SLUG_RE.test(cleanProject)) {
     blockers.push("Project slug must match ^[a-z0-9-]{1,64}$ (lowercase letters, numbers, dashes).");
   }
 

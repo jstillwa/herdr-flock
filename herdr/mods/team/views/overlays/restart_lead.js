@@ -4,7 +4,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
 import { checking, closeOverlay, machines, notify, openOverlay, props } from "herdr";
 import { HARNESSES } from "../../constants.js";
-import { bindField, btn, checkboxRow, fieldLabel, inputBox, pill, setField } from "../ui.js";
+import { bindField, btn, checkboxRow, fieldLabel, inputBox, pill, setField, requestHubRefresh } from "../ui.js";
 import { createPathBrowseState, renderPathInput } from "../path_picker.js";
 import { bypassHintForHarness } from "../agent_editor/form.js";
 import {
@@ -288,11 +288,7 @@ function submitRestartLead(view, evCx, ov, ovId, state = null) {
         ]).catch(() => null);
       }
 
-      if (typeof view?.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view?.bumpRefresh?.();
-      }
+      requestHubRefresh(view);
 
       const cliReparented = res?.data?.reparented || {};
       const moved = Math.max(

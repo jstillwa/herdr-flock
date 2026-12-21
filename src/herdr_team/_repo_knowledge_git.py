@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import errno
 import inspect
 import json
 import os
+import stat
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from herdr_team._worktree_probe import WorktreeError, _is_local, _run_cmd, _run_python_script
+from herdr_team._worktree_probe import (
+    GIT_STATUS_PORCELAIN_ALL,
+    WorktreeError,
+    _is_local,
+    _run_cmd,
+    _run_python_script,
+)
 from herdr_team.config import TeamConfig
 from herdr_team.core.atomic_io import atomic_write_text, write_temp_file
 from herdr_team.herdr import HcRunner
@@ -81,6 +89,113 @@ def is_allowed_repo_knowledge_commit_path(rel_path: str) -> bool:
     if len(parts) < 3 or parts[0] != ".agent" or parts[1] != "project":
         return False
     return not any(p in ("", ".", "..") for p in parts)
+
+
+def resolve_contained_project_doc(repo_dir: str | Path, rel_path: str) -> Path:
+    """Resolve `rel_path` strictly inside `repo_dir/.agent/project/`, rejecting symlinks at every component."""
+    clean = str(rel_path or "").strip()
+    if not clean or "\x00" in clean or "\\" in clean or clean.startswith("/") or clean.endswith("/"):
+        raise ValueError(f"path_escapes_agent_project: invalid relative path {rel_path!r}")
+    parts = clean.split("/")
+    if len(parts) < 3 or parts[0] != ".agent" or parts[1] != "project":
+        raise ValueError(f"path_escapes_agent_project: must be inside .agent/project/: {rel_path!r}")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"path_escapes_agent_project: disallowed path segment in {rel_path!r}")
+
+    real_repo = Path(repo_dir).expanduser().resolve()
+    project_root = real_repo / ".agent" / "project"
+    cur = real_repo
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"path_escapes_agent_project: symlink not allowed at {rel_path!r}")
+        if idx < len(parts) - 1 and cur.exists() and not cur.is_dir():
+            raise ValueError(f"path_escapes_agent_project: non-directory parent in {rel_path!r}")
+    resolved_target = cur.resolve()
+    try:
+        resolved_target.relative_to(project_root)
+    except ValueError as exc:
+        raise ValueError(f"path_escapes_agent_project: {rel_path!r}") from exc
+    return cur
+
+
+def _open_nofollow_fd(
+    repo_dir: str | Path,
+    rel_path: str,
+    *,
+    write: bool = False,
+    require_project_dir: bool = True,
+) -> int:
+    clean = str(rel_path or "").strip()
+    if require_project_dir:
+        target = resolve_contained_project_doc(repo_dir, clean)
+        real_repo = Path(repo_dir).expanduser().resolve()
+    else:
+        if not is_allowed_repo_knowledge_commit_path(clean):
+            raise ValueError(f"Refusing path outside .agent/project/ and PROJECT_AGENTS.md: {rel_path}")
+        real_repo = Path(repo_dir).expanduser().resolve()
+        cur = real_repo
+        for part in clean.split("/"):
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Refusing symlink path in repository: {rel_path}")
+        target = cur
+        if target.exists() and target.resolve().parent != target.parent.resolve():
+            raise ValueError(f"Refusing path resolving outside repository: {rel_path}")
+
+    parts = clean.split("/")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    use_dir_fd = bool(nofollow and o_dir and os.open in os.supports_dir_fd)
+
+    if use_dir_fd:
+        dir_fd = os.open(str(real_repo), os.O_RDONLY | o_dir | cloexec)
+        try:
+            for part in parts[:-1]:
+                next_fd = os.open(part, os.O_RDONLY | o_dir | nofollow | cloexec, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+            flags = (os.O_WRONLY if write else os.O_RDONLY) | nofollow | cloexec
+            fd = os.open(parts[-1], flags, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"path_escapes_agent_project: symlink not allowed at {rel_path!r}") from exc
+            raise
+        finally:
+            os.close(dir_fd)
+    else:
+        flags = (os.O_WRONLY if write else os.O_RDONLY) | nofollow | cloexec
+        try:
+            fd = os.open(str(target), flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"path_escapes_agent_project: symlink not allowed at {rel_path!r}") from exc
+            raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"path_escapes_agent_project: not a regular file: {rel_path!r}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_contained_project_doc(repo_dir: str | Path, rel_path: str) -> str:
+    """Read a regular file strictly inside `repo_dir/.agent/project/` using `O_NOFOLLOW`."""
+    fd = _open_nofollow_fd(repo_dir, rel_path, write=False, require_project_dir=True)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+def write_contained_project_doc(repo_dir: str | Path, rel_path: str, content: str) -> None:
+    """Rewrite an existing regular file strictly inside `repo_dir/.agent/project/` using `O_NOFOLLOW`."""
+    fd = _open_nofollow_fd(repo_dir, rel_path, write=True, require_project_dir=True)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.truncate(0)
+        fh.write(content)
 
 
 def _normalize_repo_key(path: str) -> str:
@@ -174,25 +289,19 @@ def read_repo_files(
 ) -> dict[str, str | None]:
     """Read allowed repo-knowledge files from local or remote target repository."""
     if _is_local(machine):
-        repo_root = Path(repo).resolve()
         out: dict[str, str | None] = {}
         for rel in rel_paths:
             if not is_allowed_repo_knowledge_commit_path(rel):
                 raise WorktreeError(f"Refusing path outside .agent/project/ and PROJECT_AGENTS.md: {rel}")
-            cur = repo_root
-            for part in rel.split("/"):
-                cur = cur / part
-                if cur.is_symlink():
-                    raise WorktreeError(f"Refusing symlink path in repository: {rel}")
-            target = repo_root / rel
-            if target.exists():
-                if not target.is_file():
-                    raise WorktreeError(f"Target path is not a regular file: {rel}")
-                if target.resolve().parent != target.parent.resolve():
-                    raise WorktreeError(f"Refusing path resolving outside repository: {rel}")
-                out[rel] = target.read_text(encoding="utf-8")
-            else:
+            try:
+                fd = _open_nofollow_fd(repo, rel, write=False, require_project_dir=False)
+            except FileNotFoundError:
                 out[rel] = None
+                continue
+            except ValueError as exc:
+                raise WorktreeError(str(exc)) from exc
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                out[rel] = fh.read()
         return out
 
     proc = _run_python_script(
@@ -260,6 +369,8 @@ def restore_repo_files(
     runner: HcRunner | None = None,
 ) -> None:
     """Best-effort rollback of written/staged repo-knowledge files on commit error."""
+    if not previous_contents:
+        return
     kw: dict[str, Any] = {"machine": machine, "cwd": repo, "runner": runner}
     try:
         _run_cmd(["git", "reset", "-q", "HEAD", "--", *previous_contents.keys()], **kw)
@@ -352,7 +463,7 @@ def inspect_repo_knowledge_readiness(
             "expected_branch": expected_branch,
         }
 
-    st_proc = _run_cmd(["git", "status", "--porcelain", "--ignore-submodules=none"], **kw)
+    st_proc = _run_cmd(list(GIT_STATUS_PORCELAIN_ALL), **kw)
     if int(getattr(st_proc, "returncode", 1)) != 0:
         err = (getattr(st_proc, "stderr", "") or getattr(st_proc, "stdout", "") or "git status failed").strip()
         return {
@@ -397,8 +508,8 @@ def commit_allowed_files(
             raise WorktreeError(f"Refusing commit outside .agent/project/ and PROJECT_AGENTS.md: {rel}")
 
     kw: dict[str, Any] = {"machine": machine, "cwd": repo, "runner": runner}
-    write_repo_files(repo, files_to_write, machine=machine, runner=runner)
     try:
+        write_repo_files(repo, files_to_write, machine=machine, runner=runner)
         add_proc = _run_cmd(["git", "add", "--", *rel_paths], **kw)
         if int(getattr(add_proc, "returncode", 1)) != 0:
             err = (getattr(add_proc, "stderr", "") or getattr(add_proc, "stdout", "") or "git add failed").strip()

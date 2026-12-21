@@ -1,8 +1,8 @@
 // Transport primitives (fetch with timeouts, snapshot fetch, CLI exec, mirror writes, git diff).
 
 import { home, readTextFile, writeTextFile, exec, hc, checking } from "herdr";
-import { hasHubFeature, isCanonicalMachine, routeForCanonicalMachine } from "./views/helpers/identity.js";
-import { isValidBranchName } from "./views/helpers/git.js";
+import { hasHubFeature } from "./views/helpers/identity.js";
+import { isValidBranchName, resolveRunExecTarget } from "./views/helpers/git_refs.js";
 import {
   SLOW_CLI_MS,
   SLOW_FETCH_MS,
@@ -10,6 +10,7 @@ import {
   describeCommandArgs,
   isTimeoutErrorMessage,
   recordDiagEvent,
+  sanitizeDiagText,
   sanitizeDiagUrl,
 } from "./diag_log.js";
 
@@ -133,7 +134,8 @@ function isRetryableGetError(err) {
   return true;
 }
 
-async function runFetchOnce(fetchImpl, url, method, headers, body, timeoutMs, allowNotModified, sleepFn) {
+async function runFetchOnce(fetchImpl, url, method, headers, body, timeoutMs, allowNotModified, sleepFn, diagTarget = "", expectJson = true) {
+  const safeTarget = diagTarget || sanitizeDiagUrl(url);
   const resp = await withTimeout(
     fetchImpl(url, {
       method,
@@ -141,7 +143,7 @@ async function runFetchOnce(fetchImpl, url, method, headers, body, timeoutMs, al
       body,
     }),
     timeoutMs,
-    `fetch ${url}`,
+    `fetch ${safeTarget}`,
     sleepFn,
   );
   if (allowNotModified && resp.status === 304) {
@@ -150,7 +152,7 @@ async function runFetchOnce(fetchImpl, url, method, headers, body, timeoutMs, al
   const text = await withTimeout(
     resp.text(),
     timeoutMs,
-    `read ${url}`,
+    `read ${safeTarget}`,
     sleepFn,
   );
   const data = parseJsonSafe(text);
@@ -159,6 +161,12 @@ async function runFetchOnce(fetchImpl, url, method, headers, body, timeoutMs, al
     const err = new Error(String(msg));
     err.status = resp.status;
     err.payload = data;
+    throw err;
+  }
+  if (expectJson && resp.status !== 204 && resp.status !== 304 && text.trim().length > 0 && data === null) {
+    const err = new Error(`Malformed JSON response (HTTP ${resp.status})`);
+    err.status = resp.status;
+    err.code = "invalid_json";
     throw err;
   }
   return { resp, notModified: false, data: data ?? {} };
@@ -192,6 +200,12 @@ export async function requestWithTimeout(url, token, options = {}, activeSleep =
     ? Math.max(0, Number(options.retryDelayMs) || 0)
     : Math.min(250, timeoutMs);
 
+  const safeDiagTarget = options.diagTarget
+    ? (String(options.diagTarget).includes("://") || String(options.diagTarget).startsWith("/")
+      ? sanitizeDiagUrl(options.diagTarget, { redactPath: Boolean(options.redactUrlPath) })
+      : sanitizeDiagText(options.diagTarget, 240))
+    : sanitizeDiagUrl(url, { redactPath: Boolean(options.redactUrlPath) });
+
   let attempt = 0;
   for (;;) {
     const attemptStart = Date.now();
@@ -205,6 +219,8 @@ export async function requestWithTimeout(url, token, options = {}, activeSleep =
         timeoutMs,
         Boolean(options.allowNotModified),
         sleepFn,
+        safeDiagTarget,
+        options.expectJson !== false,
       );
       const durationMs = Date.now() - attemptStart;
       if (durationMs >= SLOW_FETCH_MS) {
@@ -212,7 +228,7 @@ export async function requestWithTimeout(url, token, options = {}, activeSleep =
           level: "warn",
           event: "fetch_slow",
           method,
-          target: url,
+          target: safeDiagTarget,
           status: result?.resp?.status,
           duration_ms: durationMs,
         });
@@ -233,13 +249,13 @@ export async function requestWithTimeout(url, token, options = {}, activeSleep =
           ? (retryBlocked ? "fetch_timeout" : "fetch_timeout_retry")
           : (retryBlocked ? "fetch_error" : "fetch_error_retry"),
         method,
-        target: url,
+        target: safeDiagTarget,
         status,
         duration_ms: durationMs,
         timeout_ms: isTimeout ? timeoutMs : undefined,
         attempt: attempt + 1,
         error: isTimeout ? "timeout" : (status ? `http_${status}` : "network_error"),
-        detail: isTimeout ? `${method} ${sanitizeDiagUrl(url)} timed out after ${timeoutMs}ms` : errMsg,
+        detail: isTimeout ? `${method} ${safeDiagTarget} timed out after ${timeoutMs}ms` : errMsg,
       });
       if (retryBlocked) {
         throw err;
@@ -535,28 +551,8 @@ export async function runHcJson(args, opts = {}) {
   return parsed;
 }
 
-function resolveDiffExecTarget(run, identityCtx = null, { requireWorktree = true } = {}) {
-  if (!run || (requireWorktree && !run.worktree) || (!requireWorktree && !run.worktree && !(run.repo && run.branch))) {
-    return { ok: false, on: null, error: requireWorktree ? "No worktree recorded for run" : "No worktree or branch recorded for run" };
-  }
-  if (run.identity_state === "unresolved") {
-    return { ok: false, on: null, error: "Run identity is unresolved; repair before inspecting worktree" };
-  }
-  if (isCanonicalMachine(run.machine)) {
-    const route = routeForCanonicalMachine(run.machine, identityCtx);
-    if (!route.ok) {
-      return { ok: false, on: null, error: route.error || `Machine ${run.machine} is unreachable` };
-    }
-    return { ok: true, on: route.on };
-  }
-  if (identityCtx) {
-    return { ok: false, on: null, error: `Run machine '${run.machine || "local"}' is unresolved` };
-  }
-  return { ok: true, on: !run.machine || run.machine === "local" ? null : run.machine };
-}
-
 export async function inspectRunDiff(run, identityCtx = null) {
-  const target = resolveDiffExecTarget(run, identityCtx);
+  const target = resolveRunExecTarget(run, identityCtx, { requireWorktree: true });
   if (!target.ok) {
     return {
       worktree: run?.worktree || "",
@@ -636,7 +632,7 @@ export async function inspectRunDiffHunks(run, identityCtx = null, { maxLines = 
   if (checking()) {
     return { ok: false, lines: [], truncated: false, error: "Skipped during check mode" };
   }
-  const target = resolveDiffExecTarget(run, identityCtx);
+  const target = resolveRunExecTarget(run, identityCtx, { requireWorktree: true });
   if (!target.ok) {
     return { ok: false, lines: [], truncated: false, error: target.error };
   }
@@ -686,7 +682,7 @@ export async function inspectRunDiffBundle(run, identityCtx = null, { maxBytes =
   if (checking()) {
     return { ok: false, rawDiff: "", statusPorcelain: "", truncated: false, error: "Skipped during check mode" };
   }
-  const target = resolveDiffExecTarget(run, identityCtx, { requireWorktree: false });
+  const target = resolveRunExecTarget(run, identityCtx, { requireWorktree: false });
   if (!target.ok) {
     return { ok: false, rawDiff: "", statusPorcelain: "", truncated: false, error: target.error };
   }
@@ -758,11 +754,11 @@ export async function inspectRunDiffBundle(run, identityCtx = null, { maxBytes =
     }
   }
 
-  if (lastError && !rawDiff && !statusPorcelain) {
+  if (lastError && !rawDiff) {
     return {
       ok: false,
       rawDiff: "",
-      statusPorcelain: "",
+      statusPorcelain,
       truncated: false,
       error: lastError,
     };

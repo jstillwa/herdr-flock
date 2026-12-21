@@ -34,7 +34,11 @@ LEVEL_ORDER: dict[str, int] = {
 _BEARER_RE = re.compile(r"\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE)
 _SECRET_KV_RE = re.compile(
     r"\b(authorization|auth[_-]?token|hub[_-]?token|bd[_-]?token|api[_-]?key|token|secret|password)"
-    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)",
+    r"((?:\\?[\"'])?\s*[:=]\s*)"
+    r"(\\\"(?:\\\\\\\\|\\\\\\\"|\\\\[^\"\\]|\\(?![\"\\])|[^\"\\])*(?:\\\"|(?=$))"
+    r"|\"(?:\\.|[^\"\\])*(?:\"|(?=$))"
+    r"|'(?:\\.|[^'\\])*(?:'|(?=$))"
+    r"|[^\s,;}\]]+)",
     re.IGNORECASE,
 )
 _CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -131,13 +135,24 @@ def sanitize_diag_url(raw: str | None) -> str:
     return sanitize_diag_text(no_query, max_len=240)
 
 
+def _redact_secret_kv(match: re.Match[str]) -> str:
+    key, sep, val = match.group(1), match.group(2), match.group(3)
+    if val.startswith('\\"'):
+        return f'{key}{sep}\\"[REDACTED]\\"'
+    if val.startswith('"'):
+        return f'{key}{sep}"[REDACTED]"'
+    if val.startswith("'"):
+        return f"{key}{sep}'[REDACTED]'"
+    return f"{key}{sep}[REDACTED]"
+
+
 def sanitize_diag_text(raw: Any, *, max_len: int = MAX_DIAG_DETAIL_CHARS) -> str:
     """Redact credentials, flatten control characters, and cap length for diagnostic output."""
     text = str(raw or "")
     if not text:
         return ""
     text = _BEARER_RE.sub(r"\1 [REDACTED]", text)
-    text = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", text)
+    text = _SECRET_KV_RE.sub(_redact_secret_kv, text)
     text = _CTRL_WS_RE.sub(" ", text).strip()
     if max_len > 3 and len(text) > max_len:
         return text[: max_len - 3].rstrip() + "..."

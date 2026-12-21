@@ -29,14 +29,7 @@ from herdr_team.runbooks import (
 from herdr_team.teams import TEAM_SLUG_RE
 
 _NON_NODE_CHARS_RE = re.compile(r"[^a-z0-9_-]+")
-_NON_SLUG_CHARS_RE = re.compile(r"[^a-z0-9-]+")
 logger = logging.getLogger(__name__)
-
-
-def _sanitize_slug(raw: str, fallback: str = "template") -> str:
-    clean = _NON_SLUG_CHARS_RE.sub("-", str(raw or "").strip().lower()).strip("-")
-    clean = re.sub(r"-{2,}", "-", clean)
-    return (clean or fallback)[:32].strip("-") or fallback
 
 
 def _make_node_id(issue: Mapping[str, Any], index: int, used: set[str]) -> str:

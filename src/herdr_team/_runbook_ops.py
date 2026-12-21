@@ -7,13 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from herdr_team._runbook_extract import (
-    _collect_descendants,
-    _collect_subtree_blocks,
-    _make_node_id,
-    _sanitize_slug,
-    save_epic_as_runbook,
-)
+from herdr_team._runbook_extract import save_epic_as_runbook
 from herdr_team._worktree_merge import validate_merge_branch
 from herdr_team.agents import (
     AgentProfile,
@@ -21,6 +15,7 @@ from herdr_team.agents import (
     agent_from_dict,
     load_agent,
     parse_agent_markdown,
+    resolve_capability_policy,
 )
 from herdr_team.config import TeamConfig
 from herdr_team.hub_client import HubError
@@ -105,13 +100,8 @@ def _agent_uses_worktree(profile: AgentProfile | None, *, cfg: TeamConfig, no_wo
     if profile is None:
         return True
     enforced = bool(profile.enforce_groups or cfg.enforce_capability_groups)
-    if not enforced or not profile.groups:
-        return True
-    for g in profile.groups:
-        name = g[0] if isinstance(g, tuple) else str(g)
-        if name == "edit":
-            return True
-    return False
+    policy = resolve_capability_policy(profile.groups)
+    return not (enforced and policy["restricted"] and not policy["edit"])
 
 
 def _probe_hub_slots(
@@ -458,6 +448,78 @@ def _resolve_hub_machine_for_wave(
     return "" if clean == "local" else clean
 
 
+def _create_wave_automation(
+    *,
+    store: Any,
+    hub_client: Any,
+    runbook: Any,
+    epic_id: str,
+    fallback_agent: str,
+    hub_mach: str,
+    eff_repo: str,
+    eff_project: str,
+    eff_merge_into: str,
+    eff_auto_merge: bool,
+    eff_mcr: int | None,
+    bypass_permissions: bool,
+    no_worktree: bool,
+) -> dict[str, Any] | None:
+    auto_name = f"Runbook {runbook.slug}: {epic_id}"
+    if store is not None:
+        return store.create_automation(
+            name=auto_name,
+            agent=fallback_agent,
+            prompt="",
+            machine=hub_mach,
+            repo=eff_repo,
+            enabled=True,
+            target_mode="temp",
+            project=eff_project,
+            bypass_permissions=bypass_permissions,
+            no_worktree=no_worktree,
+            kind="wave",
+            epic_id=epic_id,
+            merge_into=eff_merge_into,
+            auto_merge=eff_auto_merge,
+            max_concurrent_runs=eff_mcr,
+        )
+    if hub_client is not None:
+        return hub_client.create_wave_automation(
+            auto_name,
+            epic_id=epic_id,
+            merge_into=eff_merge_into,
+            agent=fallback_agent,
+            machine=hub_mach,
+            repo=eff_repo,
+            enabled=True,
+            target_mode="temp",
+            project=eff_project,
+            bypass_permissions=bypass_permissions,
+            no_worktree=no_worktree,
+            auto_merge=eff_auto_merge,
+            max_concurrent_runs=eff_mcr,
+        )
+    return None
+
+
+def _validate_launch_dependencies(
+    *,
+    eff_mode: str,
+    no_start: bool,
+    store: Any,
+    hub_client: Any,
+    team_launcher: Callable[..., dict[str, Any]] | None,
+) -> None:
+    if no_start:
+        return
+    if eff_mode == "wave":
+        if store is None and hub_client is None:
+            raise ValueError("store or hub_client is required to launch a wave runbook")
+        return
+    if team_launcher is None and hub_client is None:
+        raise ValueError("team_launcher or hub_client is required to launch a team runbook")
+
+
 def launch_runbook(
     runbook: RunbookTemplate,
     *,
@@ -510,11 +572,14 @@ def launch_runbook(
         raise ValueError("; ".join(preview["blockers"]))
     if bd_client is None:
         raise ValueError("bd_client is required to launch a runbook")
+    eff_mode = preview["mode"]
+    _validate_launch_dependencies(
+        eff_mode=eff_mode, no_start=no_start, store=store, hub_client=hub_client, team_launcher=team_launcher
+    )
 
     eff_project = preview["project"]
     eff_repo = preview["repo"]
     eff_machine = preview["machine"]
-    eff_mode = preview["mode"]
     eff_merge_into = preview["merge_into"]
     eff_auto_merge = bool(preview["auto_merge"])
     eff_mcr = preview["slots"]["requested_max_concurrent_runs"]
@@ -601,39 +666,21 @@ def launch_runbook(
                 hc_runner=hc_runner,
                 strict_identity=strict,
             )
-            auto_name = f"Runbook {runbook.slug}: {epic_id}"
-            if store is not None:
-                automation_res = store.create_automation(
-                    name=auto_name,
-                    agent=fallback_agent,
-                    prompt="",
-                    machine=hub_mach,
-                    repo=eff_repo,
-                    enabled=True,
-                    target_mode="temp",
-                    project=eff_project,
-                    bypass_permissions=bypass_permissions,
-                    kind="wave",
-                    epic_id=epic_id,
-                    merge_into=eff_merge_into,
-                    auto_merge=eff_auto_merge,
-                    max_concurrent_runs=eff_mcr,
-                )
-            elif hub_client is not None:
-                automation_res = hub_client.create_wave_automation(
-                    auto_name,
-                    epic_id=epic_id,
-                    merge_into=eff_merge_into,
-                    agent=fallback_agent,
-                    machine=hub_mach,
-                    repo=eff_repo,
-                    enabled=True,
-                    target_mode="temp",
-                    project=eff_project,
-                    bypass_permissions=bypass_permissions,
-                    auto_merge=eff_auto_merge,
-                    max_concurrent_runs=eff_mcr,
-                )
+            automation_res = _create_wave_automation(
+                store=store,
+                hub_client=hub_client,
+                runbook=runbook,
+                epic_id=epic_id,
+                fallback_agent=fallback_agent,
+                hub_mach=hub_mach,
+                eff_repo=eff_repo,
+                eff_project=eff_project,
+                eff_merge_into=eff_merge_into,
+                eff_auto_merge=eff_auto_merge,
+                eff_mcr=eff_mcr,
+                bypass_permissions=bypass_permissions,
+                no_worktree=no_worktree,
+            )
         else:
             if team_launcher is None:
                 from herdr_team.commands.teams import launch_team
@@ -700,16 +747,12 @@ def launch_runbook(
 
 __all__ = [
     "_agent_uses_worktree",
-    "_collect_descendants",
-    "_collect_subtree_blocks",
     "_load_agent_soft",
     "_load_team_soft",
-    "_make_node_id",
     "_probe_hub_slots",
     "_probe_machines_status",
     "_resolve_hub_machine_for_wave",
     "_resolve_wave_fallback_agent",
-    "_sanitize_slug",
     "launch_runbook",
     "preview_runbook",
     "save_epic_as_runbook",

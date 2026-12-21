@@ -6,7 +6,6 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from herdr_team.core.time import _parse_iso
-from herdr_team.herdr import hc_interrupt
 from herdr_team.hub._reconciler_watchdog_helpers import (
     ReconcileTick,
     _bead_has_open_children,
@@ -14,6 +13,7 @@ from herdr_team.hub._reconciler_watchdog_helpers import (
     _capture_raw_screen_tail,
     _capture_screen_tail,
     _collapse_screen_tail,
+    _dispatch_hc_interrupt,
     _effective_loop_watchdog_count,
     _effective_working_watchdog_sec,
     _evaluate_provider_stall_state,
@@ -386,14 +386,9 @@ def _evaluate_working_watchdog(
         and new_stall_reason == "provider_error"
         and not bool(run.get("stall_auto_interrupted"))
         and bool(readable_addr)
+        and _dispatch_hc_interrupt(tick, readable_addr, error_prefix="stall_interrupt", run_id=run_id)
     ):
         try:
-            if tick.hc_interrupter is not None:
-                tick.hc_interrupter(readable_addr)
-            elif tick.hc_runner is not None:
-                hc_interrupt(readable_addr, runner=tick.hc_runner)
-            else:
-                hc_interrupt(readable_addr)
             tick.store.update_run_activity(
                 run_id,
                 last_turn=term_turn,

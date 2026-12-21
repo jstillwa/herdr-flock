@@ -884,3 +884,88 @@ def _assert_snapshot_304_does_no_file_stats(app: Any, monkeypatch: pytest.Monkey
             )
             assert r_304.status_code == 304
         assert stat_calls == []
+
+
+def test_snapshot_includes_all_queued_delivering_messages_and_held_webhooks(tmp_path: Path) -> None:
+    app = create_app(
+        db_path=tmp_path / "snap_unions.db",
+        hub_token=HUB_TOKEN,
+        hub_machine="dev-host-1",
+        start_scheduler=False,
+    )
+    store = app.state.store
+    with _asgi_client(app) as client:
+        old_queued = store.post_message(
+            from_addr="human",
+            to_addr="dev-box/t1",
+            body="old queued",
+            status="queued",
+        )
+        old_delivering = store.post_message(
+            from_addr="human",
+            to_addr="dev-box/t2",
+            body="old delivering",
+            status="queued",
+        )
+        assert store.claim_message(old_delivering["id"], owner="hub")[0] == 200
+        with store._tx() as conn:
+            conn.execute(
+                "UPDATE messages SET created_at = '2025-01-01T00:00:00+00:00' WHERE id IN (?, ?)",
+                (old_queued["id"], old_delivering["id"]),
+            )
+        for i in range(220):
+            m = store.post_message(
+                from_addr="human",
+                to_addr="dev-box/t3",
+                body=f"delivered {i}",
+                status="delivered",
+            )
+            with store._tx() as conn:
+                conn.execute(
+                    "UPDATE messages SET created_at = ? WHERE id = ?",
+                    (f"2026-06-01T{i // 60:02d}:{i % 60:02d}:00+00:00", m["id"]),
+                )
+
+        wh, _ = store.create_webhook(slug="ci-hook", name="CI Hook", agent="coder")
+        wh_id = wh["id"]
+        _, old_held, _ = store.admit_webhook_event(
+            webhook_id=wh_id,
+            webhook_slug="ci-hook",
+            webhook_name="CI Hook",
+            replay_key="rk-old-held",
+            status="held",
+            event_type="push",
+        )
+        assert old_held is not None
+        with store._tx() as conn:
+            conn.execute(
+                "UPDATE webhook_events SET received_at = '2025-01-01T00:00:00+00:00' WHERE id = ?",
+                (old_held["id"],),
+            )
+        for i in range(120):
+            _, ev, _ = store.admit_webhook_event(
+                webhook_id=wh_id,
+                webhook_slug="ci-hook",
+                webhook_name="CI Hook",
+                replay_key=f"rk-disp-{i}",
+                status="dispatched",
+                event_type="push",
+            )
+            assert ev is not None
+            with store._tx() as conn:
+                conn.execute(
+                    "UPDATE webhook_events SET received_at = ? WHERE id = ?",
+                    (f"2026-06-01T{i // 60:02d}:{i % 60:02d}:00+00:00", ev["id"]),
+                )
+
+        resp = client.get("/snapshot", headers=_auth_headers())
+        assert resp.status_code == 200
+        snap = resp.json()
+        msg_ids = {m["id"] for m in snap["messages"]}
+        assert old_queued["id"] in msg_ids
+        assert old_delivering["id"] in msg_ids
+        assert len(snap["messages"]) == 202
+
+        wh_event_ids = {e["id"] for e in snap["webhook_events"]}
+        assert old_held["id"] in wh_event_ids
+        assert len(snap["webhook_events"]) == 101

@@ -172,7 +172,15 @@ class _FakeHc:
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
             return payload
         if args[:1] == ["send"]:
-            self.sent.append((args[1], args[2] if len(args) > 2 else ""))
+            if "--" in args:
+                tail = args[args.index("--") + 1 :]
+                target = tail[0] if len(tail) > 0 else ""
+                message = tail[1] if len(tail) > 1 else ""
+            else:
+                pos = [a for a in args[1:] if not a.startswith("-")]
+                target = pos[0] if len(pos) > 0 else ""
+                message = pos[1] if len(pos) > 1 else ""
+            self.sent.append((target, message))
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
         return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
 
@@ -307,8 +315,12 @@ def test_complete_closed_bead_reopens_and_notifies_lead_on_unmerged_commits(tmp_
         assert not bd.close_calls
 
         msgs = hub.list_messages(bead_id="bd-1")
-        all_texts = [m["body"] for m in msgs] + [txt for _, txt in hc.sent]
-        assert any(expected_snippet in txt and "stage:review" in txt for txt in all_texts)
+        lead_targets = {"core:local-core-1/t1", "t1"}
+        assert all(target in lead_targets for target, _ in hc.sent), hc.sent
+        delivered = [(m["to_addr"], m["body"]) for m in msgs] + list(hc.sent)
+        assert any(
+            target in lead_targets and expected_snippet in txt and "stage:review" in txt for target, txt in delivered
+        ), delivered
     finally:
         hub.close()
         tc.__exit__(None, None, None)
@@ -866,3 +878,41 @@ def test_integration_branch_setting_respected_on_both_paths(tmp_path: Path) -> N
     finally:
         hub.close()
         tc.__exit__(None, None, None)
+
+
+def test_realistic_hc_runner_stops_option_parsing_at_double_dash() -> None:
+    """C-276: child flags after `--` in `hc run` must not overwrite outer terminal metadata."""
+    from tests._hc_fixtures import RealisticHcRunner
+
+    runner = RealisticHcRunner()
+    proc = runner(
+        [
+            "hc",
+            "run",
+            "--name",
+            "outer-worker",
+            "--cwd",
+            "/outer/work",
+            "--on",
+            "remote-a",
+            "--label",
+            "role=coder",
+            "--",
+            "pi",
+            "--name",
+            "inner-name",
+            "--on",
+            "wrong-host",
+            "--cwd",
+            "/bad/cwd",
+            "--label",
+            "role=evil",
+        ]
+    )
+    assert proc.returncode == 0
+    assert len(runner.terminals) == 1
+    term = runner.terminals[0]
+    assert term["address"] == "remote-a/t1"
+    assert term["name"] == "outer-worker"
+    assert term["cwd"] == "/outer/work"
+    assert term["labels"] == {"role": "coder"}

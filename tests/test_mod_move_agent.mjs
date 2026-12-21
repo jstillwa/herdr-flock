@@ -361,7 +361,7 @@ test("2. Right-click Move to host... opens move-agent dialog, checks defaults, w
     const ovProps = { ...env.openOverlayCalls[1].props, overlay: "ov-move-1" };
     env.props = ovProps;
     const ovView = createView("overlay", ovProps, client.state, { clientInstance: client });
-    ovView.refreshHubAfterMutation = async () => { refreshCount += 1; };
+    ovView.requestHubRefresh = () => { refreshCount += 1; };
     const ovTree1 = renderWithGuard(env, () =>
       panelsMod.renderOverlay(ovView, env.createCx(), env.theme, client.snapshot()),
     );
@@ -520,7 +520,7 @@ test("3. Move team to host... passes --team, hides force toggle when idle, probe
     assert.equal(ovProps.mode, "move-team");
     env.props = ovProps;
     const ovView = createView("overlay", ovProps, client.state, { clientInstance: client });
-    ovView.refreshHubAfterMutation = async () => {};
+    ovView.requestHubRefresh = () => {};
     const ovTree = renderWithGuard(env, () =>
       panelsMod.renderOverlay(ovView, env.createCx(), env.theme, client.snapshot()),
     );
@@ -716,7 +716,7 @@ test("5. Right-click Switch harness... opens mode=switch with locked host, prese
     const ovProps = { ...env.openOverlayCalls[1].props, overlay: "ov-switch-dialog" };
     env.props = ovProps;
     const ovView = createView("overlay", ovProps, client.state, { clientInstance: client });
-    ovView.refreshHubAfterMutation = async () => { refreshCount += 1; };
+    ovView.requestHubRefresh = () => { refreshCount += 1; };
     const ovTree = renderWithGuard(env, () =>
       panelsMod.renderOverlay(ovView, env.createCx(), env.theme, client.snapshot()),
     );
@@ -849,7 +849,7 @@ test("6. Right-click Restart & resume... on orphaned Lead opens mode=resume and 
     assert.equal(ovProps.mode, "resume");
     env.props = ovProps;
     const ovView = createView("overlay", ovProps, client.state, { clientInstance: client });
-    ovView.refreshHubAfterMutation = async () => {};
+    ovView.requestHubRefresh = () => {};
     const ovTree = renderWithGuard(env, () =>
       panelsMod.renderOverlay(ovView, env.createCx(), env.theme, client.snapshot()),
     );

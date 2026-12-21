@@ -42,7 +42,7 @@ def test_toml_js_default_config_matches_python_defaults() -> None:
 
 
 def test_single_utc_iso_definition_outside_hub() -> None:
-    from herdr_team import activity, identity, models, summaries
+    from herdr_team import _delivery_helpers, activity, delivery, identity, models, summaries
     from herdr_team.commands import complete
     from herdr_team.core import time as core_time
     from herdr_team.hub import identity_repairs as hub_identity_repairs
@@ -53,11 +53,16 @@ def test_single_utc_iso_definition_outside_hub() -> None:
     assert activity._utc_iso is core_time.utc_iso
     assert summaries._utc_iso is core_time.utc_iso
     assert complete._utc_iso is core_time.utc_iso
+    assert _delivery_helpers._format_utc_iso is core_time.utc_iso
+    assert _delivery_helpers._normalize_utc is core_time.normalize_utc
+    assert delivery._format_utc_iso is core_time.utc_iso
+    assert delivery._normalize_utc is core_time.normalize_utc
+    assert delivery._parse_iso_utc is core_time.parse_iso
 
     utc_iso_defs = []
     for path in sorted((REPO_ROOT / "src" / "herdr_team").rglob("*.py")):
         text = path.read_text(encoding="utf-8")
-        if re.search(r"^def _?utc_iso\b", text, re.MULTILINE):
+        if re.search(r"^def _?(?:format_)?utc_iso\b", text, re.MULTILINE):
             utc_iso_defs.append(path.relative_to(REPO_ROOT).as_posix())
     assert utc_iso_defs == ["src/herdr_team/core/time.py"]
 
@@ -71,8 +76,90 @@ def test_single_atomic_writer_definition() -> None:
     assert mkstemp_sites == ["src/herdr_team/core/atomic_io.py"]
 
 
+def _discover_known_modules(pkg_root: Path) -> set[str]:
+    known: set[str] = {"herdr_team"}
+    for path in pkg_root.rglob("*.py"):
+        rel_parts = path.relative_to(pkg_root).with_suffix("").parts
+        if rel_parts[-1] == "__init__":
+            rel_parts = rel_parts[:-1]
+        for end in range(1, len(rel_parts) + 1):
+            known.add(".".join(["herdr_team", *rel_parts[:end]]))
+    return known
+
+
+def _find_import_layer_violations(
+    rel: str,
+    source: str,
+    *,
+    known_modules: set[str],
+    allowed_domain_deferred: set[tuple[str, str]],
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    core_violations: list[str] = []
+    hub_violations: list[str] = []
+    cmd_violations: list[str] = []
+    domain_violations: list[str] = []
+
+    tree = ast.parse(source, filename=rel)
+    is_core = rel.startswith("core/")
+    is_hub = rel.startswith("hub/") or rel == "hub_server.py"
+    is_cmd = rel.startswith("commands/") or rel == "cli.py"
+    is_domain = not is_core and not is_hub and not is_cmd and rel not in ("__init__.py", "hub_client.py")
+
+    for node in ast.walk(tree):
+        mods: list[str] = []
+        if isinstance(node, ast.ImportFrom):
+            base_mod = ""
+            if node.level > 0:
+                parts = rel.split("/")[:-1]
+                up = node.level - 1
+                base = parts[: len(parts) - up] if up <= len(parts) else []
+                prefix = ".".join(["herdr_team", *base])
+                base_mod = f"{prefix}.{node.module}" if node.module else prefix
+            elif node.module:
+                base_mod = node.module
+            if base_mod:
+                mods.append(base_mod)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                candidate = f"{base_mod}.{alias.name}" if base_mod else alias.name
+                if candidate in known_modules:
+                    mods.append(candidate)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.append(alias.name)
+        else:
+            continue
+
+        for mod in mods:
+            if not mod.startswith("herdr_team"):
+                continue
+            loc = f"{rel}:{node.lineno} -> {mod}"
+            if is_core:
+                if mod != "herdr_team.core" and not mod.startswith("herdr_team.core."):
+                    core_violations.append(loc)
+            elif is_hub:
+                if mod == "herdr_team.commands" or mod.startswith("herdr_team.commands.") or mod == "herdr_team.cli":
+                    hub_violations.append(loc)
+            elif is_cmd:
+                if mod == "herdr_team.hub" or mod.startswith("herdr_team.hub.") or mod == "herdr_team.hub_server":
+                    cmd_violations.append(loc)
+            elif (
+                is_domain
+                and (
+                    mod in ("herdr_team.hub", "herdr_team.hub_server", "herdr_team.commands", "herdr_team.cli")
+                    or mod.startswith(("herdr_team.hub.", "herdr_team.commands."))
+                )
+                and (rel, mod) not in allowed_domain_deferred
+            ):
+                domain_violations.append(loc)
+
+    return core_violations, hub_violations, cmd_violations, domain_violations
+
+
 def test_import_direction_layering() -> None:
     pkg_root = REPO_ROOT / "src" / "herdr_team"
+    known_modules = _discover_known_modules(pkg_root)
     core_violations: list[str] = []
     hub_violations: list[str] = []
     cmd_violations: list[str] = []
@@ -85,60 +172,61 @@ def test_import_direction_layering() -> None:
 
     for path in sorted(pkg_root.rglob("*.py")):
         rel = path.relative_to(pkg_root).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-        is_core = rel.startswith("core/")
-        is_hub = rel.startswith("hub/") or rel == "hub_server.py"
-        is_cmd = rel.startswith("commands/") or rel == "cli.py"
-        is_domain = not is_core and not is_hub and not is_cmd and rel not in ("__init__.py", "hub_client.py")
-
-        for node in ast.walk(tree):
-            mods: list[str] = []
-            if isinstance(node, ast.ImportFrom):
-                if node.level > 0:
-                    parts = rel.split("/")[:-1]
-                    up = node.level - 1
-                    base = parts[: len(parts) - up] if up <= len(parts) else []
-                    prefix = ".".join(["herdr_team", *base])
-                    mods.append(f"{prefix}.{node.module}" if node.module else prefix)
-                elif node.module:
-                    mods.append(node.module)
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    mods.append(alias.name)
-            else:
-                continue
-
-            for mod in mods:
-                if not mod.startswith("herdr_team"):
-                    continue
-                loc = f"{rel}:{node.lineno} -> {mod}"
-                if is_core:
-                    if mod != "herdr_team.core" and not mod.startswith("herdr_team.core."):
-                        core_violations.append(loc)
-                elif is_hub:
-                    if (
-                        mod == "herdr_team.commands"
-                        or mod.startswith("herdr_team.commands.")
-                        or mod == "herdr_team.cli"
-                    ):
-                        hub_violations.append(loc)
-                elif is_cmd:
-                    if mod == "herdr_team.hub" or mod.startswith("herdr_team.hub.") or mod == "herdr_team.hub_server":
-                        cmd_violations.append(loc)
-                elif (
-                    is_domain
-                    and (
-                        mod in ("herdr_team.hub", "herdr_team.hub_server", "herdr_team.commands", "herdr_team.cli")
-                        or mod.startswith(("herdr_team.hub.", "herdr_team.commands."))
-                    )
-                    and (rel, mod) not in allowed_domain_deferred
-                ):
-                    domain_violations.append(loc)
+        c_v, h_v, cmd_v, d_v = _find_import_layer_violations(
+            rel,
+            path.read_text(encoding="utf-8"),
+            known_modules=known_modules,
+            allowed_domain_deferred=allowed_domain_deferred,
+        )
+        core_violations.extend(c_v)
+        hub_violations.extend(h_v)
+        cmd_violations.extend(cmd_v)
+        domain_violations.extend(d_v)
 
     assert not core_violations, "core imports non-core modules:\n" + "\n".join(core_violations)
     assert not hub_violations, "hub imports commands/cli modules:\n" + "\n".join(hub_violations)
     assert not cmd_violations, "commands import hub modules:\n" + "\n".join(cmd_violations)
     assert not domain_violations, "domain imports hub/commands modules:\n" + "\n".join(domain_violations)
+
+
+def test_import_direction_layering_catches_package_level_submodule_imports() -> None:
+    pkg_root = REPO_ROOT / "src" / "herdr_team"
+    known_modules = _discover_known_modules(pkg_root)
+
+    _, hub_v1, _, _ = _find_import_layer_violations(
+        "hub/sample.py",
+        "from herdr_team import commands\n",
+        known_modules=known_modules,
+        allowed_domain_deferred=set(),
+    )
+    assert hub_v1 == ["hub/sample.py:1 -> herdr_team.commands"]
+
+    _, hub_v2, _, _ = _find_import_layer_violations(
+        "hub/sample.py",
+        "from .. import commands as cmds\n",
+        known_modules=known_modules,
+        allowed_domain_deferred=set(),
+    )
+    assert hub_v2 == ["hub/sample.py:1 -> herdr_team.commands"]
+
+    _, _, cmd_v, _ = _find_import_layer_violations(
+        "commands/sample.py",
+        "from herdr_team import hub\n",
+        known_modules=known_modules,
+        allowed_domain_deferred=set(),
+    )
+    assert cmd_v == ["commands/sample.py:1 -> herdr_team.hub"]
+
+    _, _, _, dom_v = _find_import_layer_violations(
+        "sample_domain.py",
+        "from . import hub, commands\n",
+        known_modules=known_modules,
+        allowed_domain_deferred=set(),
+    )
+    assert dom_v == [
+        "sample_domain.py:1 -> herdr_team.hub",
+        "sample_domain.py:1 -> herdr_team.commands",
+    ]
 
 
 def test_codex_trust_snippet_reuses_config_toml_str() -> None:
@@ -554,3 +642,84 @@ def test_status_js_has_no_harness_flag_reimplementation() -> None:
         "--no-mcp",
     ):
         assert forbidden not in status_js, f"status.js should not re-implement harness flag {forbidden}"
+
+
+def _attr_chain(node: ast.AST) -> tuple[str, ...] | None:
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return tuple(parts)
+    return None
+
+
+def _scan_async_route_blocking_calls(
+    stmts: list[ast.stmt],
+    rel: str,
+    fn_name: str,
+    violations: list[str],
+) -> None:
+    forbidden_call_prefixes = {
+        ("ctx", "store"),
+        ("ctx", "bd_client"),
+        ("ctx", "hc_runner"),
+        ("ctx", "refresh_identity_bindings"),
+    }
+    forbidden_names = {"_load_hub_runbook", "_hub_team_cfg"}
+    in_memory_store_methods = {
+        ("events.py", "register_revision_listener"),
+        ("events.py", "unregister_revision_listener"),
+    }
+    filename = Path(rel).name
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        # Skip nested sync closures (passed to asyncio.to_thread); nested async defs are scanned separately.
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(node, ast.Call):
+            fn_chain = _attr_chain(node.func)
+            if fn_chain == ("asyncio", "to_thread"):
+                # Inspect evaluated argument expressions while allowing the callback reference itself.
+                if node.args and isinstance(node.args[0], ast.Call):
+                    stack.append(node.args[0])
+                stack.extend(node.args[1:])
+                stack.extend(kw.value for kw in node.keywords)
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id in forbidden_names:
+                violations.append(f"{rel}:{node.lineno} {fn_name}: direct blocking call {node.func.id}()")
+            elif fn_chain is not None and len(fn_chain) >= 2 and fn_chain[:2] in forbidden_call_prefixes:
+                if (
+                    fn_chain[:2] == ("ctx", "store")
+                    and len(fn_chain) == 3
+                    and (filename, fn_chain[2]) in in_memory_store_methods
+                ):
+                    pass
+                else:
+                    violations.append(f"{rel}:{node.lineno} {fn_name}: direct blocking call {'.'.join(fn_chain)}()")
+        elif isinstance(node, ast.Attribute):
+            chain = _attr_chain(node)
+            if chain in {("ctx", "store", "db", "lock"), ("ctx", "store", "db", "conn")}:
+                violations.append(f"{rel}:{node.lineno} {fn_name}: direct blocking access {'.'.join(chain)}")
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def test_async_hub_routes_do_not_call_blocking_helpers_directly() -> None:
+    """Guardrail for INV-HUB-14 (C-017/C-018): async def routes must offload sync I/O via asyncio.to_thread."""
+    routes_dir = REPO_ROOT / "src" / "herdr_team" / "hub" / "routes"
+    route_files = sorted(routes_dir.glob("*.py"))
+    assert route_files, "Expected hub route modules to scan"
+    violations: list[str] = []
+    for path in route_files:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AsyncFunctionDef):
+                _scan_async_route_blocking_calls(node.body, rel, node.name, violations)
+    assert not violations, (
+        "Direct blocking calls inside async def hub route handlers (use asyncio.to_thread):\n" + "\n".join(violations)
+    )

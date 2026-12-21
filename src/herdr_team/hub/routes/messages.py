@@ -18,14 +18,12 @@ from herdr_team.delivery import (
 from herdr_team.dispatch import classify_send_error
 from herdr_team.hub.context import HubContext
 from herdr_team.hub.delivery import deliver_queued_messages_once
-from herdr_team.hub.http import _parse_json_object, _parse_lease_sec
+from herdr_team.hub.http import _parse_json_object, _parse_lease_sec, resolve_request_snapshot
 from herdr_team.hub.store_messages_delivery import _MESSAGE_STATUSES
 from herdr_team.identity import (
     HUMAN_SENTINEL,
     validate_message_identity,
-    validate_snapshot_envelope,
 )
-from herdr_team.terminals import TerminalIndex
 
 
 async def _handle_retarget_messages(ctx: HubContext, request: Request) -> JSONResponse:
@@ -40,6 +38,8 @@ async def _handle_retarget_messages(ctx: HubContext, request: Request) -> JSONRe
         if not isinstance(item, str):
             raise _BadRequest("from_terminals_must_be_list_of_strings")
         clean = item.strip()
+        if clean == HUMAN_SENTINEL:
+            raise _BadRequest("cannot_retarget_human_sentinel")
         if clean:
             from_terminals.append(clean)
     if not from_terminals:
@@ -50,6 +50,9 @@ async def _handle_retarget_messages(ctx: HubContext, request: Request) -> JSONRe
     raw_to_machine = body.get("to_machine")
     if raw_to_machine is not None and not isinstance(raw_to_machine, str):
         raise _BadRequest("to_machine_must_be_string")
+    raw_to_run_id = body.get("to_run_id")
+    if raw_to_run_id is not None and not isinstance(raw_to_run_id, str):
+        raise _BadRequest("to_run_id_must_be_string")
     raw_project = body.get("project")
     if raw_project is not None and not isinstance(raw_project, str):
         raise _BadRequest("project_must_be_string")
@@ -58,9 +61,43 @@ async def _handle_retarget_messages(ctx: HubContext, request: Request) -> JSONRe
         from_terminals,
         raw_to_terminal.strip(),
         (raw_to_machine or "").strip(),
+        to_run_id=(raw_to_run_id or "").strip(),
         project=raw_project.strip() if raw_project is not None else None,
     )
     return JSONResponse(status_code=200, content=result)
+
+
+async def _handle_claim_message(ctx: HubContext, msg_id: str, request: Request) -> JSONResponse:
+    body = await _parse_json_object(request, allow_empty=True)
+    owner = str(body.get("owner") or "").strip() or "client"
+    lease_sec = _parse_lease_sec(body.get("lease_sec"))
+    require_fifo = _parse_bool(body.get("require_fifo"), "require_fifo", default=False)
+    raw_aliases = body.get("target_aliases")
+    if raw_aliases is not None and not isinstance(raw_aliases, list):
+        raise _BadRequest("target_aliases_must_be_list")
+    aliases = [str(a).strip() for a in (raw_aliases or []) if str(a).strip()]
+    raw_expected = body.get("expected_to_addrs")
+    expected_to_addrs: list[str] | None = None
+    if raw_expected is not None:
+        if not isinstance(raw_expected, list):
+            raise _BadRequest("expected_to_addrs_must_be_list")
+        expected_to_addrs = []
+        for item in raw_expected:
+            if not isinstance(item, str):
+                raise _BadRequest("expected_to_addrs_must_be_list_of_strings")
+            clean = item.strip()
+            if clean:
+                expected_to_addrs.append(clean)
+    code, payload = await asyncio.to_thread(
+        ctx.store.claim_message,
+        msg_id,
+        owner=owner,
+        lease_sec=lease_sec,
+        require_fifo=require_fifo,
+        target_aliases=aliases or None,
+        expected_to_addrs=expected_to_addrs,
+    )
+    return JSONResponse(status_code=code, content=payload)
 
 
 async def _handle_ack_message(ctx: HubContext, msg_id: str, request: Request) -> JSONResponse:
@@ -122,54 +159,29 @@ async def _handle_ack_message(ctx: HubContext, msg_id: str, request: Request) ->
             and raw_err
             and classify_send_error(raw_err) == "dead"
             and not str(payload.get("bounced_to") or "").strip()
-            and ctx.has_terminal_snapshot
         ):
-            with ctx.activity_lock:
-                cached_terms = ctx.cached_terminals_locked()
-                covered = list(ctx._terminals_by_machine.keys())
-            id_ctx = ctx.identity_context
-            if id_ctx is not None:
-                snap_for_idx: dict[str, Any] = {
-                    "observer_machine": ctx.hub_machine,
-                    "local_machine": ctx.hub_machine,
-                    "machines": [
-                        {"id": m, "machine": m, "state": "connected"} for m in covered if m != ctx.hub_machine
-                    ],
-                    "terminals": cached_terms,
-                }
-            else:
-                snap_for_idx = {
-                    "local_machine": ctx.hub_machine,
-                    "machines": [
-                        {"name": m, "state": "connected"} for m in covered if m not in (ctx.hub_machine, "local")
-                    ],
-                    "terminals": cached_terms,
-                }
-            ack_index = TerminalIndex.from_snapshot(
-                snap_for_idx,
-                hub_machine=ctx.hub_machine,
-                identity_ctx=id_ctx,
-            )
-            bounce_to, bounce_agent, eff_err = resolve_exited_bounce_plan(
-                ctx.store,
-                payload,
-                ack_index,
-                default_error=raw_err,
-            )
-            if bounce_to or eff_err != str(payload.get("last_error") or ""):
-                upd = ctx.store.update_message(
-                    msg_id,
-                    {"bounced_to": bounce_to, "last_error": eff_err},
+            ack_index = ctx.cached_terminal_index()
+            if ack_index is not None:
+                bounce_to, bounce_agent, eff_err = resolve_exited_bounce_plan(
+                    ctx.store,
+                    payload,
+                    ack_index,
+                    default_error=raw_err,
                 )
-                if upd is not None:
-                    payload = upd
-                if bounce_to:
-                    post_exited_bounce_message(
-                        ctx.store,
-                        payload,
-                        bounce_to_addr=bounce_to,
-                        bounce_to_agent=bounce_agent,
+                if bounce_to or eff_err != str(payload.get("last_error") or ""):
+                    upd = ctx.store.update_message(
+                        msg_id,
+                        {"bounced_to": bounce_to, "last_error": eff_err},
                     )
+                    if upd is not None:
+                        payload = upd
+                    if bounce_to:
+                        post_exited_bounce_message(
+                            ctx.store,
+                            payload,
+                            bounce_to_addr=bounce_to,
+                            bounce_to_agent=bounce_agent,
+                        )
         return code, payload
 
     code, payload = await asyncio.to_thread(_ack_and_maybe_bounce)
@@ -187,6 +199,7 @@ def build_router(ctx: HubContext) -> APIRouter:
         status: str | None = None,
         project: str | None = None,
         to_addr: str | None = None,
+        order: str = "desc",
     ) -> dict[str, Any]:
         return {
             "items": ctx.store.list_messages(
@@ -196,6 +209,7 @@ def build_router(ctx: HubContext) -> APIRouter:
                 status=status,
                 project=project,
                 to_addr=to_addr,
+                order=order,
             )
         }
 
@@ -219,6 +233,8 @@ def build_router(ctx: HubContext) -> APIRouter:
             status = "delivered"
         if status not in _MESSAGE_STATUSES:
             raise _BadRequest(f"invalid_message_status: {status}")
+        if status == "delivering":
+            raise _BadRequest("cannot_set_delivering_without_claim")
         if ctx.strict_identity:
             validate_message_identity(from_addr, to_addr)
         attempts = _parse_int(body.get("attempts"), "attempts", default=0, minimum=0)
@@ -246,23 +262,10 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/messages/deliver")
     async def deliver_messages_endpoint(request: Request) -> JSONResponse:
-        raw = await request.body()
-        if raw and raw.strip():
-            snapshot = await _parse_json_object(request)
-            if ctx.strict_identity:
-                validate_snapshot_envelope(snapshot)
-                id_ctx = await asyncio.to_thread(ctx.resolve_identity_context)
-            else:
-                id_ctx = ctx.identity_context
-        else:
-            snapshot = await asyncio.to_thread(ctx.hc_runner, ["ls", "--all", "--json"])
-            if not isinstance(snapshot, dict):
-                return JSONResponse(status_code=500, content={"detail": "invalid_hc_snapshot"})
-            id_ctx = (
-                await asyncio.to_thread(ctx.resolve_identity_context) if ctx.strict_identity else ctx.identity_context
-            )
-            if ctx.strict_identity and id_ctx is not None and "identity_version" not in snapshot:
-                snapshot = id_ctx.enrich_snapshot(snapshot)
+        snapshot, id_ctx, _has_body, err = await resolve_request_snapshot(ctx, request)
+        if err is not None:
+            return err
+        assert snapshot is not None
         result = await asyncio.to_thread(
             deliver_queued_messages_once,
             ctx.store,
@@ -281,23 +284,7 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/messages/{msg_id}/claim")
     async def claim_message_endpoint(msg_id: str, request: Request) -> JSONResponse:
-        body = await _parse_json_object(request, allow_empty=True)
-        owner = str(body.get("owner") or "").strip() or "client"
-        lease_sec = _parse_lease_sec(body.get("lease_sec"))
-        require_fifo = _parse_bool(body.get("require_fifo"), "require_fifo", default=False)
-        raw_aliases = body.get("target_aliases")
-        if raw_aliases is not None and not isinstance(raw_aliases, list):
-            raise _BadRequest("target_aliases_must_be_list")
-        aliases = [str(a).strip() for a in (raw_aliases or []) if str(a).strip()]
-        code, payload = await asyncio.to_thread(
-            ctx.store.claim_message,
-            msg_id,
-            owner=owner,
-            lease_sec=lease_sec,
-            require_fifo=require_fifo,
-            target_aliases=aliases or None,
-        )
-        return JSONResponse(status_code=code, content=payload)
+        return await _handle_claim_message(ctx, msg_id, request)
 
     @router.post("/messages/{msg_id}/ack")
     async def ack_message_endpoint(msg_id: str, request: Request) -> JSONResponse:
@@ -331,23 +318,10 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/messages/{msg_id}/deliver")
     async def deliver_single_message_endpoint(msg_id: str, request: Request) -> JSONResponse:
-        raw = await request.body()
-        if raw and raw.strip():
-            snapshot = await _parse_json_object(request)
-            if ctx.strict_identity:
-                validate_snapshot_envelope(snapshot)
-                id_ctx = await asyncio.to_thread(ctx.resolve_identity_context)
-            else:
-                id_ctx = ctx.identity_context
-        else:
-            snapshot = await asyncio.to_thread(ctx.hc_runner, ["ls", "--all", "--json"])
-            if not isinstance(snapshot, dict):
-                return JSONResponse(status_code=500, content={"detail": "invalid_hc_snapshot"})
-            id_ctx = (
-                await asyncio.to_thread(ctx.resolve_identity_context) if ctx.strict_identity else ctx.identity_context
-            )
-            if ctx.strict_identity and id_ctx is not None and "identity_version" not in snapshot:
-                snapshot = id_ctx.enrich_snapshot(snapshot)
+        snapshot, id_ctx, _has_body, err = await resolve_request_snapshot(ctx, request)
+        if err is not None:
+            return err
+        assert snapshot is not None
 
         status_code, payload = await asyncio.to_thread(
             deliver_one,

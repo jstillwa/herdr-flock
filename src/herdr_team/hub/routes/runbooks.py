@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from herdr_team._dispatch_cmds import build_team_launch_cmd
 from herdr_team._runbook_ops import (
     launch_runbook,
     preview_runbook,
@@ -18,7 +19,7 @@ from herdr_team.beads import BeadsError
 from herdr_team.config import TeamConfig
 from herdr_team.core.errors import _BadRequest, _clamp_limit, _parse_bool, _parse_int
 from herdr_team.hub.context import HubContext
-from herdr_team.hub.http import _parse_json_object
+from herdr_team.hub.http import _parse_json_object, save_file_then_upsert
 from herdr_team.runbooks import (
     RUNBOOK_SLUG_RE,
     builtin_runbooks_dir,
@@ -30,6 +31,26 @@ from herdr_team.runbooks import (
     runbook_to_yaml,
     save_runbook,
 )
+
+
+def _make_hub_team_launcher(ctx: HubContext) -> Any:
+    def _launch_via_cli(**kw: Any) -> dict[str, Any]:
+        cli_args = build_team_launch_cmd(
+            str(kw["slug"]),
+            bead_id=str(kw.get("bead_id") or ""),
+            machine=str(kw.get("on") or ""),
+            repo=str(kw.get("repo") or ""),
+            project=str(kw.get("project") or ""),
+            mode=str(kw.get("mode") or ""),
+            no_worktree=bool(kw.get("no_worktree", False)),
+            bypass_permissions=bool(kw.get("bypass_permissions", False)),
+        )
+        res = ctx.team_cli_runner(cli_args)
+        if not isinstance(res, dict):
+            raise RuntimeError(f"team CLI launcher returned non-dict for {cli_args!r}")
+        return res
+
+    return _launch_via_cli
 
 
 def _hub_team_cfg(ctx: HubContext) -> TeamConfig:
@@ -63,27 +84,14 @@ def _persist_runbook(ctx: HubContext, body: dict[str, Any]) -> dict[str, Any]:
         rb = runbook_from_dict(body)
     except ValueError as exc:
         raise _BadRequest(str(exc)) from exc
-    with ctx.snapshot_lock:
-        backup: tuple[Path, bytes | None] | None = None
-        if ctx.runbooks_dir is not None:
-            dest_path = Path(ctx.runbooks_dir).expanduser() / f"{rb.slug}.yaml"
-            prior_bytes = dest_path.read_bytes() if dest_path.is_file() else None
-            backup = (dest_path, prior_bytes)
-            save_runbook(rb, ctx.runbooks_dir)
-        try:
-            saved = ctx.store.upsert_runbook(dict(body))
-        except BaseException:
-            if backup is not None:
-                dest_path, prior_bytes = backup
-                try:
-                    if prior_bytes is None:
-                        dest_path.unlink(missing_ok=True)
-                    else:
-                        dest_path.write_bytes(prior_bytes)
-                except OSError:
-                    pass
-            raise
-        ctx.refresh_roster_cache_locked()
+    runbooks_dir = ctx.runbooks_dir
+    dest_path = Path(runbooks_dir).expanduser() / f"{rb.slug}.yaml" if runbooks_dir is not None else None
+    saved = save_file_then_upsert(
+        ctx,
+        dest_path,
+        lambda: save_runbook(rb, runbooks_dir) if runbooks_dir is not None else None,
+        lambda: ctx.store.upsert_runbook(dict(body)),
+    )
     payload = dict(saved)
     payload["yaml"] = runbook_to_yaml(runbook_from_dict(saved))
     return payload
@@ -112,7 +120,7 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.put("/runbooks/{slug}")
     async def update_runbook_endpoint(slug: str, request: Request) -> JSONResponse:
-        existing = _load_hub_runbook(ctx, slug)
+        existing = await asyncio.to_thread(_load_hub_runbook, ctx, slug)
         if existing is None:
             return JSONResponse(status_code=404, content={"detail": "runbook_not_found"})
         body = await _parse_json_object(request)
@@ -193,7 +201,7 @@ def build_router(ctx: HubContext) -> APIRouter:
     async def preview_runbook_endpoint(slug: str, request: Request) -> JSONResponse:
         raw = await request.body()
         body = await _parse_json_object(request) if raw and raw.strip() else {}
-        rb = _load_hub_runbook(ctx, slug)
+        rb = await asyncio.to_thread(_load_hub_runbook, ctx, slug)
         if rb is None:
             return JSONResponse(status_code=404, content={"detail": "runbook_not_found"})
 
@@ -202,7 +210,7 @@ def build_router(ctx: HubContext) -> APIRouter:
         raw_auto_merge = body.get("auto_merge")
         auto_merge = None if raw_auto_merge is None else _parse_bool(raw_auto_merge, "auto_merge")
         no_worktree = _parse_bool(body.get("no_worktree"), "no_worktree", default=False)
-        cfg = _hub_team_cfg(ctx)
+        cfg = await asyncio.to_thread(_hub_team_cfg, ctx)
         res = await asyncio.to_thread(
             preview_runbook,
             rb,
@@ -227,7 +235,7 @@ def build_router(ctx: HubContext) -> APIRouter:
     async def launch_runbook_endpoint(slug: str, request: Request) -> JSONResponse:
         raw = await request.body()
         body = await _parse_json_object(request) if raw and raw.strip() else {}
-        rb = _load_hub_runbook(ctx, slug)
+        rb = await asyncio.to_thread(_load_hub_runbook, ctx, slug)
         if rb is None:
             return JSONResponse(status_code=404, content={"detail": "runbook_not_found"})
 
@@ -243,10 +251,9 @@ def build_router(ctx: HubContext) -> APIRouter:
         if not dry_run and ctx.bd_client is None:
             return JSONResponse(status_code=503, content={"detail": "bd_client_unavailable"})
 
-        cfg = _hub_team_cfg(ctx)
-        id_ctx = ctx.refresh_identity_bindings() if ctx.strict_identity else ctx.identity_context
-
         def _run() -> dict[str, Any]:
+            cfg = _hub_team_cfg(ctx)
+            id_ctx = ctx.refresh_identity_bindings() if ctx.strict_identity else ctx.identity_context
             return launch_runbook(
                 rb,
                 cfg=cfg,
@@ -266,6 +273,7 @@ def build_router(ctx: HubContext) -> APIRouter:
                 bypass_permissions=bypass,
                 no_start=no_start,
                 dry_run=dry_run,
+                team_launcher=_make_hub_team_launcher(ctx) if ctx.team_cli_runner is not None else None,
                 identity_ctx=id_ctx,
                 team_dirs=[Path(ctx.teams_dir).expanduser()] if ctx.teams_dir is not None else None,
                 agent_dirs=[Path(ctx.agents_dir).expanduser()] if ctx.agents_dir is not None else None,

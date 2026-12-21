@@ -3,7 +3,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { checking } from "herdr";
-import { btn, isBusyKey, renderCopyBtn, renderCopyableErrorBanner, runBusyKey, toggleExpandedKey } from "../ui.js";
+import { btn, isBusyKey, renderCopyBtn, renderCopyableErrorBanner, runBusyKey, toggleExpandedKey, requestHubRefresh } from "../ui.js";
 import { formatShortTime } from "../helpers.js";
 
 function statusColor(t, status) {
@@ -36,11 +36,7 @@ function actUpkeepItemAction(view, evCx, state, proposal, { itemType, key, actio
       const verb = action === "apply" ? "Applied" : "Skipped";
       const label = itemType === "role" ? `role ${key}` : key;
       ib.askStatus = `${verb} memory upkeep for ${label}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }
@@ -60,11 +56,7 @@ function dismissUpkeepCard(view, evCx, state, proposal) {
         sleepOpts,
       );
       ib.askStatus = `Dismissed "${proposal.title || "Memory Upkeep"}"`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }

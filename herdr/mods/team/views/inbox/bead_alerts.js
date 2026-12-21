@@ -21,6 +21,7 @@ import {
   renderCopyableErrorBanner,
   runBusyKey,
   runOptimistic,
+  requestHubRefresh,
 } from "../ui.js";
 import {
   focusAgentInRoom,
@@ -98,11 +99,7 @@ export function triggerCleanStalledRun(view, evCx, r) {
         ib.confirmForceCleanRunId = "";
         ib.askStatus = `Cleaned worktree for ${r.id}`;
         bumpDataVersion();
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
       } catch (e) {
         if (forceYes) ib.confirmForceCleanRunId = "";
         bumpDataVersion();
@@ -291,11 +288,7 @@ export function triggerNeedsYouBeadAction(view, evCx, state, b, action) {
       if (typeof view.refreshBeadAfterMutation === "function") {
         await view.refreshBeadAfterMutation(b.id, sleepOpts).catch(() => null);
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
     onRollback: () => {
       busySet?.delete(busyKey);
@@ -536,11 +529,7 @@ export function triggerDismissChainEscalation(view, evCx, state, cr) {
         clearPendingOverlay(view.client, spec.entityType, spec.entityId, token);
       }
       ib.askStatus = `Dismissed chain escalation for ${cr.chain_name || cr.id}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       busySet?.delete(`chain:${cr.id}`);

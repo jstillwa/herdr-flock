@@ -269,10 +269,18 @@ def _normalize_releases(raw_body: str, repo: str) -> list[dict[str, Any]]:
         sha256sums_url = ""
         assets = item.get("assets")
         if isinstance(assets, list):
-            for asset in assets:
-                if isinstance(asset, dict) and str(asset.get("name") or "").strip() == "SHA256SUMS.txt":
-                    sha256sums_url = validate_sha256sums_url(str(asset.get("browser_download_url") or ""), repo)
-                    break
+            sums_assets = [
+                asset
+                for asset in assets
+                if isinstance(asset, dict) and str(asset.get("name") or "").strip() == "SHA256SUMS.txt"
+            ]
+            if len(sums_assets) > 1:
+                raise ValueError(f"Multiple SHA256SUMS.txt assets found for release {tag_name}")
+            if sums_assets:
+                raw_sums_url = str(sums_assets[0].get("browser_download_url") or "").strip()
+                sha256sums_url = validate_sha256sums_url(raw_sums_url, repo)
+                if not sha256sums_url:
+                    raise ValueError(f"Invalid SHA256SUMS.txt URL for release {tag_name}: {raw_sums_url!r}")
         raw_tarball = str(
             item.get("tarball_url") or f"https://github.com/{repo}/archive/refs/tags/{tag_name}.tar.gz"
         ).strip()
@@ -437,6 +445,7 @@ def fetch_github_updates(
     interval_hours: int = 6,
     http_get: HttpGetFn | None = None,
     now_ts: float | None = None,
+    persist_cache: bool = True,
 ) -> dict[str, Any]:
     """Fetch and cache GitHub releases and ``main`` commit metadata using conditional ETags."""
     clean_repo = validate_github_repo_slug(repo)
@@ -480,7 +489,8 @@ def fetch_github_updates(
     }
     if errors:
         payload["error_checked_at"] = utc_iso(now)
-    atomic_write_text(dest, json.dumps(payload, indent=2) + "\n", mode=0o600)
+    if persist_cache:
+        atomic_write_text(dest, json.dumps(payload, indent=2) + "\n", mode=0o600)
     return payload
 
 

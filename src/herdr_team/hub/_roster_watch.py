@@ -7,6 +7,7 @@ import ctypes.util
 import os
 import queue
 import select
+import struct
 import sys
 import threading
 import weakref
@@ -23,6 +24,9 @@ _IN_CREATE = 0x00000100
 _IN_DELETE = 0x00000200
 _IN_DELETE_SELF = 0x00000400
 _IN_MOVE_SELF = 0x00000800
+_IN_IGNORED = 0x00008000
+_IN_DROP_MASK = _IN_IGNORED | _IN_DELETE_SELF | _IN_MOVE_SELF
+_IN_EVENT_HEADER = struct.Struct("iIII")
 _IN_WATCH_MASK = (
     _IN_MODIFY
     | _IN_ATTRIB
@@ -122,6 +126,14 @@ def _load_win32_kernel32() -> AnyLibc | None:
 AnyLibc = object
 
 
+def _dir_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (int(st.st_dev), int(st.st_ino))
+
+
 def _cleanup_fds(state: dict[str, object]) -> None:
     kq = state.get("kq")
     state["kq"] = None
@@ -148,10 +160,14 @@ def _cleanup_fds(state: dict[str, object]) -> None:
     watches = state.get("inotify_watches")
     if isinstance(watches, dict):
         watches.clear()
+    buf = state.get("inotify_buf")
+    if isinstance(buf, bytearray):
+        buf.clear()
     k32 = state.get("k32")
     win_watches = state.get("win_watches")
     if isinstance(win_watches, dict):
-        for handle in list(win_watches.values()):
+        for entry in list(win_watches.values()):
+            handle = entry[0] if isinstance(entry, tuple) else entry
             if k32 is not None and handle is not None:
                 try:
                     k32.FindCloseChangeNotification(handle)  # type: ignore[attr-defined]
@@ -184,6 +200,7 @@ class RosterWatcher:
             "watched_fds": {},
             "ifd": None,
             "inotify_watches": {},
+            "inotify_buf": bytearray(),
             "k32": None,
             "win_watches": {},
         }
@@ -257,26 +274,53 @@ class RosterWatcher:
             return bool(events)
 
         if self._backend == "inotify":
-            ifd = self._state["ifd"]
-            assert isinstance(ifd, int)
-            changed = False
-            while True:
-                try:
-                    chunk = os.read(ifd, 4096)
-                except BlockingIOError:
-                    break
-                except OSError:
-                    self._enter_fallback()
-                    return True
-                if not chunk:
-                    break
-                changed = True
-            return changed
+            return self._poll_inotify()
 
         if self._backend == "win32":
             return self._poll_win32()
 
         return True
+
+    def _poll_inotify(self) -> bool:
+        ifd = self._state["ifd"]
+        watches = self._state["inotify_watches"]
+        buf = self._state["inotify_buf"]
+        assert isinstance(ifd, int)
+        assert isinstance(watches, dict)
+        assert isinstance(buf, bytearray)
+        changed = False
+        while True:
+            try:
+                chunk = os.read(ifd, 4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                self._enter_fallback()
+                return True
+            if not chunk:
+                break
+            changed = True
+            buf.extend(chunk)
+        dropped_wds: set[int] = set()
+        off = 0
+        hdr_size = _IN_EVENT_HEADER.size
+        while off + hdr_size <= len(buf):
+            wd, mask, _cookie, name_len = _IN_EVENT_HEADER.unpack_from(buf, off)
+            ev_end = off + hdr_size + name_len
+            if ev_end > len(buf):
+                break
+            if mask & _IN_DROP_MASK:
+                dropped_wds.add(int(wd))
+            off = ev_end
+        if off > 0:
+            del buf[:off]
+        if dropped_wds:
+            for path, entry in list(watches.items()):
+                w_id = entry[0] if isinstance(entry, tuple) else entry
+                if int(w_id) in dropped_wds:
+                    watches.pop(path, None)
+                    self._armed = False
+        return changed
 
     def _poll_win32(self) -> bool:
         k32 = self._libc
@@ -284,12 +328,18 @@ class RosterWatcher:
         assert k32 is not None
         assert isinstance(win_watches, dict)
         changed = False
-        for path, handle in list(win_watches.items()):
+        for path, entry in list(win_watches.items()):
+            handle, prev_id = entry if isinstance(entry, tuple) else (entry, None)
             rc = int(k32.WaitForSingleObject(handle, 0))  # type: ignore[attr-defined]
             if rc == _WAIT_TIMEOUT:
+                if _dir_identity(path) != prev_id:
+                    k32.FindCloseChangeNotification(handle)  # type: ignore[attr-defined]
+                    win_watches.pop(path, None)
+                    self._armed = False
+                    changed = True
                 continue
             changed = True
-            if rc != _WAIT_OBJECT_0 or not os.path.isdir(path):
+            if rc != _WAIT_OBJECT_0 or not os.path.isdir(path) or _dir_identity(path) != prev_id:
                 k32.FindCloseChangeNotification(handle)  # type: ignore[attr-defined]
                 win_watches.pop(path, None)
                 self._armed = False
@@ -340,7 +390,7 @@ class RosterWatcher:
         assert isinstance(kq, select.kqueue)
         assert isinstance(watched_fds, dict)
 
-        desired: dict[Path, tuple[int, int] | None] = {d: None for d in existing_dirs}
+        desired: dict[Path, tuple[int, int] | None] = {d: _dir_identity(d) for d in existing_dirs}
         for path, sig in file_sigs.items():
             desired[path] = (int(sig[0]), int(sig[1])) if len(sig) >= 2 else None
 
@@ -397,19 +447,22 @@ class RosterWatcher:
         assert isinstance(watches, dict)
         assert libc is not None
 
-        desired_set = set(existing_dirs)
+        desired_ids = {d: _dir_identity(d) for d in existing_dirs}
         for path in list(watches.keys()):
-            if path not in desired_set:
-                wd = watches.pop(path)
-                libc.inotify_rm_watch(ifd, wd)  # type: ignore[attr-defined]
+            entry = watches[path]
+            prev_wd, prev_id = entry if isinstance(entry, tuple) else (entry, None)
+            if path not in desired_ids or desired_ids[path] != prev_id:
+                watches.pop(path, None)
+                libc.inotify_rm_watch(ifd, prev_wd)  # type: ignore[attr-defined]
         for path in existing_dirs:
-            if path in watches:
+            dev_ino = desired_ids[path]
+            if path in watches or dev_ino is None:
                 continue
             wd = int(libc.inotify_add_watch(ifd, os.fsencode(path), _IN_WATCH_MASK))  # type: ignore[attr-defined]
             if wd < 0:
                 self._enter_fallback()
                 return
-            watches[path] = wd
+            watches[path] = (wd, dev_ino)
 
     def _sync_win32(self, existing_dirs: list[Path]) -> None:
         k32 = self._libc
@@ -417,13 +470,16 @@ class RosterWatcher:
         assert k32 is not None
         assert isinstance(win_watches, dict)
 
-        desired_set = set(existing_dirs)
+        desired_ids = {d: _dir_identity(d) for d in existing_dirs}
         for path in list(win_watches.keys()):
-            if path not in desired_set:
-                handle = win_watches.pop(path)
+            entry = win_watches[path]
+            handle, prev_id = entry if isinstance(entry, tuple) else (entry, None)
+            if path not in desired_ids or desired_ids[path] != prev_id:
+                win_watches.pop(path, None)
                 k32.FindCloseChangeNotification(handle)  # type: ignore[attr-defined]
         for path in existing_dirs:
-            if path in win_watches:
+            dev_ino = desired_ids[path]
+            if path in win_watches or dev_ino is None:
                 continue
             try:
                 handle = _run_win32_irp(
@@ -434,4 +490,4 @@ class RosterWatcher:
             if handle in (None, 0, _INVALID_HANDLE_VALUE):
                 self._enter_fallback()
                 return
-            win_watches[path] = handle
+            win_watches[path] = (handle, dev_ino)

@@ -4,7 +4,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { checking, terminals } from "herdr";
 import { clearPendingOverlay, commitOverlayInState } from "../../client_optimistic.js";
-import { btn, bumpDataVersion, hasPendingOverlay, runOptimistic } from "../ui.js";
+import { btn, bumpDataVersion, hasPendingOverlay, runOptimistic, requestHubRefresh } from "../ui.js";
 import {
   truncateText,
   getIdentityContext,
@@ -161,11 +161,7 @@ function triggerDeliverStripMessage(view, evCx, state, m, {
       if (isSameComposerTarget(view, targetKey, targetAddr)) {
         view.composerStatus = `Delivered queued message to ${targetName}`;
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       clearStripRowBusy(view, m.id, targetKey);
@@ -219,11 +215,7 @@ function triggerCancelStripMessage(view, evCx, state, m, { targetKey, targetAddr
       if (isSameComposerTarget(view, targetKey, targetAddr)) {
         view.composerStatus = "Cancelled queued message";
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       clearStripRowBusy(view, m.id, targetKey);

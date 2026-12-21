@@ -347,7 +347,21 @@ test("3. Review & Merge cockpit opens from Inbox/Detail/Drawer/Temps, shows file
   assert.match(commentsPosted[0].text, /hub\/delivery\.py:42/);
   assert.match(commentsPosted[0].text, /Check retry backoff/);
   const sendCall = cliCalls.find((c) => c[0] === "send");
-  assert.deepEqual(sendCall, ["send", "local/t-coder", "Review comment on herdr-12 (hub/delivery.py:42): Check retry backoff", "--bead", "herdr-12", "--json"]);
+  assert.deepEqual(sendCall, [
+    "send",
+    "--mode",
+    "steer",
+    "--kind",
+    "request",
+    "--from",
+    "human",
+    "--json",
+    "--bead",
+    "herdr-12",
+    "--",
+    "local/t-coder",
+    "Review comment on herdr-12 (hub/delivery.py:42): Check retry backoff",
+  ]);
 
   // Clicking file 1 switches selected file and clears line selection from file 0
   findById(treeWithComment, "ov-cockpit-file-1")._handlers.click({}, env.createCx());
@@ -413,4 +427,215 @@ test("3. Review & Merge cockpit opens from Inbox/Detail/Drawer/Temps, shows file
   findById(treeMC2Armed, "ov-cockpit-merge")._handlers.click({}, env.createCx());
   await env.flushSpawns();
   assert.equal(cliCalls.length, beforeChkCalls);
+});
+
+test("4. C-187: Cockpit keys merge queue lookup by exact linkedRun.id instead of sibling run on same bead", async () => {
+  const env = resetHerdrTestEnv();
+  const state = makeBaseState({
+    hubFeatures: ["snapshot", "handoffs", "merge_queue"],
+    beads: [{ id: "b-multi", title: "Multi-run bead", status: "in_progress" }],
+    runs: [
+      {
+        id: "r-A",
+        bead_id: "b-multi",
+        agent: "coder",
+        machine: "core:A-local",
+        repo: "/tmp/repo",
+        worktree: "/tmp/wt-A",
+        branch: "feat/r-A",
+        base_branch: "main",
+        status: "completed",
+        worktree_kept: true,
+      },
+      {
+        id: "r-B",
+        bead_id: "b-multi",
+        agent: "coder",
+        machine: "core:A-local",
+        repo: "/tmp/repo",
+        worktree: "/tmp/wt-B",
+        branch: "feat/r-B",
+        base_branch: "main",
+        status: "completed",
+        worktree_kept: true,
+      },
+    ],
+    mergeQueue: [
+      {
+        id: "mq-B",
+        bead_id: "b-multi",
+        run_id: "r-B",
+        branch: "feat/r-B",
+        status: "bounced",
+        phase: "bounced",
+        error: "conflict on r-B",
+        created_at: "2026-12-20T12:00:00Z",
+      },
+    ],
+  });
+
+  env.props = { role: "overlay", overlayKind: "review-cockpit", beadId: "b-multi", runId: "r-A", overlay: "ov-rc-mq" };
+  const ovView = createView(env, "overlay", env.props, state);
+  const enqueueCalls = [];
+  const retryCalls = [];
+  ovView.client.enqueueMergeQueue = async (body) => {
+    enqueueCalls.push(body);
+    return { id: "mq-A", branch: "feat/r-A", base_branch: "main" };
+  };
+  ovView.client.retryMergeQueue = async (id, body) => {
+    retryCalls.push({ id, body });
+    return { id, branch: "feat/r-B" };
+  };
+
+  panelsMod.mountOverlay(ovView, env.props, env.createCx(), () => null);
+  await env.flushSpawns();
+
+  // r-A has no mergeQueue item even though r-B has a newer bounced entry on the same bead.
+  const tree1 = renderWithGuard(env, () => panelsMod.renderOverlay(ovView, env.createCx(), env.theme, state));
+  const qBtn1 = findById(tree1, "ov-cockpit-queue-merge");
+  assert.equal(collectText(qBtn1).join(""), "Queue Merge");
+  assert.equal(findById(tree1, "ov-cockpit-mq-bounce"), null);
+
+  qBtn1._handlers.click({}, env.createCx());
+  await env.flushSpawns();
+  assert.deepEqual(enqueueCalls, [{ target_id: "r-A", close_on_merge: true }]);
+  assert.equal(retryCalls.length, 0);
+
+  // When r-A has its own older queued entry while r-B has a newer bounced entry, show r-A's entry.
+  state.mergeQueue.push({
+    id: "mq-A-own",
+    bead_id: "b-multi",
+    run_id: "r-A",
+    branch: "feat/r-A",
+    status: "queued",
+    phase: "queued",
+    created_at: "2026-12-20T11:00:00Z",
+  });
+  const tree2 = renderWithGuard(env, () => panelsMod.renderOverlay(ovView, env.createCx(), env.theme, state));
+  assert.equal(collectText(findById(tree2, "ov-cockpit-queue-merge")).join(""), "Queued (queued)");
+  assert.equal(findById(tree2, "ov-cockpit-mq-bounce"), null);
+
+  // Without a linked run, bead-level fallback still surfaces mqByBead[beadId].
+  const noRunState = { ...state, runs: [] };
+  ovView.overlayState.runId = "";
+  const tree3 = renderWithGuard(env, () => panelsMod.renderOverlay(ovView, env.createCx(), env.theme, noRunState));
+  assert.equal(collectText(findById(tree3, "ov-cockpit-queue-merge")).join(""), "Retry Queue");
+});
+
+test("parseUnifiedDiff tracks hunk line counts so ---/+++/rename/@@ content lines never corrupt headers (C-197)", () => {
+  const sqlDiff = [
+    "diff --git a/schema.sql b/schema.sql",
+    "index 1111111..2222222 100644",
+    "--- a/schema.sql",
+    "+++ b/schema.sql",
+    "@@ -1,3 +1,3 @@",
+    " SELECT 1;",
+    "--- old comment",
+    "+++ new_expr",
+    "rename to x",
+    "@@ -10 +10,2 @@",
+    "-old_single",
+    "+new_one",
+    "+new_two",
+    "\\ No newline at end of file",
+  ].join("\n");
+  const parsed = helpersMod.parseUnifiedDiff(sqlDiff, "");
+  assert.equal(parsed.files.length, 1);
+  const f = parsed.files[0];
+  assert.equal(f.path, "schema.sql");
+  assert.equal(f.oldPath, "schema.sql");
+  assert.equal(f.status, "M");
+  assert.equal(f.insertions, 3);
+  assert.equal(f.deletions, 2);
+  assert.equal(f.hunks.length, 2);
+  assert.deepEqual(
+    f.hunks[0].lines.map((l) => [l.kind, l.oldLine, l.newLine, l.text]),
+    [
+      ["ctx", 1, 1, "SELECT 1;"],
+      ["del", 2, null, "-- old comment"],
+      ["add", null, 2, "++ new_expr"],
+      ["ctx", 3, 3, "rename to x"],
+    ],
+  );
+  assert.deepEqual(
+    f.hunks[1].lines.map((l) => [l.kind, l.oldLine, l.newLine, l.text]),
+    [
+      ["del", 10, null, "old_single"],
+      ["add", null, 10, "new_one"],
+      ["add", null, 11, "new_two"],
+      ["meta", null, null, "\\ No newline at end of file"],
+    ],
+  );
+
+  // Content line starting with "@@ " inside an active hunk stays content instead of splitting the hunk.
+  const nestedHeaderDiff = [
+    "diff --git a/doc.md b/doc.md",
+    "--- a/doc.md",
+    "+++ b/doc.md",
+    "@@ -1,2 +1,2 @@",
+    " intro",
+    "@@ -9,9 +9,9 @@ literal",
+  ].join("\n");
+  const parsed2 = helpersMod.parseUnifiedDiff(nestedHeaderDiff, "");
+  assert.equal(parsed2.files[0].hunks.length, 1);
+  assert.equal(parsed2.files[0].hunks[0].lines.length, 2);
+  assert.equal(parsed2.files[0].hunks[0].lines[1].text, "@@ -9,9 +9,9 @@ literal");
+});
+
+test("inspectRunDiffBundle and reloadReviewCockpit surface git diff failure even when statusPorcelain is non-empty (C-198)", async () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = makeBaseIdentityCtx();
+  const { reloadReviewCockpit } = await import("../herdr/mods/team/views/overlays/review_cockpit_actions.js");
+  env.execImpl = async (_cmd, args) => {
+    if (args[0] === "status") {
+      return { code: 0, stdout: " M a.js\n", stderr: "" };
+    }
+    if (args[0] === "diff") {
+      return { code: 128, stdout: "", stderr: "fatal: bad object" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const run = { id: "r-dirty", worktree: "/tmp/wt", machine: "core:A-local", base_commit: "deadbeef" };
+  const bundle = await transportMod.inspectRunDiffBundle(run, idCtx);
+  assert.equal(bundle.ok, false);
+  assert.equal(bundle.statusPorcelain, " M a.js");
+  assert.match(bundle.error, /bad object/);
+
+  const state = makeBaseState({ runs: [run], beads: [{ id: "b-1", title: "Dirty", status: "in_progress" }] });
+  const ovView = createView(env, "overlay", { overlay: "ov-1", overlayKind: "review-cockpit", beadId: "b-1", runId: "r-dirty" }, state);
+  ovView.overlayState = { kind: "review-cockpit", beadId: "b-1", runId: "r-dirty", selectedFile: "__all__", loadSeq: 0 };
+  reloadReviewCockpit(ovView, env.createCx());
+  await env.flushSpawns();
+  assert.match(ovView.overlayState.diffError, /bad object/);
+  assert.equal(ovView.overlayState.parsedDiff?.files?.length, 1);
+  assert.equal(ovView.overlayState.parsedDiff.files[0].path, "a.js");
+  assert.equal(ovView.overlayState.parsedDiff.files[0].dirty, true);
+});
+
+test("resolveRunExecTarget agrees between diff and merge on empty run.machine (F-088)", async () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = makeBaseIdentityCtx();
+  const run = { id: "r-empty-mach", worktree: "/tmp/wt", repo: "/tmp/repo", branch: "feat/x", machine: "" };
+
+  const diffWithCtx = await transportMod.inspectRunDiff(run, idCtx);
+  const previewWithCtx = await helpersMod.previewBranchMerge(run, idCtx);
+  const mergeWithCtx = await helpersMod.mergeBranch(run, "", idCtx);
+  assert.match(diffWithCtx.error, /unresolved/i);
+  assert.equal(previewWithCtx.ok, false);
+  assert.match(previewWithCtx.error, /unresolved/i);
+  assert.equal(mergeWithCtx.ok, false);
+  assert.match(mergeWithCtx.error, /unresolved/i);
+
+  const seenOns = [];
+  env.execImpl = async (_cmd, args, opts) => {
+    seenOns.push(opts?.on);
+    if (args[0] === "rev-parse") return { code: 0, stdout: "main\n", stderr: "" };
+    if (args[0] === "rev-list") return { code: 0, stdout: "1\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const diffNoCtx = await transportMod.inspectRunDiff(run, null);
+  const previewNoCtx = await helpersMod.previewBranchMerge(run, null);
+  assert.equal(diffNoCtx.error, "");
+  assert.equal(previewNoCtx.ok, true);
+  assert.ok(seenOns.length >= 2 && seenOns.every((on) => on === null), "both diff and merge must run locally when identityCtx is absent");
 });

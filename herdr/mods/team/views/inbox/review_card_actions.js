@@ -9,7 +9,8 @@ import {
   spliceBeadIntoState,
   updateStateForBeadColumn,
 } from "../../client_optimistic.js";
-import { getBusySet, runBusyKey, runOptimistic } from "../ui.js";
+import { getBusySet, runBusyKey, runOptimistic, requestHubRefresh } from "../ui.js";
+import { buildTeamSendArgs } from "../../client_contracts.js";
 import {
   previewBranchMerge,
   mergeBranch,
@@ -79,11 +80,7 @@ export function triggerReviewMerge(view, evCx, state, b, linkedRun) {
           return;
         }
         ib.askStatus = `Merged ${merged.branch} -> ${confirmInfo.currentBranch} in ${merged.repo}. Click Approve & Close to close ${b.id}.`;
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
       } catch (e) {
         ib.confirmMergeBeadId = "";
         ib.confirmMergeInfo = null;
@@ -137,22 +134,14 @@ export function triggerReviewApprove(view, evCx, state, connectedMachines, b, li
           if (typeof view.refreshBeadAfterMutation === "function") {
             await view.refreshBeadAfterMutation(b.id, sleepOpts).catch(() => null);
           }
-          if (typeof view.refreshHubAfterMutation === "function") {
-            await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-          } else {
-            view.bumpRefresh();
-          }
+          requestHubRefresh(view);
           return;
         }
         ib.askStatus = `Closed bead ${b.id}`;
         if (typeof view.refreshBeadAfterMutation === "function") {
           await view.refreshBeadAfterMutation(b.id, sleepOpts).catch(() => null);
         }
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
       } catch (e) {
         ib.confirmApproveBeadId = "";
         throw e;
@@ -320,7 +309,11 @@ export function submitRequestChanges(view, evCx, state, b, linkedRun) {
         const target = termRoute?.ok ? termRoute.uiAddress : (!isCanonicalTerminal(linkedRun.terminal) ? linkedRun.terminal : "");
         if (target) {
           const sendRes = await view.client
-            .runTeamCli(["send", target, `Changes requested on ${b.id}: ${feedback}`, "--bead", b.id, "--json"])
+            .runTeamCli(buildTeamSendArgs({
+              to: target,
+              body: `Changes requested on ${b.id}: ${feedback}`,
+              beadId: b.id,
+            }))
             .catch(() => null);
           if (sendRes?.ok) {
             routedNotice = ` and notified ${linkedRun.agent || target}`;
@@ -344,11 +337,7 @@ export function submitRequestChanges(view, evCx, state, b, linkedRun) {
       if (typeof view.refreshBeadAfterMutation === "function") {
         await view.refreshBeadAfterMutation(b.id, sleepOpts).catch(() => null);
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
     onRollback: () => {
       busySet?.delete(key);
@@ -394,11 +383,7 @@ export function triggerReviewQueueMerge(view, evCx, b, linkedRun, mqItem) {
         await view.client.enqueueMergeQueue({ target_id: targetId, close_on_merge: true }, sleepOpts);
         ib.askStatus = `Queued ${b.id} (${linkedRun?.branch || "branch"}) in hub merge queue.`;
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }

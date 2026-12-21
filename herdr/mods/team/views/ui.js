@@ -10,6 +10,7 @@ import {
   hasPendingOverlay,
   projectOptimisticEntity,
   projectOptimisticState,
+  requestHubRefresh,
   runOptimistic,
   runOptimisticSend,
 } from "../client_optimistic.js";
@@ -20,9 +21,24 @@ export {
   hasPendingOverlay,
   projectOptimisticEntity,
   projectOptimisticState,
+  requestHubRefresh,
   runOptimistic,
   runOptimisticSend,
 };
+
+function resolveBtnColors(t, { primary, active, disabled, danger, showSpinner }) {
+  if (danger) {
+    return { borderCol: t.blocked, bgCol: `${t.blocked}22`, fgCol: t.blocked };
+  }
+  if (primary) {
+    return { borderCol: t.solid, bgCol: t.solid, fgCol: t.solid_foreground };
+  }
+  const fgCol = disabled && !showSpinner ? t.dim : t.foreground;
+  if (active) {
+    return { borderCol: t.accent, bgCol: t.selected, fgCol };
+  }
+  return { borderCol: showSpinner ? t.working : t.border, bgCol: t.raised, fgCol };
+}
 
 export function btn(t, id, label, opts = {}) {
   const {
@@ -31,15 +47,7 @@ export function btn(t, id, label, opts = {}) {
     icon = null, loading = false, rounded = 6, stopMouseDown = false,
   } = opts;
   const showSpinner = Boolean(loading || icon === "spinner");
-  const borderCol = danger
-    ? t.blocked
-    : (primary ? t.solid : (active ? t.accent : (showSpinner ? t.working : t.border)));
-  const bgCol = danger
-    ? `${t.blocked}22`
-    : (primary ? t.solid : (active ? t.selected : t.raised));
-  const fgCol = danger
-    ? t.blocked
-    : (primary ? t.solid_foreground : (disabled && !showSpinner ? t.dim : t.foreground));
+  const { borderCol, bgCol, fgCol } = resolveBtnColors(t, { primary, active, disabled, danger, showSpinner });
   const effectiveIcon = showSpinner ? "spinner" : icon;
   const base = (h !== null || effectiveIcon)
     ? h_flex()
@@ -303,8 +311,13 @@ export function createAsyncHydrator(getKey, applyFn) {
         if (res && typeof res.then === "function") {
           await res;
         }
-      } catch {
-        // Swallow hydration errors so pendingKey/notify still settle cleanly.
+      } catch (e) {
+        recordDiagEvent({
+          level: "error",
+          event: "hydrate_error",
+          target: String(key),
+          detail: String(e?.message || e || "Hydration failed"),
+        });
       } finally {
         if (mySeq === seq) {
           pendingKey = null;
@@ -325,6 +338,7 @@ function runWithLock(cx, target, opts, fn, lockOps) {
   const {
     errorKey = "error",
     statusKey = "status",
+    diagKey = "",
     isActive = null,
     onStart = null,
     onFinally = null,
@@ -354,7 +368,8 @@ function runWithLock(cx, target, opts, fn, lockOps) {
       recordDiagEvent({
         level: "error",
         event: "ui_action_error",
-        target: errorKey || "",
+        target: diagKey || errorKey || "",
+        command: diagKey || "",
         detail: errMsg,
       });
       if (errorKey && (!isActive || isActive())) {
@@ -393,7 +408,8 @@ export function runBusy(cx, target, opts, fn) {
     opts = {};
   }
   const busyKey = opts?.busyKey || "busy";
-  return runWithLock(cx, target, opts, fn, {
+  const diagKey = opts?.diagKey || busyKey;
+  return runWithLock(cx, target, { ...opts, diagKey }, fn, {
     acquire: () => {
       if (target[busyKey]) return false;
       target[busyKey] = true;
@@ -426,8 +442,9 @@ export function runBusyKey(cx, target, itemKey, opts, fn) {
   }
   if (!itemKey) return false;
   const setKey = opts?.setKey || "busyKeys";
+  const diagKey = opts?.diagKey || String(itemKey);
   let set = null;
-  return runWithLock(cx, target, opts, fn, {
+  return runWithLock(cx, target, { ...opts, diagKey }, fn, {
     acquire: () => {
       set = getBusySet(target, setKey);
       if (!set || set.has(itemKey)) return false;

@@ -1195,34 +1195,6 @@ test("16. FFI call-count & GPUI node-budget gate across all 12 views at live fle
   const shellsListView = createView("shells-list", {}, state, client);
   const shellsHeaderView = createView("shells-header", {}, state, client);
 
-  const assertFfiBudget = (label, fn) => {
-    for (const k of Object.keys(ffiCounts)) ffiCounts[k] = 0;
-    client._fleetIndexesCache = null;
-    const tree = fn();
-    for (const prop of ["terminals", "agents", "spaces", "panes", "machines", "focused"]) {
-      const n = ffiCounts[prop] || 0;
-      assert.ok(n <= 1, `${label}: expected <= 1 ${prop}() FFI call per render, got ${n}`);
-    }
-    return tree;
-  };
-
-  assertFfiBudget("renderRoomHeader", () => roomMod.renderRoomHeader(roomHeaderView, cx, env.theme, state));
-  assertFfiBudget("renderRoomComposer", () => roomMod.renderRoomComposer(roomComposerView, cx, env.theme, state));
-  assertFfiBudget("renderRoomDrawer", () => roomMod.renderRoomDrawer(roomDrawerView, cx, env.theme, state));
-  const sbFlatTree = assertFfiBudget("renderSidebar(flat)", () => sidebarMod.renderSidebar(sidebarView, cx, env.theme, state));
-  herdrApi.setShared("team.sidebarGroupBySpace", true);
-  assertFfiBudget("renderSidebar(bySpace)", () => sidebarMod.renderSidebar(sidebarView, cx, env.theme, state));
-  herdrApi.setShared("team.sidebarGroupBySpace", false);
-  assertFfiBudget("renderBoard", () => boardMod.renderBoard(panelView, cx, env.theme, state));
-  const inboxTree = assertFfiBudget("renderInbox", () => inboxMod.renderInbox(panelView, cx, env.theme, state));
-  assertFfiBudget("renderOverview", () => overviewMod.renderOverview(panelView, cx, env.theme, state));
-  assertFfiBudget("renderTemps", () => tempsMod.renderTemps(panelView, cx, env.theme, state));
-  assertFfiBudget("renderMemory", () => memoryMod.renderMemory(panelView, cx, env.theme, state));
-  assertFfiBudget("renderTimeline", () => timelineViewMod.renderTimeline(panelView, cx, env.theme, state));
-  assertFfiBudget("renderShellsList", () => shellsListMod.renderShellsList(shellsListView, cx, env.theme, state));
-  assertFfiBudget("renderShellsHeader", () => shellsHeaderMod.renderShellsHeader(shellsHeaderView, cx, env.theme, state));
-
-  // Verify Inbox Ask Me pagination caps at DEFAULT_QUEUE_LIMIT (15), expands, and resets on filter switch
   const countNodes = (el) => {
     if (!el || typeof el !== "object") return 0;
     let total = 1;
@@ -1231,8 +1203,37 @@ test("16. FFI call-count & GPUI node-budget gate across all 12 views at live fle
     }
     return total;
   };
-  assert.ok(countNodes(inboxTree) <= 850, `renderInbox GPUI node count exceeded budget: ${countNodes(inboxTree)}`);
-  assert.ok(countNodes(sbFlatTree) <= 700, `renderSidebar GPUI node count exceeded budget: ${countNodes(sbFlatTree)}`);
+  const assertViewBudget = (label, maxNodes, fn) => {
+    for (const k of Object.keys(ffiCounts)) ffiCounts[k] = 0;
+    client._fleetIndexesCache = null;
+    const tree = fn();
+    for (const prop of ["terminals", "agents", "spaces", "panes", "machines", "focused"]) {
+      const n = ffiCounts[prop] || 0;
+      assert.ok(n <= 1, `${label}: expected <= 1 ${prop}() FFI call per render, got ${n}`);
+    }
+    const nodes = countNodes(tree);
+    assert.ok(nodes > 0, `${label}: expected non-empty GPUI tree`);
+    assert.ok(nodes <= maxNodes, `${label}: GPUI node count ${nodes} exceeded budget ${maxNodes}`);
+    return tree;
+  };
+
+  assertViewBudget("renderRoomHeader", 100, () => roomMod.renderRoomHeader(roomHeaderView, cx, env.theme, state));
+  assertViewBudget("renderRoomComposer", 80, () => roomMod.renderRoomComposer(roomComposerView, cx, env.theme, state));
+  assertViewBudget("renderRoomDrawer", 100, () => roomMod.renderRoomDrawer(roomDrawerView, cx, env.theme, state));
+  const sbFlatTree = assertViewBudget("renderSidebar(flat)", 700, () => sidebarMod.renderSidebar(sidebarView, cx, env.theme, state));
+  herdrApi.setShared("team.sidebarGroupBySpace", true);
+  assertViewBudget("renderSidebar(bySpace)", 800, () => sidebarMod.renderSidebar(sidebarView, cx, env.theme, state));
+  herdrApi.setShared("team.sidebarGroupBySpace", false);
+  assertViewBudget("renderBoard", 1250, () => boardMod.renderBoard(panelView, cx, env.theme, state));
+  const inboxTree = assertViewBudget("renderInbox", 850, () => inboxMod.renderInbox(panelView, cx, env.theme, state));
+  assertViewBudget("renderOverview", 1250, () => overviewMod.renderOverview(panelView, cx, env.theme, state));
+  assertViewBudget("renderTemps", 600, () => tempsMod.renderTemps(panelView, cx, env.theme, state));
+  assertViewBudget("renderMemory", 120, () => memoryMod.renderMemory(panelView, cx, env.theme, state));
+  assertViewBudget("renderTimeline", 150, () => timelineViewMod.renderTimeline(panelView, cx, env.theme, state));
+  assertViewBudget("renderShellsList", 700, () => shellsListMod.renderShellsList(shellsListView, cx, env.theme, state));
+  assertViewBudget("renderShellsHeader", 80, () => shellsHeaderMod.renderShellsHeader(shellsHeaderView, cx, env.theme, state));
+
+  // Verify Inbox Ask Me pagination caps at DEFAULT_QUEUE_LIMIT (15), expands, and resets on filter switch
   assert.ok(findById(sbFlatTree, "team-sidebar-show-more"), "expected Sidebar pagination pager on 85-agent fleet");
   const countQueueItems = (tree) =>
     (findById(tree, "inbox-ask-scroll")?._children || []).filter((c) => c?._id?.startsWith("inbox-queue-item-")).length;

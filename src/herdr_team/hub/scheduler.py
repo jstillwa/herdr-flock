@@ -24,7 +24,7 @@ from herdr_team.herdr import (
     default_json_team_cli_runner as _default_team_cli_runner,
 )
 from herdr_team.hub.store_core import HubStore
-from herdr_team.hub.wave import run_wave_automation, wave_has_pending_work
+from herdr_team.hub.wave import WaveChildSig, run_wave_automation, wave_has_pending_work
 from herdr_team.identity import IdentityContext
 
 logger = logging.getLogger("herdr_team.hub_server")
@@ -75,11 +75,11 @@ def dispatch_webhook_event(
     if webhook.get("identity_state") == "unresolved":
         return fail_event("identity_unresolved: webhook target requires identity repair")
 
-    eff_identity_ctx = identity_resolver() if identity_resolver is not None else identity_ctx
-    if bool(webhook.get("ci_loop")) and not bool(event.get("escalated")):
-        from herdr_team.ci_loop import process_ci_webhook_event
+    try:
+        eff_identity_ctx = identity_resolver() if identity_resolver is not None else identity_ctx
+        if bool(webhook.get("ci_loop")) and not bool(event.get("escalated")):
+            from herdr_team.ci_loop import process_ci_webhook_event
 
-        try:
             return process_ci_webhook_event(
                 store,
                 webhook,
@@ -90,24 +90,19 @@ def dispatch_webhook_event(
                 identity_ctx=eff_identity_ctx,
                 bd_client=bd_client,
             )
-        except subprocess.TimeoutExpired as exc:
-            return fail_event(format_timeout_error(exc))
-        except Exception as exc:
-            return fail_event(str(exc))
 
-    target_spec = {
-        "target_mode": webhook["target_mode"],
-        "agent": webhook["agent"],
-        "team_slug": webhook["team_slug"],
-        "bead_id": str(event.get("bead_id") or ""),
-        "prompt": str(event.get("rendered_prompt") or ""),
-        "machine": webhook["machine"],
-        "repo": webhook["repo"],
-        "project": webhook["project"],
-        "bypass_permissions": webhook["bypass_permissions"],
-        "allow_unscoped": bool(webhook.get("allow_unscoped", False)),
-    }
-    try:
+        target_spec = {
+            "target_mode": webhook["target_mode"],
+            "agent": webhook["agent"],
+            "team_slug": webhook["team_slug"],
+            "bead_id": str(event.get("bead_id") or ""),
+            "prompt": str(event.get("rendered_prompt") or ""),
+            "machine": webhook["machine"],
+            "repo": webhook["repo"],
+            "project": webhook["project"],
+            "bypass_permissions": webhook["bypass_permissions"],
+            "allow_unscoped": bool(webhook.get("allow_unscoped", False)),
+        }
         res = dispatch_target_with_bead(
             store,
             target_spec,
@@ -152,7 +147,7 @@ def run_claimed_automation(
     hub_machine: str = "local",
     identity_ctx: IdentityContext | None = None,
     merge_runner: Callable[..., dict[str, Any]] | None = None,
-    wave_seen_state: dict[str, dict[str, tuple[str, str, str]]] | None = None,
+    wave_seen_state: dict[str, dict[str, WaveChildSig]] | None = None,
 ) -> dict[str, Any]:
     aid = str(automation["id"])
     ar_id = str(ar["id"])
@@ -284,7 +279,7 @@ def run_automation_now(
     identity_ctx: IdentityContext | None = None,
     trigger_source: str = "manual",
     merge_runner: Callable[..., dict[str, Any]] | None = None,
-    wave_seen_state: dict[str, dict[str, tuple[str, str, str]]] | None = None,
+    wave_seen_state: dict[str, dict[str, WaveChildSig]] | None = None,
 ) -> dict[str, Any]:
     status, payload = store.claim_automation_run(
         str(automation["id"]),
@@ -327,7 +322,7 @@ def run_due_automations(
     hub_machine: str = "local",
     identity_ctx: IdentityContext | None = None,
     merge_runner: Callable[..., dict[str, Any]] | None = None,
-    wave_seen_state: dict[str, dict[str, tuple[str, str, str]]] | None = None,
+    wave_seen_state: dict[str, dict[str, WaveChildSig]] | None = None,
 ) -> list[dict[str, Any]]:
     now_iso = _utc_iso()
     due = store.list_due_automations(now_iso)

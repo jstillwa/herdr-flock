@@ -46,12 +46,90 @@ function parseDiffGitHeaderPaths(headerLine) {
   return { oldPath: "", newPath: "" };
 }
 
+function applyDiffHeaderLine(curFile, line) {
+  if (line.startsWith("\\") && curFile.hunks.length > 0) {
+    curFile.hunks[curFile.hunks.length - 1].lines.push({
+      kind: "meta",
+      oldLine: null,
+      newLine: null,
+      lineNum: null,
+      text: line,
+      raw: line,
+    });
+    return;
+  }
+  if (line.startsWith("new file mode ")) {
+    curFile.status = "A";
+    return;
+  }
+  if (line.startsWith("deleted file mode ")) {
+    curFile.status = "D";
+    return;
+  }
+  if (line.startsWith("rename from ")) {
+    curFile.status = "R";
+    curFile.oldPath = unquoteGitPath(line.slice("rename from ".length));
+    return;
+  }
+  if (line.startsWith("rename to ")) {
+    curFile.status = "R";
+    curFile.path = unquoteGitPath(line.slice("rename to ".length));
+    return;
+  }
+  if (line.startsWith("Binary files ") && line.endsWith(" differ")) {
+    curFile.binary = true;
+    return;
+  }
+  if (line.startsWith("--- ")) {
+    const p = stripDiffPrefix(line.slice(4));
+    if (!p) curFile.status = "A";
+    else if (!curFile.oldPath) curFile.oldPath = p;
+    return;
+  }
+  if (line.startsWith("+++ ")) {
+    const p = stripDiffPrefix(line.slice(4));
+    if (!p) curFile.status = "D";
+    else curFile.path = p;
+  }
+}
+
+function appendHunkContentLine(ctx, line) {
+  if (line.startsWith("+")) {
+    const lineNum = ctx.curNew;
+    ctx.curNew += 1;
+    ctx.remNew = Math.max(0, ctx.remNew - 1);
+    ctx.curFile.insertions += 1;
+    ctx.curHunk.lines.push({ kind: "add", oldLine: null, newLine: lineNum, lineNum, text: line.slice(1), raw: line });
+  } else if (line.startsWith("-")) {
+    const lineNum = ctx.curOld;
+    ctx.curOld += 1;
+    ctx.remOld = Math.max(0, ctx.remOld - 1);
+    ctx.curFile.deletions += 1;
+    ctx.curHunk.lines.push({ kind: "del", oldLine: lineNum, newLine: null, lineNum, text: line.slice(1), raw: line });
+  } else if (line.startsWith("\\")) {
+    ctx.curHunk.lines.push({ kind: "meta", oldLine: null, newLine: null, lineNum: null, text: line, raw: line });
+  } else {
+    const oldN = ctx.curOld;
+    const newN = ctx.curNew;
+    ctx.curOld += 1;
+    ctx.curNew += 1;
+    ctx.remOld = Math.max(0, ctx.remOld - 1);
+    ctx.remNew = Math.max(0, ctx.remNew - 1);
+    ctx.curHunk.lines.push({
+      kind: "ctx",
+      oldLine: oldN,
+      newLine: newN,
+      lineNum: newN,
+      text: line.startsWith(" ") ? line.slice(1) : line,
+      raw: line,
+    });
+  }
+  if (ctx.remOld === 0 && ctx.remNew === 0) ctx.curHunk = null;
+}
+
 export function parseUnifiedDiff(rawDiff = "", statusPorcelain = "") {
   const files = [];
-  let curFile = null;
-  let curHunk = null;
-  let curOld = 0;
-  let curNew = 0;
+  const ctx = { curFile: null, curHunk: null, curOld: 0, curNew: 0, remOld: 0, remNew: 0 };
 
   const ensureFile = (path, oldPath = "") => {
     const rec = {
@@ -65,8 +143,10 @@ export function parseUnifiedDiff(rawDiff = "", statusPorcelain = "") {
       hunks: [],
     };
     files.push(rec);
-    curFile = rec;
-    curHunk = null;
+    ctx.curFile = rec;
+    ctx.curHunk = null;
+    ctx.remOld = 0;
+    ctx.remNew = 0;
     return rec;
   };
 
@@ -78,115 +158,30 @@ export function parseUnifiedDiff(rawDiff = "", statusPorcelain = "") {
       ensureFile(newPath || oldPath, oldPath);
       continue;
     }
-    if (!curFile) {
-      if (line.startsWith("--- ") || line.startsWith("@@ ")) {
-        ensureFile("diff");
-      } else {
-        continue;
+    if (!ctx.curFile) {
+      if (line.startsWith("--- ") || line.startsWith("@@ ")) ensureFile("diff");
+      else continue;
+    }
+    const inActiveHunk = Boolean(ctx.curHunk && (ctx.remOld > 0 || ctx.remNew > 0));
+    if (!inActiveHunk) {
+      if (line.startsWith("@@ ")) {
+        const hm = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/);
+        if (hm) {
+          ctx.curOld = Number(hm[1]) || 0;
+          ctx.remOld = hm[2] !== undefined ? Number(hm[2]) : 1;
+          ctx.curNew = Number(hm[3]) || 0;
+          ctx.remNew = hm[4] !== undefined ? Number(hm[4]) : 1;
+          ctx.curHunk = { header: line, oldStart: ctx.curOld, newStart: ctx.curNew, lines: [] };
+          ctx.curFile.hunks.push(ctx.curHunk);
+          if (ctx.remOld === 0 && ctx.remNew === 0) ctx.curHunk = null;
+          continue;
+        }
       }
-    }
-    if (line.startsWith("new file mode ")) {
-      curFile.status = "A";
+      if (!ctx.curHunk) applyDiffHeaderLine(ctx.curFile, line);
       continue;
     }
-    if (line.startsWith("deleted file mode ")) {
-      curFile.status = "D";
-      continue;
-    }
-    if (line.startsWith("rename from ")) {
-      curFile.status = "R";
-      curFile.oldPath = unquoteGitPath(line.slice("rename from ".length));
-      continue;
-    }
-    if (line.startsWith("rename to ")) {
-      curFile.status = "R";
-      curFile.path = unquoteGitPath(line.slice("rename to ".length));
-      continue;
-    }
-    if (line.startsWith("Binary files ") && line.endsWith(" differ")) {
-      curFile.binary = true;
-      continue;
-    }
-    if (line.startsWith("--- ")) {
-      const p = stripDiffPrefix(line.slice(4));
-      if (!p) curFile.status = "A";
-      else if (!curFile.oldPath) curFile.oldPath = p;
-      continue;
-    }
-    if (line.startsWith("+++ ")) {
-      const p = stripDiffPrefix(line.slice(4));
-      if (!p) {
-        curFile.status = "D";
-      } else {
-        curFile.path = p;
-      }
-      continue;
-    }
-    if (line.startsWith("@@ ")) {
-      const hm = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
-      if (hm) {
-        curOld = Number(hm[1]) || 0;
-        curNew = Number(hm[2]) || 0;
-        curHunk = {
-          header: line,
-          oldStart: curOld,
-          newStart: curNew,
-          lines: [],
-        };
-        curFile.hunks.push(curHunk);
-        continue;
-      }
-    }
-    if (!curHunk) continue;
     if (line === "" && i === lines.length - 1) continue;
-
-    if (line.startsWith("+")) {
-      const lineNum = curNew;
-      curNew += 1;
-      curFile.insertions += 1;
-      curHunk.lines.push({
-        kind: "add",
-        oldLine: null,
-        newLine: lineNum,
-        lineNum,
-        text: line.slice(1),
-        raw: line,
-      });
-    } else if (line.startsWith("-")) {
-      const lineNum = curOld;
-      curOld += 1;
-      curFile.deletions += 1;
-      curHunk.lines.push({
-        kind: "del",
-        oldLine: lineNum,
-        newLine: null,
-        lineNum,
-        text: line.slice(1),
-        raw: line,
-      });
-    } else if (line.startsWith("\\")) {
-      curHunk.lines.push({
-        kind: "meta",
-        oldLine: null,
-        newLine: null,
-        lineNum: null,
-        text: line,
-        raw: line,
-      });
-    } else {
-      const oldN = curOld;
-      const newN = curNew;
-      curOld += 1;
-      curNew += 1;
-      curHunk.lines.push({
-        kind: "ctx",
-        oldLine: oldN,
-        newLine: newN,
-        lineNum: newN,
-        text: line.startsWith(" ") ? line.slice(1) : line,
-        raw: line,
-      });
-    }
+    appendHunkContentLine(ctx, line);
   }
 
   const byPath = new Map(files.map((f) => [f.path, f]));

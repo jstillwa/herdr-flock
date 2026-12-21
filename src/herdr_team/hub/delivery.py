@@ -122,8 +122,8 @@ def deliver_persistent_dispatch(
     now_dt = _normalize_utc(now_ts)
     now_iso = _format_utc_iso(now_dt)
 
-    def _enqueue() -> dict[str, Any]:
-        store.post_message(
+    def _post_queued_dispatch() -> dict[str, Any]:
+        return store.post_message(
             from_addr=source_label,
             to_addr=canonical_to,
             body=prompt,
@@ -135,11 +135,16 @@ def deliver_persistent_dispatch(
             to_agent=agent,
             project=msg_project,
         )
+
+    def _result(summary: str) -> dict[str, Any]:
         return {
             "run_id": run_id,
             "terminal": canonical_to,
-            "summary": f"Queued prompt for {agent} ({canonical_to})",
+            "summary": summary,
         }
+
+    def _queued_result() -> dict[str, Any]:
+        return _result(f"Queued prompt for {agent} ({canonical_to})")
 
     def _run() -> dict[str, Any]:
         flush_pending_message_acks(store, local_machine=local_machine)
@@ -169,20 +174,10 @@ def deliver_persistent_dispatch(
             hub_machine=hub_machine,
         )
         if not (is_visible and is_ready and is_reachable and not has_pending):
-            return _enqueue()
+            _post_queued_dispatch()
+            return _queued_result()
 
-        msg = store.post_message(
-            from_addr=source_label,
-            to_addr=canonical_to,
-            body=prompt,
-            run_id=run_id,
-            kind="dispatch",
-            mode="send",
-            status="queued",
-            from_agent=source_label,
-            to_agent=agent,
-            project=msg_project,
-        )
+        msg = _post_queued_dispatch()
         claim_aliases = [x for x in (canonical_to, target_key, routed_send_addr) if x]
         if target_machine == local_machine and routed_send_addr and "/" not in routed_send_addr:
             claim_aliases.append(f"local/{routed_send_addr}")
@@ -192,14 +187,10 @@ def deliver_persistent_dispatch(
             lease_sec=lease_sec,
             require_fifo=True,
             target_aliases=claim_aliases,
-            now_iso=now_iso,
+            now_iso=None,
         )
         if claim_code != 200:
-            return {
-                "run_id": run_id,
-                "terminal": canonical_to,
-                "summary": f"Queued prompt for {agent} ({canonical_to})",
-            }
+            return _queued_result()
 
         outcome = deliver_claimed_messages(
             store,
@@ -219,18 +210,10 @@ def deliver_persistent_dispatch(
             bounce_on_dead=False,
         )
         if outcome.kind == "ok":
-            return {
-                "run_id": run_id,
-                "terminal": canonical_to,
-                "summary": f"Delivered prompt to {agent} ({canonical_to})",
-            }
+            return _result(f"Delivered prompt to {agent} ({canonical_to})")
         if outcome.kind == "dead":
             raise RuntimeError(outcome.err_msg)
-        return {
-            "run_id": run_id,
-            "terminal": canonical_to,
-            "summary": f"Queued prompt for {agent} ({canonical_to})",
-        }
+        return _queued_result()
 
     with _delivery_lock_cm(store):
         return _run()

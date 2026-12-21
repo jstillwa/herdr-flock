@@ -30,12 +30,7 @@ from herdr_team._summaries_llm import (
     within_cooldown,
 )
 from herdr_team._summary_extract import extract_terminal_batch
-from herdr_team.config import (
-    SummaryConfig,
-    TeamConfig,
-    effective_summary_model,
-    resolve_summary_api_key,
-)
+from herdr_team.config import SummaryConfig, TeamConfig, effective_summary_model, resolve_summary_api_key
 from herdr_team.core.time import parse_iso as _parse_iso
 from herdr_team.herdr import HcRunner, HerdrError, hc_exec_python_script, hc_get, hc_ls
 from herdr_team.identity import (
@@ -47,11 +42,7 @@ from herdr_team.identity import (
 )
 from herdr_team.prompt_parsers import jsonl as _jsonl_mod
 from herdr_team.prompt_parsers.jsonl import _slice_marked_source
-from herdr_team.terminals import (
-    TerminalIndex,
-    extract_status,
-    is_live_terminal,
-)
+from herdr_team.terminals import TerminalIndex, extract_status, is_live_terminal
 
 DEFAULT_SUMMARY_CACHE_PATH = "~/.cache/herdr-team/summaries.json"
 BACKGROUND_COOLDOWN_SEC = 60.0
@@ -165,8 +156,11 @@ def _run_machine_extract(
     force: bool,
     hc_runner: HcRunner,
     identity_ctx: IdentityContext | None = None,
+    target_addresses: list[str] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], str]:
-    payload = {"items": items, "max_turns": max_turns, "force": force}
+    payload: dict[str, Any] = {"items": items, "max_turns": max_turns, "force": force}
+    if target_addresses is not None:
+        payload["target_addresses"] = target_addresses
     hc_on: str | None = None if machine == "local" else machine
     if identity_ctx is not None:
         try:
@@ -355,20 +349,29 @@ def _build_extract_requests(
     enriched: list[dict[str, Any]],
     filtered: list[tuple[dict[str, Any], str]],
     *,
+    peer_terminals: list[tuple[dict[str, Any], str]] = (),
     cache: dict[str, dict[str, Any]],
     force: bool,
     llm_configured: bool,
     eff_model: str,
     max_turns: int,
-) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]], set[str]]:
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]], set[str], dict[str, list[str]]]:
     by_machine: dict[str, list[dict[str, Any]]] = {}
     meta_by_addr: dict[str, dict[str, Any]] = {}
     idle_shell_addrs: set[str] = set()
+    target_addrs_by_machine: dict[str, list[str]] = {}
+    peer_machines: set[str] = set()
     expected_mode = "llm" if llm_configured else "heuristic"
-    for term, (_, t_mach) in zip(enriched, filtered, strict=True):
+    all_entries = [(term, t_mach, True) for term, (_, t_mach) in zip(enriched, filtered, strict=True)] + [
+        (p_term, p_mach, False) for p_term, p_mach in peer_terminals
+    ]
+    for term, t_mach, is_target in all_entries:
+        if not is_target and t_mach not in by_machine:
+            continue
         addr = str(term.get("address") or "").strip()
         if not (harness := detect_harness(term)):
-            idle_shell_addrs.add(addr)
+            if is_target:
+                idle_shell_addrs.add(addr)
             continue
         bare_id = addr.split("/", 1)[1] if "/" in addr else addr
         fg = term.get("foreground") if isinstance(term.get("foreground"), dict) else {}
@@ -382,52 +385,34 @@ def _build_extract_requests(
         status_str, _, report_msg = extract_status(term)
         status_obj = term.get("status") if isinstance(term.get("status"), dict) else {}
         status_msg = str(status_obj.get("msg") or report_msg or "").strip()
-        name, where = _term_display(term, bare_id, t_mach)
-        cached_entry = cache.get(addr)
-        cached_sig = ""
-        cached_sid = ""
-        if not force and cached_entry:
-            stale_mode = cached_entry.get("mode") != expected_mode
-            stale_model = llm_configured and cached_entry.get("model") != eff_model
-            stale_turns = cached_entry.get("max_turns") != max_turns
-            stale_identity = (
-                cached_entry.get("harness") != harness
-                or cached_entry.get("cwd") != cwd_primary
-                or (bool(cached_entry.get("fg_pid")) and bool(fg_pid) and cached_entry.get("fg_pid") != fg_pid)
-                or (bool(cached_entry.get("pid")) and bool(pid) and cached_entry.get("pid") != pid)
+        cached_sig = cached_sid = ""
+        if is_target and not force and (ce := cache.get(addr)):
+            stale = (
+                ce.get("mode") != expected_mode
+                or (llm_configured and ce.get("model") != eff_model)
+                or ce.get("max_turns") != max_turns
+                or ce.get("harness") != harness
+                or ce.get("cwd") != cwd_primary
+                or (bool(ce.get("fg_pid")) and bool(fg_pid) and ce.get("fg_pid") != fg_pid)
+                or (bool(ce.get("pid")) and bool(pid) and ce.get("pid") != pid)
             )
-            if not (stale_mode or stale_model or stale_turns or stale_identity):
-                cached_sig = str(cached_entry.get("sig") or "")
-                cached_sid = str(cached_entry.get("session_id") or "")
-        by_machine.setdefault(t_mach, []).append(
-            {
-                "address": addr,
-                "bare_id": bare_id,
-                "harness": harness,
-                "pid": pid,
-                "fg_pid": fg_pid,
-                "fg_argv": fg_argv,
-                "cwd": cwd_primary,
-                "cwds": cwds,
-                "status": status_str,
-                "status_msg": status_msg,
-                "cached_sig": cached_sig,
-                "cached_session_id": cached_sid,
-            }
-        )
-        meta_by_addr[addr] = {
-            "address": addr,
-            "name": name,
-            "where": where,
-            "machine": t_mach,
-            "harness": harness,
-            "status": status_str,
-            "status_msg": status_msg,
-            "cwd": cwd_primary,
-            "pid": pid,
-            "fg_pid": fg_pid,
-        }
-    return by_machine, meta_by_addr, idle_shell_addrs
+            if not stale:
+                cached_sig, cached_sid = str(ce.get("sig") or ""), str(ce.get("session_id") or "")
+        peer_dict: dict[str, Any] = {"address": addr, "bare_id": bare_id, "harness": harness, "pid": pid}
+        peer_dict.update(fg_pid=fg_pid, fg_argv=fg_argv, cwd=cwd_primary, cwds=cwds, status=status_str)
+        peer_dict.update(status_msg=status_msg, cached_sig=cached_sig, cached_session_id=cached_sid)
+        by_machine.setdefault(t_mach, []).append(peer_dict)
+        if is_target:
+            name, where = _term_display(term, bare_id, t_mach)
+            target_addrs_by_machine.setdefault(t_mach, []).append(addr)
+            m_dict: dict[str, Any] = {"address": addr, "name": name, "where": where, "machine": t_mach}
+            m_dict.update(harness=harness, status=status_str, status_msg=status_msg, cwd=cwd_primary)
+            m_dict.update(pid=pid, fg_pid=fg_pid)
+            meta_by_addr[addr] = m_dict
+        else:
+            peer_machines.add(t_mach)
+    scoped_targets = {m: target_addrs_by_machine[m] for m in peer_machines if m in target_addrs_by_machine}
+    return by_machine, meta_by_addr, idle_shell_addrs, scoped_targets
 
 
 def _cached_ownership_matches(cached_entry: dict[str, Any], meta: dict[str, Any]) -> bool:
@@ -479,6 +464,7 @@ def _build_journal_ctx(
         }
     jctx["journal_epoch"] = max(int(cached_entry.get("journal_epoch") or 0), start_epoch)
     jctx["journal_cleared_at"] = str(cached_entry.get("journal_cleared_at") or "")
+    jctx["ownership_reset"] = ownership_reset
     return jctx, ownership_reset
 
 
@@ -486,6 +472,7 @@ def _collect_extracted_items(
     by_machine: dict[str, list[dict[str, Any]]],
     meta_by_addr: dict[str, dict[str, Any]],
     *,
+    scoped_targets: dict[str, list[str]] | None = None,
     cache: dict[str, dict[str, Any]],
     start_epochs: dict[str, int],
     summary_cfg: SummaryConfig,
@@ -510,6 +497,7 @@ def _collect_extracted_items(
                     force=force,
                     hc_runner=eff_hc,
                     identity_ctx=id_ctx,
+                    target_addresses=(scoped_targets or {}).get(m),
                 )
                 for m, items in by_machine.items()
             }
@@ -533,18 +521,16 @@ def _collect_extracted_items(
             else:
                 failed_uncached.add(addr)
                 empty_jctx, _ = _build_journal_ctx({}, meta, sid="", s_verified=False, start_epoch=start_ep)
+                err_kw = {"sig": "", "sid": "", "s_verified": False, "max_turns": summary_cfg.max_turns}
                 items_out[addr] = make_heuristic_item(
                     meta,
-                    sig="",
-                    sid="",
-                    s_verified=False,
                     task="(unavailable)",
                     done="Remote extraction failed",
                     now="Host unreachable",
-                    max_turns=summary_cfg.max_turns,
                     jctx=empty_jctx,
                     now_iso=now_iso,
                     error=m_err,
+                    **err_kw,
                 )
             continue
         ext = extracted_by_addr.get(addr) or {}
@@ -567,39 +553,33 @@ def _collect_extracted_items(
         )
         bg_disabled = background and not summary_cfg.background_journal
         bg_unverified = background and not s_verified
-        if llm_configured and transcript.strip() and not bg_disabled and not bg_unverified:
-            if (
-                background
-                and not force
-                and not ownership_reset
-                and addr in cache
-                and within_cooldown(cached_entry, now_ts, BACKGROUND_COOLDOWN_SEC)
-            ):
-                items_out[addr], st_changed = cached_entry_with_status(
-                    cached_entry, meta, journal=jctx["journal"], journal_updated_at=jctx["journal_updated_at"]
-                )
-                if st_changed:
-                    status_updated_addrs.add(addr)
-            else:
-                need_llm.append((addr, transcript, heuristic, sid, s_verified))
-        elif bg_disabled and addr in cache and not ownership_reset:
+        can_llm = llm_configured and bool(transcript.strip()) and not bg_disabled and not bg_unverified
+        in_cooldown = (
+            can_llm
+            and background
+            and not force
+            and not ownership_reset
+            and addr in cache
+            and within_cooldown(cached_entry, now_ts, BACKGROUND_COOLDOWN_SEC)
+        )
+        if can_llm and not in_cooldown:
+            need_llm.append((addr, transcript, heuristic, sid, s_verified))
+        elif in_cooldown or (bg_disabled and addr in cache and not ownership_reset):
             items_out[addr], st_changed = cached_entry_with_status(
                 cached_entry, meta, journal=jctx["journal"], journal_updated_at=jctx["journal_updated_at"]
             )
             if st_changed:
                 status_updated_addrs.add(addr)
         else:
+            hk = {"sig": sig, "sid": sid, "s_verified": s_verified, "max_turns": summary_cfg.max_turns}
             items_out[addr] = make_heuristic_item(
                 meta,
-                sig=sig,
-                sid=sid,
-                s_verified=s_verified,
                 task=heuristic.get("task", ""),
                 done=heuristic.get("done", ""),
                 now=heuristic.get("now", ""),
-                max_turns=summary_cfg.max_turns,
                 jctx=jctx,
                 now_iso=now_iso,
+                **hk,
             )
     return (
         extracted_by_addr,
@@ -620,7 +600,7 @@ def _discover_filtered_terminals(
     machine: str | None,
     local_only: bool,
     terminal: str | None,
-) -> tuple[IdentityContext, set[str], list[tuple[dict[str, Any], str]], list[dict[str, Any]]]:
+) -> tuple[Any, ...]:
     id_ctx = identity_ctx or discover_identity_context(hc_runner=eff_hc)
     try:
         snap = id_ctx.enrich_snapshot(hc_ls(all_terminals=True, runner=eff_hc))
@@ -634,15 +614,34 @@ def _discover_filtered_terminals(
     ]
     live_addrs = {str(t["address"]).strip() for t in all_live}
     filtered = _filter_live_terminals(
-        all_live,
-        index=index,
-        id_ctx=id_ctx,
-        machine=machine,
-        local_only=local_only,
-        terminal=terminal,
+        all_live, index=index, id_ctx=id_ctx, machine=machine, local_only=local_only, terminal=terminal
     )
     enriched = _enrich_live_terminals([t for t, _ in filtered], eff_hc, identity_ctx=id_ctx)
-    return id_ctx, live_addrs, filtered, enriched
+    target_addrs = {str(t.get("address") or "").strip() for t, _ in filtered}
+    cwd_machines = {
+        t_mach
+        for term, (_, t_mach) in zip(enriched, filtered, strict=True)
+        if detect_harness(term) in ("pi", "claude", "codex", "opencode")
+        and (
+            str((term.get("foreground") if isinstance(term.get("foreground"), dict) else {}).get("cwd") or "").strip()
+            or str(term.get("cwd") or "").strip()
+        )
+    }
+    peer_raw = (
+        [
+            t
+            for t in all_live
+            if str(t.get("machine") or id_ctx.own_machine) in cwd_machines
+            and str(t["address"]).strip() not in target_addrs
+        ]
+        if cwd_machines
+        else []
+    )
+    peers = [
+        (t, str(t.get("machine") or id_ctx.own_machine))
+        for t in _enrich_live_terminals(peer_raw, eff_hc, identity_ctx=id_ctx)
+    ]
+    return id_ctx, live_addrs, filtered, enriched, peers
 
 
 def summarize_fleet(
@@ -670,8 +669,9 @@ def summarize_fleet(
     llm_configured = (not no_llm) and summary_cfg.enabled and bool(summary_cfg.api_url.strip()) and bool(api_key)
     bg_enabled = bool(summary_cfg.background_journal and llm_configured)
     cache, cache_meta = _load_summary_cache_and_meta(cache_path)
-    raw_epochs = cache_meta.get("journal_epochs")
-    start_epochs = raw_epochs if isinstance(raw_epochs, dict) else {}
+    if not (isinstance(raw_eps := cache_meta.get("journal_epochs"), dict)):
+        raw_eps = {}
+    start_epochs = raw_eps
 
     if clear_journal:
         return clear_terminal_journal(
@@ -706,17 +706,13 @@ def summarize_fleet(
             default_cache_path=DEFAULT_SUMMARY_CACHE_PATH,
         )
 
-    id_ctx, live_addrs, filtered, enriched = _discover_filtered_terminals(
-        eff_hc,
-        summary_cfg,
-        identity_ctx,
-        machine=machine,
-        local_only=local_only,
-        terminal=terminal,
+    id_ctx, live_addrs, filtered, enriched, peers = _discover_filtered_terminals(
+        eff_hc, summary_cfg, identity_ctx, machine=machine, local_only=local_only, terminal=terminal
     )
-    by_machine, meta_by_addr, idle_shell_addrs = _build_extract_requests(
+    by_machine, meta_by_addr, idle_shell_addrs, scoped_targets = _build_extract_requests(
         enriched,
         filtered,
+        peer_terminals=peers,
         cache=cache,
         force=force,
         llm_configured=llm_configured,
@@ -736,6 +732,7 @@ def summarize_fleet(
     ) = _collect_extracted_items(
         by_machine,
         meta_by_addr,
+        scoped_targets=scoped_targets,
         cache=cache,
         start_epochs=start_epochs,
         summary_cfg=summary_cfg,

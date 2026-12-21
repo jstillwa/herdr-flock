@@ -27,10 +27,6 @@ from herdr_team._worktree_probe import (
     probe_worktree_status,
 )
 from herdr_team._worktree_removal import (
-    _auto_commit_worktree,  # noqa: F401
-    _inspect_residual_dirty_paths,  # noqa: F401
-    _missing_worktree_teardown,  # noqa: F401
-    _parse_porcelain_path,  # noqa: F401
     inspect_branch_status,
     is_branch_merged,
     remove_worktree,

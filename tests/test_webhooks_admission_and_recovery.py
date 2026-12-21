@@ -559,30 +559,36 @@ def test_startup_recovers_orphaned_approved_and_dispatching_webhook_events(
             require_approval=False,
         )
 
-        ev_approved = store1.create_webhook_event(
+        _, ev_approved, _ = store1.admit_webhook_event(
             webhook_id=wh_pers["id"],
             webhook_slug=wh_pers["slug"],
             webhook_name=wh_pers["name"],
+            replay_key="rk-orphan-approved",
             status="approved",
             event_type="push",
             rendered_prompt="Recover orphaned approved event",
         )
-        ev_dispatching = store1.create_webhook_event(
+        assert ev_approved is not None
+        _, ev_dispatching, _ = store1.admit_webhook_event(
             webhook_id=wh_temp["id"],
             webhook_slug=wh_temp["slug"],
             webhook_name=wh_temp["name"],
+            replay_key="rk-orphan-dispatching",
             status="dispatching",
             event_type="release",
             rendered_prompt="Crashed mid-dispatch",
         )
-        ev_held = store1.create_webhook_event(
+        assert ev_dispatching is not None
+        _, ev_held, _ = store1.admit_webhook_event(
             webhook_id=wh_pers["id"],
             webhook_slug=wh_pers["slug"],
             webhook_name=wh_pers["name"],
+            replay_key="rk-orphan-held",
             status="held",
             event_type="ping",
             rendered_prompt="Still awaiting operator approval",
         )
+        assert ev_held is not None
     finally:
         first_app.state.store.close()
 

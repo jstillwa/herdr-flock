@@ -22,6 +22,7 @@ from herdr_team.commands._common import (
     open_bd_client,
     open_hub_client,
 )
+from herdr_team.core.identifiers import validate_bead_id
 
 
 def _build_inline_profile(args: argparse.Namespace) -> AgentProfile | None:
@@ -96,11 +97,21 @@ def _build_inline_profile(args: argparse.Namespace) -> AgentProfile | None:
 
 def _cmd_spawn(args: argparse.Namespace, ctx: CliContext, *, spawn_fn: Callable[..., dict[str, Any]]) -> int:
     as_json = bool(getattr(args, "json", False))
+    bead_id = args.bead_id
+    if bead_id is not None and bead_id != "":
+        try:
+            bead_id = validate_bead_id(bead_id)
+        except ValueError as exc:
+            raise CliError(
+                str(exc),
+                payload={"error": "invalid_bead_id", "detail": str(exc)},
+                exit_code=2,
+            ) from exc
     with open_hub_client(ctx.cfg, ctx.hub_client) as eff_hub, open_bd_client(ctx.cfg, ctx.bd_client) as eff_bd:
         inline_profile = _build_inline_profile(args)
         res = spawn_fn(
             agent=args.agent,
-            bead_id=args.bead_id,
+            bead_id=bead_id,
             cfg=ctx.cfg,
             hub_client=eff_hub,
             bd_client=eff_bd,

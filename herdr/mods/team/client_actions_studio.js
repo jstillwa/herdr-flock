@@ -1,11 +1,71 @@
 // Agent profile, team preset, state, memory, fleet summary, model, and launch-watch methods for TeamClient.
 
-import { checking } from "herdr";
+import { checking, readTextFile } from "herdr";
+import { AGENT_SLUG_RE } from "./constants.js";
 import { expandHome } from "./toml.js";
 import { requireHubFeature } from "./client_transport.js";
+import { hubDurableRequest } from "./client_contracts.js";
 import { isCanonicalMachine, routeForCanonicalMachine } from "./views/helpers/queue.js";
 
-const SAFE_SLUG_RE = /^[a-z0-9-]{1,32}$/;
+const SYNC_MANIFEST_NAME = ".herdr-sync.json";
+
+async function recordMirrorInSyncManifest(client, dir, filename) {
+  if (checking()) return;
+  const manifestPath = `${dir}/${SYNC_MANIFEST_NAME}`;
+  const raw = await readTextFile(manifestPath).catch(() => null);
+  let managed = [];
+  if (raw !== null && raw !== undefined && String(raw).trim() !== "") {
+    let parsed;
+    try {
+      parsed = JSON.parse(String(raw));
+    } catch (e) {
+      throw new Error(`Invalid sync manifest at ${manifestPath}: ${e?.message || e}`);
+    }
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      (parsed.managed !== undefined && (!Array.isArray(parsed.managed) || !parsed.managed.every((entry) => typeof entry === "string")))
+    ) {
+      throw new Error(`Invalid sync manifest structure at ${manifestPath}`);
+    }
+    managed = parsed.managed || [];
+  }
+  if (managed.includes(filename)) return;
+  const updated = Array.from(new Set([...managed, filename])).sort();
+  await client.writeLocalMirrorFile(manifestPath, `${JSON.stringify({ version: 1, managed: updated }, null, 2)}\n`);
+}
+
+async function _upsertAndMirror(
+  client,
+  { listKey, entity, fallbackSlug, label, dirConfigKey, defaultDir, ext, content = null },
+) {
+  const targetSlug = String(entity?.slug || fallbackSlug || "").trim();
+  if (!AGENT_SLUG_RE.test(targetSlug)) {
+    throw new Error(`Invalid ${label} slug '${targetSlug}'`);
+  }
+  const nextEntity = entity && typeof entity === "object"
+    ? { ...entity, slug: targetSlug }
+    : { slug: targetSlug };
+  const list = Array.isArray(client.state[listKey]) ? [...client.state[listKey]] : [];
+  const idx = list.findIndex((item) => item?.slug === targetSlug);
+  if (idx >= 0) list[idx] = nextEntity;
+  else list.push(nextEntity);
+  client.state[listKey] = list;
+  client.localMutationSeq += 1;
+
+  if (typeof content === "string") {
+    const dir = expandHome(client.config?.[dirConfigKey] || defaultDir).replace(/\/+$/, "");
+    const filename = `${targetSlug}.${ext}`;
+    try {
+      await client.writeLocalMirrorFile(`${dir}/${filename}`, content);
+      await recordMirrorInSyncManifest(client, dir, filename);
+    } catch (mirrorErr) {
+      nextEntity._mirrorWarning = String(mirrorErr?.message || mirrorErr);
+    }
+  }
+  return nextEntity;
+}
 
 export const teamClientStudioActions = {
   async convertAgentProfile({ mode, data, markdown } = {}, opts = {}) {
@@ -18,43 +78,30 @@ export const teamClientStudioActions = {
 
   async saveAgentProfile(slug, { markdown = undefined, data = undefined } = {}, opts = {}) {
     const cleanInputSlug = String(slug || "").trim();
-    if (!SAFE_SLUG_RE.test(cleanInputSlug)) {
+    if (!AGENT_SLUG_RE.test(cleanInputSlug)) {
       throw new Error(`Invalid agent slug '${cleanInputSlug}'`);
     }
     const body = markdown !== undefined && markdown !== null ? { markdown } : (data || {});
     const res = await this.hubRequest("PUT", `/agents/${encodeURIComponent(cleanInputSlug)}`, { body, opts });
     const agent = res?.agent || res;
-    const targetSlug = String(agent?.slug || cleanInputSlug).trim();
-    if (!SAFE_SLUG_RE.test(targetSlug)) {
-      throw new Error(`Invalid agent slug '${targetSlug}'`);
-    }
-    const nextAgent = agent && typeof agent === "object"
-      ? { ...agent, slug: targetSlug }
-      : { slug: targetSlug };
-    const list = Array.isArray(this.state.agentProfiles) ? [...this.state.agentProfiles] : [];
-    const idx = list.findIndex((p) => p?.slug === targetSlug);
-    if (idx >= 0) list[idx] = nextAgent;
-    else list.push(nextAgent);
-    this.state.agentProfiles = list;
-    this.localMutationSeq += 1;
-
-    const canonicalMd = typeof nextAgent?.markdown === "string"
-      ? nextAgent.markdown
+    const canonicalMd = typeof agent?.markdown === "string"
+      ? agent.markdown
       : (typeof markdown === "string" ? markdown : null);
-    if (canonicalMd !== null) {
-      const dir = expandHome(this.config?.agents_dir || "~/.config/herdr-team/agents").replace(/\/+$/, "");
-      try {
-        await this.writeLocalMirrorFile(`${dir}/${targetSlug}.md`, canonicalMd);
-      } catch (mirrorErr) {
-        nextAgent._mirrorWarning = String(mirrorErr?.message || mirrorErr);
-      }
-    }
-    return nextAgent;
+    return _upsertAndMirror(this, {
+      listKey: "agentProfiles",
+      entity: agent,
+      fallbackSlug: cleanInputSlug,
+      label: "agent",
+      dirConfigKey: "agents_dir",
+      defaultDir: "~/.config/herdr-team/agents",
+      ext: "md",
+      content: canonicalMd,
+    });
   },
 
   async deleteAgentProfile(slug, opts = {}) {
     const cleanSlug = String(slug || "").trim();
-    if (!SAFE_SLUG_RE.test(cleanSlug)) {
+    if (!AGENT_SLUG_RE.test(cleanSlug)) {
       throw new Error(`Invalid agent slug '${cleanSlug}'`);
     }
     const res = await this.hubRequest("DELETE", `/agents/${encodeURIComponent(cleanSlug)}`, { opts });
@@ -93,37 +140,26 @@ export const teamClientStudioActions = {
 
   async saveTeamPreset(payload, opts = {}) {
     const cleanInputSlug = String(payload?.slug || "").trim();
-    if (!SAFE_SLUG_RE.test(cleanInputSlug)) {
+    if (!AGENT_SLUG_RE.test(cleanInputSlug)) {
       throw new Error(`Invalid team slug '${cleanInputSlug}'`);
     }
     const res = await this.hubRequest("POST", "/teams", { body: payload, opts });
-    const targetSlug = String(res?.slug || cleanInputSlug).trim();
-    if (!SAFE_SLUG_RE.test(targetSlug)) {
-      throw new Error(`Invalid team slug '${targetSlug}'`);
-    }
-    const nextTeam = res && typeof res === "object" ? { ...res, slug: targetSlug } : { slug: targetSlug };
-    const list = Array.isArray(this.state.teams) ? [...this.state.teams] : [];
-    const idx = list.findIndex((t) => t?.slug === targetSlug);
-    if (idx >= 0) list[idx] = nextTeam;
-    else list.push(nextTeam);
-    this.state.teams = list;
-    this.localMutationSeq += 1;
-
-    const canonicalYaml = typeof nextTeam?.yaml === "string" ? nextTeam.yaml : null;
-    if (canonicalYaml !== null) {
-      const dir = expandHome(this.config?.teams_dir || "~/.config/herdr-team/teams").replace(/\/+$/, "");
-      try {
-        await this.writeLocalMirrorFile(`${dir}/${targetSlug}.yaml`, canonicalYaml);
-      } catch (mirrorErr) {
-        nextTeam._mirrorWarning = String(mirrorErr?.message || mirrorErr);
-      }
-    }
-    return nextTeam;
+    const canonicalYaml = typeof res?.yaml === "string" ? res.yaml : null;
+    return _upsertAndMirror(this, {
+      listKey: "teams",
+      entity: res,
+      fallbackSlug: cleanInputSlug,
+      label: "team",
+      dirConfigKey: "teams_dir",
+      defaultDir: "~/.config/herdr-team/teams",
+      ext: "yaml",
+      content: canonicalYaml,
+    });
   },
 
   async deleteTeamPreset(slug, opts = {}) {
     const cleanSlug = String(slug || "").trim();
-    if (!SAFE_SLUG_RE.test(cleanSlug)) {
+    if (!AGENT_SLUG_RE.test(cleanSlug)) {
       throw new Error(`Invalid team slug '${cleanSlug}'`);
     }
     const res = await this.hubRequest("DELETE", `/teams/${encodeURIComponent(cleanSlug)}`, { opts });
@@ -139,16 +175,14 @@ export const teamClientStudioActions = {
   },
 
   async previewRunbook(slug, payload = {}, opts = {}) {
-    return this.hubRequest("POST", `/runbooks/${encodeURIComponent(slug)}/preview`, {
-      body: payload || {},
+    return hubDurableRequest(this, "POST", `/runbooks/${encodeURIComponent(slug)}/preview`, payload || {}, {
       feature: "runbooks",
       opts,
     });
   },
 
   async launchRunbook(slug, payload = {}, opts = {}) {
-    return this.hubRequest("POST", `/runbooks/${encodeURIComponent(slug)}/launch`, {
-      body: payload || {},
+    return hubDurableRequest(this, "POST", `/runbooks/${encodeURIComponent(slug)}/launch`, payload || {}, {
       feature: "runbooks",
       opts,
     });
@@ -175,33 +209,27 @@ export const teamClientStudioActions = {
   async saveRunbook(payload = {}, opts = {}) {
     requireHubFeature(this.state, "runbooks");
     const cleanInputSlug = String(payload?.slug || "").trim();
-    if (!SAFE_SLUG_RE.test(cleanInputSlug)) {
+    if (!AGENT_SLUG_RE.test(cleanInputSlug)) {
       throw new Error(`Invalid runbook slug '${cleanInputSlug}'`);
     }
     const res = await this.hubRequest("POST", "/runbooks", { body: payload, feature: "runbooks", opts });
-    const targetSlug = String(res?.slug || cleanInputSlug).trim();
-    const nextRb = res && typeof res === "object" ? { ...res, slug: targetSlug } : { slug: targetSlug };
-    const list = Array.isArray(this.state.runbooks) ? [...this.state.runbooks] : [];
-    const idx = list.findIndex((r) => r?.slug === targetSlug);
-    if (idx >= 0) list[idx] = nextRb;
-    else list.push(nextRb);
-    this.state.runbooks = list;
-    this.localMutationSeq += 1;
-    if (typeof nextRb.yaml === "string") {
-      const dir = expandHome(this.config?.runbooks_dir || "~/.config/herdr-team/runbooks").replace(/\/+$/, "");
-      try {
-        await this.writeLocalMirrorFile(`${dir}/${targetSlug}.yaml`, nextRb.yaml);
-      } catch (mirrorErr) {
-        nextRb._mirrorWarning = String(mirrorErr?.message || mirrorErr);
-      }
-    }
-    return nextRb;
+    const canonicalYaml = typeof res?.yaml === "string" ? res.yaml : null;
+    return _upsertAndMirror(this, {
+      listKey: "runbooks",
+      entity: res,
+      fallbackSlug: cleanInputSlug,
+      label: "runbook",
+      dirConfigKey: "runbooks_dir",
+      defaultDir: "~/.config/herdr-team/runbooks",
+      ext: "yaml",
+      content: canonicalYaml,
+    });
   },
 
   async updateRunbook(slug, payload = {}, opts = {}) {
     requireHubFeature(this.state, "runbooks");
     const cleanSlug = String(slug || "").trim();
-    if (!SAFE_SLUG_RE.test(cleanSlug)) {
+    if (!AGENT_SLUG_RE.test(cleanSlug)) {
       throw new Error(`Invalid runbook slug '${cleanSlug}'`);
     }
     const body = payload && typeof payload === "object"
@@ -212,28 +240,23 @@ export const teamClientStudioActions = {
       feature: "runbooks",
       opts,
     });
-    const nextRb = res && typeof res === "object" ? { ...res, slug: cleanSlug } : { slug: cleanSlug };
-    const list = Array.isArray(this.state.runbooks) ? [...this.state.runbooks] : [];
-    const idx = list.findIndex((r) => r?.slug === cleanSlug);
-    if (idx >= 0) list[idx] = nextRb;
-    else list.push(nextRb);
-    this.state.runbooks = list;
-    this.localMutationSeq += 1;
-    if (typeof nextRb.yaml === "string") {
-      const dir = expandHome(this.config?.runbooks_dir || "~/.config/herdr-team/runbooks").replace(/\/+$/, "");
-      try {
-        await this.writeLocalMirrorFile(`${dir}/${cleanSlug}.yaml`, nextRb.yaml);
-      } catch (mirrorErr) {
-        nextRb._mirrorWarning = String(mirrorErr?.message || mirrorErr);
-      }
-    }
-    return nextRb;
+    const canonicalYaml = typeof res?.yaml === "string" ? res.yaml : null;
+    return _upsertAndMirror(this, {
+      listKey: "runbooks",
+      entity: res && typeof res === "object" ? { ...res, slug: cleanSlug } : { slug: cleanSlug },
+      fallbackSlug: cleanSlug,
+      label: "runbook",
+      dirConfigKey: "runbooks_dir",
+      defaultDir: "~/.config/herdr-team/runbooks",
+      ext: "yaml",
+      content: canonicalYaml,
+    });
   },
 
   async deleteRunbook(slug, opts = {}) {
     requireHubFeature(this.state, "runbooks");
     const cleanSlug = String(slug || "").trim();
-    if (!SAFE_SLUG_RE.test(cleanSlug)) {
+    if (!AGENT_SLUG_RE.test(cleanSlug)) {
       throw new Error(`Invalid runbook slug '${cleanSlug}'`);
     }
     const res = await this.hubRequest("DELETE", `/runbooks/${encodeURIComponent(cleanSlug)}`, {
@@ -244,10 +267,14 @@ export const teamClientStudioActions = {
       this.state.runbooks = this.state.runbooks.filter((r) => r?.slug !== cleanSlug);
     }
     this.localMutationSeq += 1;
+    const syncRes = await this.runTeamCli(["runbooks", "sync", "--json"]);
+    if (!syncRes.ok) {
+      throw new Error(`Deleted runbook on hub, but local sync failed: ${syncRes.error}`);
+    }
     return res;
   },
 
-  async getAgentState(agent, project = "global", opts = {}) {
+  async getAgentState(agent, opts = {}) {
     const rec = await this.hubRequest("GET", `/agent-state/${encodeURIComponent(agent)}?project=global`, { opts });
     if (rec && rec.agent) {
       if (!this._fullAgentStates) this._fullAgentStates = new Map();
@@ -328,7 +355,7 @@ export const teamClientStudioActions = {
       "list",
       "--json",
       ...(h ? ["--harness", h] : []),
-      ...(machine && machine !== "local" && machine !== "default" ? ["--on", machine] : []),
+      ...(machine && machine !== "default" ? ["--on", machine] : []),
       ...(refresh ? ["--refresh"] : []),
     ];
     const res = await this.runTeamCli(args);

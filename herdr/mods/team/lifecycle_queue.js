@@ -1,7 +1,7 @@
 // Auto-reconcile, local FIFO queue drain, and terminal prompt inspection coordinators.
 
-import { checking, shared, setShared, terminals } from "herdr";
-import { SHARED_KEYS } from "./constants.js";
+import { checking, terminals } from "herdr";
+import { bumpDataVersion } from "./client_optimistic.js";
 import { parseJsonSafe, makeSleepFn, runHc } from "./client_transport.js";
 import { probeWatchedTerminalsOnce, buildLaunchFailureEntry } from "./views/overlays/shell.js";
 import { parseTsMs } from "./views/helpers/time.js";
@@ -234,7 +234,14 @@ export function maybeDrainLocalQueue(view, cx) {
     .filter((m) => m && m.status === MESSAGE_STATUS.QUEUED && m.identity_state !== "unresolved")
     .map((m) => ({ msg: m, target: resolveLocalQueuedTarget(m, allTerms, state.runs, queueCtx, idCtx) }))
     .filter((entry) => entry.target.isLocal && !entry.target.unresolved)
-    .sort((a, b) => String(a.msg.created_at || "").localeCompare(String(b.msg.created_at || "")));
+    .sort((a, b) => {
+      const ta = String(a.msg.created_at || "");
+      const tb = String(b.msg.created_at || "");
+      if (ta !== tb) return ta < tb ? -1 : 1;
+      const ia = String(a.msg.id || "");
+      const ib = String(b.msg.id || "");
+      return ia < ib ? -1 : (ia > ib ? 1 : 0);
+    });
   const pendingMap = getPendingAckMap(view.client);
   if (!hasActionableLocalQueueWork(queuedLocal, state.messages, allTerms, state.runs, queueCtx, idCtx, pendingMap, now)) {
     return;
@@ -385,8 +392,7 @@ export function maybeProbeRecentLaunches(view, cx) {
       }
       if (crashedEntries.length > 0) {
         view.client.recordLaunchFailures(crashedEntries);
-        const ver = (Number(shared(SHARED_KEYS.DATA_VERSION)) || 0) + 1;
-        setShared(SHARED_KEYS.DATA_VERSION, ver);
+        bumpDataVersion();
         view.bumpRefresh({ hubOnly: true });
       }
     } finally {

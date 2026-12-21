@@ -161,10 +161,10 @@ export function renderUpdatesCard(view, t, state, { cfgSt }) {
   const lastErr = String(updates?.last_error || "").trim();
   const feedback = cfgFeedback(t, "cfg-updates-feedback", cfgSt.upgradeError || lastErr, cfgSt.upgradeStatus);
   const headerPill = banner.available
-    ? statusPill(t, banner.skipped ? `Skipped ${banner.targetId}` : banner.badgeText, false, banner.skipped)
+    ? statusPill(t, banner.skipped ? `Skipped ${banner.targetId}` : banner.badgeText, banner.skipped ? "neutral" : "error")
     : (lastErr
-      ? statusPill(t, "Check failed", false, false)
-      : statusPill(t, updates ? "Up to date" : "Unchecked", Boolean(updates), !updates));
+      ? statusPill(t, "Check failed", "error")
+      : statusPill(t, updates ? "Up to date" : "Unchecked", updates ? "ok" : "neutral"));
 
   return cardShell(
     t,

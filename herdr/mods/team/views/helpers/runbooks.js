@@ -2,6 +2,7 @@
 
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
+import { FAILED_LABELS, NEEDS_HUMAN_LABELS, REVIEW_LABELS } from "../../constants.js";
 
 const DEFAULT_PHASES = [
   { id: "plan", label: "Plan" },
@@ -95,15 +96,16 @@ export function computeRunbookPhaseProgress(epicBead, allBeads, runbookRun = nul
     const blocked = items.filter((b) => {
       const st = String(b.status || "").toLowerCase();
       if (st === "blocked") return true;
-      return (Array.isArray(b.labels) ? b.labels : []).some((l) =>
-        ["stage:needs-human", "stage:failed", "needs-human", "failed"].includes(String(l || "").trim()),
-      );
+      return (Array.isArray(b.labels) ? b.labels : []).some((l) => {
+        const clean = String(l || "").trim();
+        return NEEDS_HUMAN_LABELS.has(clean) || FAILED_LABELS.has(clean);
+      });
     }).length;
     const active = items.filter((b) => {
       const st = String(b.status || "").toLowerCase();
       if (st === "in_progress") return true;
       return (Array.isArray(b.labels) ? b.labels : []).some((l) =>
-        ["stage:review", "review"].includes(String(l || "").trim()),
+        REVIEW_LABELS.has(String(l || "").trim()),
       );
     }).length;
     let status = "pending";

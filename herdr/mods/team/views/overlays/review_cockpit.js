@@ -81,6 +81,20 @@ export function mountReviewCockpitOverlay(view, _p, cx) {
   reloadReviewCockpit(view, cx);
 }
 
+function selectCockpitMergeQueueItem(mergeQueue, linkedRun, beadId, mqByBead) {
+  if (linkedRun?.id) {
+    let latest = null;
+    for (const q of mergeQueue || []) {
+      if (!q || q.run_id !== linkedRun.id) continue;
+      if (!latest || String(q.created_at || "") > String(latest.created_at || "")) {
+        latest = q;
+      }
+    }
+    return latest;
+  }
+  return beadId ? (mqByBead[beadId] || null) : null;
+}
+
 function renderCockpitMetaStrip(view, t, ov, { beadId, bead, ownerLabel, branchText, verPassed, hasVerCmd, ver, machLabel, mqBadgeLabel, mqBadgeColor, anyMergeBusy }) {
   return h_flex()
     .id("ov-cockpit-meta-strip")
@@ -326,9 +340,7 @@ export function renderReviewCockpitOverlay(view, _cx, t, rawState, ov) {
   const preview = ov.mergePreview;
   const hasMergeQueue = Boolean(Array.isArray(state?.hubFeatures) && state.hubFeatures.includes("merge_queue"));
   const mqByBead = indexLatestMergeQueueByBead(state?.mergeQueue);
-  const mqItem = (beadId ? mqByBead[beadId] : null)
-    || (state?.mergeQueue || []).find((q) => q && linkedRun?.id && q.run_id === linkedRun.id)
-    || null;
+  const mqItem = selectCockpitMergeQueueItem(state?.mergeQueue, linkedRun, beadId, mqByBead);
   const mqActive = Boolean(mqItem && (mqItem.status === "queued" || mqItem.status === "processing"));
   const mqBounced = Boolean(mqItem && mqItem.status === "bounced");
   const mqBadgeLabel = mqItem ? formatMergeQueueStatusLabel(mqItem) : "";

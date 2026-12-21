@@ -197,7 +197,7 @@ test("1. Orphaned team shows ORPHANED badge and one-click Restart lead in sideba
       return {};
     };
     client.listHarnessModels = async () => ({ ok: true, data: { models: [] } });
-    client.refreshHubAfterMutation = async () => {};
+    client.requestHubRefresh = () => {};
     client.updateRun = async (runId, patch) => {
       patchCalls.push({ runId, patch });
       const idx = client.state.runs.findIndex((r) => r.id === runId);
@@ -485,7 +485,7 @@ test("3. Live lead card right-click offers Restart lead..., stops old lead only 
       return {};
     };
     client.listHarnessModels = async () => ({ ok: true, data: { models: [] } });
-    client.refreshHubAfterMutation = async () => {};
+    client.requestHubRefresh = () => {};
     client.updateRun = async (runId, patch) => {
       patchCalls.push({ runId, patch });
       return { id: runId, ...patch };
@@ -615,7 +615,7 @@ test("4. Resume prior conversation checkbox defaults by harness and toggles betw
       return {};
     };
     client.listHarnessModels = async () => ({ ok: true, data: { models: [] } });
-    client.refreshHubAfterMutation = async () => {};
+    client.requestHubRefresh = () => {};
     client.updateRun = async (runId, patch) => ({ id: runId, ...patch });
     client.runTeamCli = async (args) => {
       cliCalls.push(args);

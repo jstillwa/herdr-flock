@@ -6,6 +6,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from herdr_team.beads import BeadsError
+from herdr_team.hub._reconciler_leases import _free_bead_in_bd, _is_still_in_breaker_condition
 from herdr_team.hub.reconciler import reconcile_once
 from herdr_team.hub.store_core import HubStore
 from herdr_team.identity import IdentityContext
@@ -687,5 +689,505 @@ def test_lease_on_unobserved_machine_is_not_freed_on_expiry(tmp_path: Path) -> N
         assert store.get_bead_lease("bd-away")["status"] == "active"
         assert store.get_run(run["id"])["status"] == "running"
         assert bd.issues["bd-away"]["assignee"] == "coder"
+    finally:
+        store.close()
+
+
+def test_heal_exited_run_blocks_competing_active_run_and_lease(tmp_path: Path) -> None:
+    store = HubStore(tmp_path / "heal_guard.db", strict_identity=True)
+    try:
+        _, r_a = store.create_run_intent(
+            bead_id="bd-dup",
+            agent="coder",
+            machine="core:hub-core-1",
+            terminal="core:hub-core-1/t1",
+        )
+        store.update_run(r_a["id"], {"status": "running"})
+        store.transition_active_run_exited(r_a["id"], ended_at="2026-05-01T12:00:00+00:00", exit_code=1)
+
+        _, r_b = store.create_run_intent(
+            bead_id="bd-dup",
+            agent="reviewer",
+            machine="core:hub-core-1",
+            terminal="core:hub-core-1/t2",
+        )
+        store.update_run(r_b["id"], {"status": "running"})
+
+        assert store.heal_exited_run(r_a["id"]) is None
+        assert store.get_run(r_a["id"])["status"] == "exited_unreported"
+        assert store.get_run(r_b["id"])["status"] == "running"
+        assert store.get_bead_lease("bd-dup")["run_id"] == r_b["id"]
+
+        _, r_c = store.create_run_intent(
+            bead_id="bd-lease",
+            agent="coder",
+            machine="core:hub-core-1",
+            terminal="core:hub-core-1/t3",
+        )
+        store.update_run(r_c["id"], {"status": "running"})
+        store.transition_active_run_exited(r_c["id"], ended_at="2026-05-01T12:01:00+00:00", exit_code=1)
+        code, _ = store.acquire_bead_lease("bd-lease", agent="reviewer", run_id="r-other", force=True)
+        assert code == 200
+        assert store.heal_exited_run(r_c["id"]) is None
+        assert store.get_run(r_c["id"])["status"] == "exited_unreported"
+
+        _, r_lead = store.create_run_intent(
+            bead_id="",
+            agent="lead",
+            machine="core:hub-core-1",
+            terminal="core:hub-core-1/t0",
+            is_temp=False,
+        )
+        store.update_run(r_lead["id"], {"status": "running"})
+        store.transition_active_run_exited(r_lead["id"], ended_at="2026-05-01T12:02:00+00:00", exit_code=1)
+        healed = store.heal_exited_run(r_lead["id"])
+        assert healed is not None
+        assert healed["status"] == "running"
+    finally:
+        store.close()
+
+
+def test_release_expired_lease_rechecks_expiry_inside_tx(tmp_path: Path) -> None:
+    store = HubStore(tmp_path / "recheck_exp.db", strict_identity=True)
+    try:
+        t0 = datetime(2026, 5, 1, 12, 0, 0, tzinfo=UTC)
+        _, run = store.create_run_intent(
+            bead_id="bd-renewed",
+            agent="coder",
+            machine="core:hub-core-1",
+            terminal="core:hub-core-1/t1",
+        )
+        store.update_run(run["id"], {"status": "running"})
+        c_acq, _ = store.acquire_bead_lease("bd-renewed", agent="coder", run_id=run["id"], lease_sec=60.0, now_ts=t0)
+        assert c_acq == 200
+        scan_dt = t0 + timedelta(seconds=65)
+        assert [row["bead_id"] for row in store.list_expired_bead_leases(now_ts=scan_dt)] == ["bd-renewed"]
+
+        c_ren, renewed = store.renew_bead_lease("bd-renewed", run_id=run["id"], lease_sec=60.0, now_ts=scan_dt)
+        assert c_ren == 200
+        assert (
+            store.release_expired_or_breaker_lease(
+                "bd-renewed",
+                run_id=run["id"],
+                status="expired",
+                reason="lease_expired",
+                now_ts=scan_dt,
+            )
+            is None
+        )
+        after = store.get_bead_lease("bd-renewed")
+        assert after is not None and after["status"] == "active"
+        assert after["expires_at"] == renewed["expires_at"]
+        assert store.get_run(run["id"])["status"] == "running"
+    finally:
+        store.close()
+
+
+def test_non_forced_acquire_rejects_expired_lease_of_live_run(tmp_path: Path) -> None:
+    store = HubStore(tmp_path / "live_exp_acquire.db", strict_identity=True)
+    try:
+        t0 = datetime(2026, 5, 1, 12, 0, 0, tzinfo=UTC)
+        _, r_live = store.create_run_intent(
+            bead_id="bd-away",
+            agent="coder",
+            machine="core:laptop-core-9",
+            terminal="core:laptop-core-9/t5",
+        )
+        store.update_run(r_live["id"], {"status": "running"})
+        assert (
+            store.acquire_bead_lease(
+                "bd-away",
+                agent="coder",
+                run_id=r_live["id"],
+                machine="core:laptop-core-9",
+                lease_sec=60.0,
+                now_ts=t0,
+            )[0]
+            == 200
+        )
+        late = t0 + timedelta(seconds=600)
+        code, payload = store.acquire_bead_lease(
+            "bd-away",
+            agent="reviewer",
+            run_id="r-steal",
+            machine="core:hub-core-1",
+            terminal="core:hub-core-1/t2",
+            force=False,
+            now_ts=late,
+        )
+        assert code == 409
+        assert payload["detail"] == "bead_lease_held"
+        assert payload["expired"] is True
+        assert store.get_bead_lease("bd-away")["run_id"] == r_live["id"]
+        assert store.get_run(r_live["id"])["status"] == "running"
+
+        c_force, forced = store.acquire_bead_lease(
+            "bd-away",
+            agent="reviewer",
+            run_id="r-steal",
+            machine="core:hub-core-1",
+            terminal="core:hub-core-1/t2",
+            force=True,
+            now_ts=late,
+        )
+        assert c_force == 200
+        assert forced["run_id"] == "r-steal"
+
+        # Expired untracked lease (no live run row) can still be acquired without force.
+        assert store.acquire_bead_lease("bd-orphan", agent="coder", run_id="", lease_sec=60.0, now_ts=t0)[0] == 200
+        assert (
+            store.acquire_bead_lease("bd-orphan", agent="reviewer", run_id="r-new", force=False, now_ts=late)[0] == 200
+        )
+    finally:
+        store.close()
+
+
+def test_free_bead_in_bd_skips_active_lease_and_uses_expected_assignee(tmp_path: Path) -> None:
+    class _SpyBd(_FakeBd):
+        def __init__(self, issues: dict[str, dict[str, Any]], *, conflict_409: bool = False) -> None:
+            super().__init__(issues)
+            self.release_kwargs: list[dict[str, Any]] = []
+            self.conflict_409 = conflict_409
+
+        def release_issue(self, bead_id: str, force: bool = False, **kwargs: Any) -> dict[str, Any]:
+            self.release_kwargs.append({"bead_id": bead_id, "force": force, **kwargs})
+            if self.conflict_409:
+                raise BeadsError(409, "assignee mismatch", code="conflict")
+            return super().release_issue(bead_id, force=force, **kwargs)
+
+    store = HubStore(tmp_path / "free_bd.db", strict_identity=True)
+    try:
+        assert store.acquire_bead_lease("bd-held", agent="reviewer", run_id="r-b")[0] == 200
+        bd_held = _SpyBd({"bd-held": {"status": "in_progress", "assignee": "reviewer", "labels": ["agent:reviewer"]}})
+        errs: list[str] = []
+        _free_bead_in_bd(
+            bd_held,
+            "bd-held",
+            agent="coder",
+            expected_assignee="coder",
+            store=store,
+            clear_reconciler_failed=True,
+            comment="old release",
+            errors=errs,
+        )
+        assert bd_held.calls == []
+        assert errs == []
+
+        bd_reassigned = _SpyBd(
+            {
+                "bd-moved": {
+                    "status": "in_progress",
+                    "assignee": "reviewer",
+                    "labels": ["agent:reviewer", "stage:failed"],
+                }
+            }
+        )
+        _free_bead_in_bd(
+            bd_reassigned,
+            "bd-moved",
+            agent="coder",
+            expected_assignee="coder",
+            store=store,
+            clear_reconciler_failed=True,
+            comment="old release",
+            errors=errs,
+        )
+        assert bd_reassigned.release_kwargs == []
+        assert bd_reassigned.issues["bd-moved"]["assignee"] == "reviewer"
+        assert "stage:failed" in bd_reassigned.issues["bd-moved"]["labels"]
+
+        bd_conflict = _SpyBd(
+            {"bd-race": {"status": "in_progress", "assignee": "coder", "labels": ["agent:coder", "stage:failed"]}},
+            conflict_409=True,
+        )
+        _free_bead_in_bd(
+            bd_conflict,
+            "bd-race",
+            agent="coder",
+            expected_assignee="coder",
+            store=store,
+            clear_reconciler_failed=True,
+            comment="old release",
+            errors=errs,
+        )
+        assert bd_conflict.release_kwargs == [{"bead_id": "bd-race", "force": False, "expected_assignee": "coder"}]
+        assert bd_conflict.issues["bd-race"]["assignee"] == "coder"
+        assert "agent:coder" in bd_conflict.issues["bd-race"]["labels"]
+        assert errs == []
+
+        bd_ok = _SpyBd({"bd-ok": {"status": "in_progress", "assignee": "coder", "labels": ["agent:coder"]}})
+        _free_bead_in_bd(
+            bd_ok,
+            "bd-ok",
+            agent="coder",
+            expected_assignee="coder",
+            store=store,
+            clear_reconciler_failed=False,
+            comment="freed",
+            errors=errs,
+        )
+        assert bd_ok.release_kwargs == [{"bead_id": "bd-ok", "force": False, "expected_assignee": "coder"}]
+        assert bd_ok.issues["bd-ok"]["status"] == "open"
+        assert bd_ok.issues["bd-ok"]["assignee"] is None
+        assert "agent:coder" not in bd_ok.issues["bd-ok"]["labels"]
+        assert errs == []
+    finally:
+        store.close()
+
+
+def test_reconciler_renews_secondary_queued_lease_past_500_messages(tmp_path: Path) -> None:
+    id_ctx = IdentityContext.from_discovery({"core": {"id": "hub-core-1", "name": "dev-host-1"}}, {"machines": []})
+    store = HubStore(tmp_path / "renew_500.db", strict_identity=True)
+    try:
+        store.set_setting("idle_watchdog_sec", "0")
+        store.set_setting("working_watchdog_sec", "0")
+        store.set_setting("loop_watchdog_count", "0")
+        store.set_setting("bead_lease_sec", "120")
+
+        t0 = datetime(2026, 5, 1, 12, 0, 0, tzinfo=UTC)
+        _, run = store.create_run_intent(
+            bead_id="bd-primary",
+            agent="coder",
+            machine="core:hub-core-1",
+            terminal="core:hub-core-1/t1",
+            is_temp=False,
+        )
+        store.update_run(run["id"], {"status": "running"})
+        assert (
+            store.acquire_bead_lease(
+                "bd-secondary",
+                agent="coder",
+                run_id=run["id"],
+                machine="core:hub-core-1",
+                terminal="core:hub-core-1/t1",
+                lease_sec=120.0,
+                now_ts=t0,
+            )[0]
+            == 200
+        )
+        store.post_message(
+            from_addr="human",
+            to_addr="core:hub-core-1/t1",
+            body="queued work",
+            bead_id="bd-secondary",
+            run_id=run["id"],
+            kind="dispatch",
+            status="queued",
+        )
+        for i in range(550):
+            store.post_message(
+                from_addr="human",
+                to_addr="core:hub-core-1/t9",
+                body=f"noise {i}",
+                bead_id=f"bd-noise-{i}",
+                run_id="run-noise",
+                kind="dispatch",
+                status="queued",
+            )
+        snap = _snap_with_terms(
+            [{"address": "t1", "state": "live", "status": "working", "turn": 2, "labels": {"team.run": run["id"]}}]
+        )
+        res = reconcile_once(
+            store,
+            snap,
+            hub_machine="core:hub-core-1",
+            identity_ctx=id_ctx,
+            strict_identity=True,
+            now_ts=t0 + timedelta(seconds=90),
+        )
+        assert "bd-secondary" in res["leases_renewed"]
+        sec = store.get_bead_lease("bd-secondary")
+        assert sec is not None
+        assert sec["expires_at"] == (t0 + timedelta(seconds=210)).isoformat()
+    finally:
+        store.close()
+
+
+def test_breaker_resets_loop_condition_on_fresh_screen_output(tmp_path: Path) -> None:
+    assert _is_still_in_breaker_condition({"loop_notified": False, "screen_sig_streak": 1}, "working", "loop") is False
+    assert (
+        _is_still_in_breaker_condition(
+            {"loop_notified": False, "screen_sig_streak": 1},
+            "working",
+            "loop",
+            eff_loop_count=2,
+            can_notify=False,
+        )
+        is False
+    )
+    assert (
+        _is_still_in_breaker_condition(
+            {"loop_notified": False, "screen_sig_streak": 2},
+            "working",
+            "loop",
+            eff_loop_count=2,
+            can_notify=False,
+        )
+        is True
+    )
+
+    id_ctx = IdentityContext.from_discovery({"core": {"id": "hub-core-1", "name": "dev-host-1"}}, {"machines": []})
+    store = HubStore(tmp_path / "loop_recover.db", strict_identity=True)
+    try:
+        store.set_setting("idle_watchdog_sec", "0")
+        store.set_setting("working_watchdog_sec", "0")
+        store.set_setting("loop_watchdog_count", "2")
+        store.set_setting("bead_lease_sec", "300")
+        store.set_setting("breaker_interrupt_sec", "45")
+        store.set_setting("breaker_release_sec", "45")
+        _, lead = store.create_run_intent(
+            bead_id="", agent="lead", machine="core:hub-core-1", terminal="core:hub-core-1/t0", is_temp=False
+        )
+        store.update_run(lead["id"], {"status": "running"})
+        _, run = store.create_run_intent(
+            bead_id="bd-loop-rec",
+            agent="coder",
+            machine="core:hub-core-1",
+            terminal="core:hub-core-1/t1",
+            lead_addr="core:hub-core-1/t0",
+        )
+        store.update_run(run["id"], {"status": "running"})
+
+        tail = "same stuck line"
+        interrupts: list[str] = []
+        snap = _snap_with_terms(
+            [
+                {"address": "t0", "state": "live", "status": "idle", "turn": 1},
+                {"address": "t1", "state": "live", "status": "working", "turn": 1, "labels": {"team.run": run["id"]}},
+            ]
+        )
+        t0 = datetime(2026, 5, 1, 12, 0, 0, tzinfo=UTC)
+        reconcile_once(
+            store,
+            snap,
+            hc_reader=lambda _: tail,
+            hc_interrupter=interrupts.append,
+            hub_machine="core:hub-core-1",
+            identity_ctx=id_ctx,
+            strict_identity=True,
+            now_ts=t0,
+        )
+        reconcile_once(
+            store,
+            snap,
+            hc_reader=lambda _: tail,
+            hc_interrupter=interrupts.append,
+            hub_machine="core:hub-core-1",
+            identity_ctx=id_ctx,
+            strict_identity=True,
+            now_ts=t0 + timedelta(seconds=30),
+        )
+        assert store.get_bead_lease("bd-loop-rec")["escalation_stage"] == "notified"
+
+        tail = "fresh progress line"
+        reconcile_once(
+            store,
+            snap,
+            hc_reader=lambda _: tail,
+            hc_interrupter=interrupts.append,
+            hub_machine="core:hub-core-1",
+            identity_ctx=id_ctx,
+            strict_identity=True,
+            now_ts=t0 + timedelta(seconds=80),
+        )
+        assert interrupts == []
+        updated_run = store.get_run(run["id"])
+        assert updated_run["loop_notified"] is False
+        assert updated_run["screen_sig_streak"] == 1
+        assert store.get_bead_lease("bd-loop-rec")["escalation_stage"] == "none"
+    finally:
+        store.close()
+
+
+def test_breaker_interrupt_failure_keeps_notified_stage(tmp_path: Path, monkeypatch: Any) -> None:
+    id_ctx = IdentityContext.from_discovery({"core": {"id": "hub-core-1", "name": "dev-host-1"}}, {"machines": []})
+    store = HubStore(tmp_path / "int_fail.db", strict_identity=True)
+    try:
+        store.set_setting("idle_watchdog_sec", "0")
+        store.set_setting("working_watchdog_sec", "0")
+        store.set_setting("loop_watchdog_count", "2")
+        store.set_setting("bead_lease_sec", "300")
+        store.set_setting("breaker_interrupt_sec", "45")
+        store.set_setting("breaker_release_sec", "45")
+        _, lead = store.create_run_intent(
+            bead_id="", agent="lead", machine="core:hub-core-1", terminal="core:hub-core-1/t0", is_temp=False
+        )
+        store.update_run(lead["id"], {"status": "running"})
+        _, run = store.create_run_intent(
+            bead_id="bd-int-fail",
+            agent="coder",
+            machine="core:hub-core-1",
+            terminal="core:hub-core-1/t1",
+            lead_addr="core:hub-core-1/t0",
+        )
+        store.update_run(run["id"], {"status": "running"})
+
+        snap = _snap_with_terms(
+            [
+                {"address": "t0", "state": "live", "status": "idle", "turn": 1},
+                {"address": "t1", "state": "live", "status": "working", "turn": 1, "labels": {"team.run": run["id"]}},
+            ]
+        )
+        t0 = datetime(2026, 5, 1, 12, 0, 0, tzinfo=UTC)
+        for off in (0, 30):
+            reconcile_once(
+                store,
+                snap,
+                hc_reader=lambda _: "stuck line",
+                hc_interrupter=lambda _: None,
+                hub_machine="core:hub-core-1",
+                identity_ctx=id_ctx,
+                strict_identity=True,
+                now_ts=t0 + timedelta(seconds=off),
+            )
+        assert store.get_bead_lease("bd-int-fail")["escalation_stage"] == "notified"
+
+        def _boom(_addr: str) -> None:
+            raise RuntimeError("hc down")
+
+        res_fail = reconcile_once(
+            store,
+            snap,
+            hc_reader=lambda _: "stuck line",
+            hc_interrupter=_boom,
+            hub_machine="core:hub-core-1",
+            identity_ctx=id_ctx,
+            strict_identity=True,
+            now_ts=t0 + timedelta(seconds=80),
+        )
+        assert store.get_bead_lease("bd-int-fail")["escalation_stage"] == "notified"
+        assert not any(e["stage"] == "interrupted" for e in res_fail["breaker_escalations"])
+        assert any("breaker_interrupt" in err and "hc down" in err for err in res_fail["errors"])
+        assert not any("INTERRUPT" in m["body"] for m in store.list_messages())
+
+        monkeypatch.setattr("herdr_team.hub._reconciler_leases._resolve_interrupt_target", lambda *_, **__: "")
+        res_unrouted = reconcile_once(
+            store,
+            snap,
+            hc_reader=lambda _: "stuck line",
+            hc_interrupter=lambda _: None,
+            hub_machine="core:hub-core-1",
+            identity_ctx=id_ctx,
+            strict_identity=True,
+            now_ts=t0 + timedelta(seconds=100),
+        )
+        assert store.get_bead_lease("bd-int-fail")["escalation_stage"] == "notified"
+        assert any("unroutable_terminal" in err for err in res_unrouted["errors"])
+        monkeypatch.undo()
+
+        interrupts: list[str] = []
+        res_ok = reconcile_once(
+            store,
+            snap,
+            hc_reader=lambda _: "stuck line",
+            hc_interrupter=interrupts.append,
+            hub_machine="core:hub-core-1",
+            identity_ctx=id_ctx,
+            strict_identity=True,
+            now_ts=t0 + timedelta(seconds=120),
+        )
+        assert interrupts == ["t1"]
+        assert store.get_bead_lease("bd-int-fail")["escalation_stage"] == "interrupted"
+        assert any(e["stage"] == "interrupted" for e in res_ok["breaker_escalations"])
     finally:
         store.close()

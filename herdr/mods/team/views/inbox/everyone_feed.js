@@ -16,6 +16,7 @@ import {
   renderMarkdownBox,
   runOptimistic,
   toggleExpandedKey,
+  requestHubRefresh,
 } from "../ui.js";
 import {
   iconPath,
@@ -82,11 +83,7 @@ function deliverQueuedMessage(view, evCx, state, m, toName, allTerms, idCtx) {
         clearPendingOverlay(view.client, spec.entityType, spec.entityId, token);
       }
       ib.composerStatus = `Delivered queued message to ${toName}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       busySet?.delete(m.id);
@@ -136,11 +133,7 @@ function cancelQueuedMessage(view, evCx, state, m, toName) {
         clearPendingOverlay(view.client, spec.entityType, spec.entityId, token);
       }
       ib.composerStatus = `Cancelled queued message to ${toName}`;
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh({ hubOnly: true });
-      }
+      requestHubRefresh(view);
     },
     onRollback: (_err, errMsg) => {
       busySet?.delete(m.id);
@@ -212,6 +205,37 @@ function renderMessageQueueActions(view, t, state, m, msgKey, toName, allTerms, 
     );
 }
 
+function resolveMessageCardStyle(t, msgKind, msgStatus, isPendingSend, isUnresolvedMsg) {
+  const isInFlight = msgStatus === "queued" || msgStatus === "delivering" || isPendingSend;
+  let kindColor = t.muted;
+  let kindBg = t.raised;
+  if (msgKind === "dispatch") {
+    kindColor = t.done;
+    kindBg = t.done + "20";
+  } else if (msgKind === "report") {
+    kindColor = t.accent;
+    kindBg = t.accent + "20";
+  } else if (msgKind === "note") {
+    kindColor = t.dim;
+  }
+  let statusColor = t.dim;
+  let statusBg = t.raised;
+  let borderCol = t.border;
+  if (isInFlight) {
+    statusColor = t.working;
+    statusBg = t.working + "22";
+    borderCol = t.working + "55";
+  } else if (msgStatus === "failed") {
+    statusColor = t.blocked;
+    statusBg = t.blocked + "22";
+    borderCol = t.blocked + "55";
+  }
+  if (isUnresolvedMsg) {
+    borderCol = t.working + "65";
+  }
+  return { kindColor, kindBg, statusColor, statusBg, borderCol };
+}
+
 function renderMessageCard(view, t, state, m, idx, {
   resolvePartyName,
   resolveQueuedTarget,
@@ -229,10 +253,13 @@ function renderMessageCard(view, t, state, m, idx, {
   const msgStatus = isPendingSend ? "sending" : (m.status || "delivered");
   const isUnresolvedMsg = m.identity_state === "unresolved";
   const repairReasons = isUnresolvedMsg ? formatRepairReasons(m) : "";
-  const kindColor = msgKind === "dispatch" ? t.done : msgKind === "report" ? t.accent : msgKind === "note" ? t.dim : t.muted;
-  const kindBg = msgKind === "dispatch" ? t.done + "20" : msgKind === "report" ? t.accent + "20" : t.raised;
-  const statusColor = (msgStatus === "queued" || msgStatus === "delivering" || isPendingSend) ? t.working : msgStatus === "failed" ? t.blocked : t.dim;
-  const statusBg = (msgStatus === "queued" || msgStatus === "delivering" || isPendingSend) ? t.working + "22" : msgStatus === "failed" ? t.blocked + "22" : t.raised;
+  const { kindColor, kindBg, statusColor, statusBg, borderCol } = resolveMessageCardStyle(
+    t,
+    msgKind,
+    msgStatus,
+    isPendingSend,
+    isUnresolvedMsg,
+  );
   const queueActions = renderMessageQueueActions(view, t, state, m, msgKey, toName, allTerms, idCtx, resolveQueuedTarget);
 
   return v_flex()
@@ -242,7 +269,7 @@ function renderMessageCard(view, t, state, m, idx, {
     .gap(5)
     .rounded(8)
     .border_1()
-    .border_color(isUnresolvedMsg ? t.working + "65" : ((msgStatus === "queued" || msgStatus === "delivering" || isPendingSend) ? t.working + "55" : msgStatus === "failed" ? t.blocked + "55" : t.border))
+    .border_color(borderCol)
     .bg(t.surface)
     .child(
       h_flex()

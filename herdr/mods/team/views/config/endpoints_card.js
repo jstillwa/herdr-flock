@@ -186,8 +186,8 @@ export function runSaveConfig(view, evCx, state) {
 }
 
 function endpointsHeaderPill(t, cfgSt, state) {
-  if (cfgSt.dirty) return statusPill(t, "Unsaved edits", true, true);
-  return !state?.hasSynced ? statusPill(t, "Syncing...", false, true) : null;
+  if (cfgSt.dirty) return statusPill(t, "Unsaved edits", "neutral");
+  return !state?.hasSynced ? statusPill(t, "Syncing...", "neutral") : null;
 }
 
 export function renderEndpointsCard(view, t, state, { cfgSt, machineList }) {

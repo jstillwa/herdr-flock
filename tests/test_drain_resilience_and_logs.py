@@ -29,7 +29,14 @@ class _FakeHub:
         self.acked_ids: list[str] = []
         self.fail_list_exc: Exception | None = None
 
-    def list_messages(self, *, status: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
+    def list_messages(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 500,
+        order: str | None = None,
+    ) -> list[dict[str, Any]]:
+        del order
         if self.fail_list_exc is not None:
             raise self.fail_list_exc
         if status == "queued":
@@ -133,12 +140,17 @@ def test_drain_caches_identity_when_only_other_machines_have_messages_and_refres
     tick_idx = [0]
     orig_list = hub.list_messages
 
-    def _flaky_list(*, status: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
+    def _flaky_list(
+        *,
+        status: str | None = None,
+        limit: int = 500,
+        order: str | None = None,
+    ) -> list[dict[str, Any]]:
         tick_idx[0] += 1
         if tick_idx[0] in (2, 3):
             raise HubError(0, "timed out")
         hub.fail_list_exc = None
-        return orig_list(status=status, limit=limit)
+        return orig_list(status=status, limit=limit, order=order)
 
     hub.list_messages = _flaky_list  # type: ignore[method-assign]
     fake_now[0] = 200.0
@@ -226,7 +238,13 @@ def test_watch_backoff_clamped_jitter_bounded_memory_and_fast_stop() -> None:
     hub = _FakeHub()
     tick_num = [0]
 
-    def _scripted_list(*, status: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
+    def _scripted_list(
+        *,
+        status: str | None = None,
+        limit: int = 500,
+        order: str | None = None,
+    ) -> list[dict[str, Any]]:
+        del order
         tick_num[0] += 1
         if tick_num[0] <= 6:
             raise HubError(0, f"timed out on port {50000 + tick_num[0]}")

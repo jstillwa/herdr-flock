@@ -125,10 +125,10 @@ def _runtime_mismatches(
     diff: dict[str, dict[str, Any]] = {}
     live_harness = str(item.get("harness") or "").strip()
     live_model = str(item.get("model") or "").strip()
-    if harness is not None and live_harness and live_harness != harness:
-        diff["harness"] = {"live": live_harness, "requested": harness}
-    if model is not None and live_model and live_model != model:
-        diff["model"] = {"live": live_model, "requested": model}
+    if harness is not None and (not live_harness or live_harness != harness):
+        diff["harness"] = {"live": live_harness or None, "requested": harness}
+    if model is not None and (not live_model or live_model != model):
+        diff["model"] = {"live": live_model or None, "requested": model}
     if thinking is not None:
         eff_harness = live_harness or harness or ""
         live_thinking = str(item.get("thinking") or "").strip().lower()
@@ -139,13 +139,15 @@ def _runtime_mismatches(
             if req_thinking == "off":
                 req_thinking = ""
         thinking_known = bool(item.get("thinking_known") or live_thinking or live_harness or live_model)
-        if thinking_known and live_thinking != req_thinking:
+        if not thinking_known:
+            diff["thinking"] = {"live": None, "requested": req_thinking}
+        elif live_thinking != req_thinking:
             diff["thinking"] = {"live": live_thinking, "requested": req_thinking}
     if bypass_permissions is not None:
         live_bypass = item.get("bypass_permissions")
-        if live_bypass is not None and bool(live_bypass) != bool(bypass_permissions):
+        if live_bypass is None or bool(live_bypass) != bool(bypass_permissions):
             diff["bypass_permissions"] = {
-                "live": bool(live_bypass),
+                "live": None if live_bypass is None else bool(live_bypass),
                 "requested": bool(bypass_permissions),
             }
     return diff
@@ -184,13 +186,13 @@ def claim_persistent_member(
             and _repo_matches(str(item.get("repo") or ""), repo)
         ):
             continue
-        if (
-            check_runtime
-            and enrich_runtime is not None
-            and not item.get("harness")
-            and not item.get("model")
-            and item.get("bypass_permissions") is None
-        ):
+        needs_enrich = (
+            (harness is not None and not str(item.get("harness") or "").strip())
+            or (model is not None and not str(item.get("model") or "").strip())
+            or (thinking is not None and not item.get("thinking_known") and not str(item.get("thinking") or "").strip())
+            or (bypass_permissions is not None and item.get("bypass_permissions") is None)
+        )
+        if check_runtime and enrich_runtime is not None and needs_enrich:
             enrich_runtime(item)
         if check_runtime:
             diff = _runtime_mismatches(

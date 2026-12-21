@@ -13,6 +13,7 @@ def _retarget_delivery_body(
     to_terminal: str,
     to_machine: str,
     project: str | None,
+    to_run_id: str = "",
 ) -> dict[str, Any]:
     terms = [from_terminals] if isinstance(from_terminals, str) else list(from_terminals or ())
     body: dict[str, Any] = {
@@ -22,6 +23,8 @@ def _retarget_delivery_body(
     }
     if project is not None:
         body["project"] = project
+    if to_run_id:
+        body["to_run_id"] = str(to_run_id)
     return body
 
 
@@ -142,6 +145,7 @@ class RunsClient:
         agent: str = "",
         project: str = "",
         outcome: str = "review",
+        requested_outcome: str | None = None,
         artifacts: list[str] | None = None,
         files: list[str] | None = None,
         verification: dict[str, Any] | None = None,
@@ -157,6 +161,8 @@ class RunsClient:
             "files": list(files or []),
             "next": next_step,
         }
+        if requested_outcome is not None:
+            body["requested_outcome"] = requested_outcome
         if verification is not None:
             body["verification"] = verification
         return self._handoffs.create(body)
@@ -194,6 +200,7 @@ class MessagesClient:
         status: str | None = None,
         project: str | None = None,
         to_addr: str | None = None,
+        order: str | None = None,
     ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"limit": limit}
         if q is not None:
@@ -206,6 +213,8 @@ class MessagesClient:
             params["project"] = project
         if to_addr is not None:
             params["to_addr"] = to_addr
+        if order is not None:
+            params["order"] = order
         return self._resource.list(params=params)
 
     def post_message(
@@ -306,9 +315,10 @@ class MessagesClient:
         to_terminal: str,
         to_machine: str = "",
         *,
+        to_run_id: str = "",
         project: str | None = None,
     ) -> dict[str, Any]:
-        body = _retarget_delivery_body(from_terminals, to_terminal, to_machine, project)
+        body = _retarget_delivery_body(from_terminals, to_terminal, to_machine, project, to_run_id=to_run_id)
         return self._request("POST", "/messages/retarget", json_body=body)
 
 

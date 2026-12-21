@@ -143,12 +143,15 @@ test("2. Temps Clean finished -> skippedDirtyCount -> two-step Force clean and r
     if (args.includes("--yes")) {
       return {
         ok: true,
-        data: { counts: { cleaned: 1, skipped_live: 0, skipped_unmerged: 0, failed: 0 } },
+        data: { run: { id: args[1], worktree_kept: false } },
       };
     }
     return {
       ok: true,
-      data: { counts: { cleaned: 1, skipped_live: 1, skipped_unmerged: 2, failed: 0 } },
+      data: {
+        counts: { cleaned: 1, skipped_live: 1, skipped_unmerged: 2, failed: 0 },
+        skipped_unmerged_ids: ["r-wt-1", "r-wt-2"],
+      },
     };
   });
 
@@ -201,20 +204,94 @@ test("2. Temps Clean finished -> skippedDirtyCount -> two-step Force clean and r
   assert.equal(view.temps.confirmForceClean, false);
   assert.equal(view.forceRefreshCount, 1);
 
-  // Arm then execute second click -> clean --all --yes --json
+  // Arm then execute second click -> pins exact skipped run IDs (NEVER clean --all --yes)
   const treeRearm = renderWithGuard(env, () => tempsMod.renderTemps(view, env.createCx(), env.theme, state));
   findById(treeRearm, "temps-btn-force-clean-all")._handlers.click({}, env.createCx());
   const treeConfirm = renderWithGuard(env, () => tempsMod.renderTemps(view, env.createCx(), env.theme, state));
   findById(treeConfirm, "temps-btn-force-clean-all")._handlers.click({}, env.createCx());
   await env.flushSpawns();
 
-  assert.deepEqual(cliCalls[1], ["clean", "--all", "--yes", "--json"]);
+  assert.deepEqual(cliCalls.slice(1), [
+    ["clean", "r-wt-1", "--yes", "--json"],
+    ["clean", "r-wt-2", "--yes", "--json"],
+  ]);
   assert.equal(view.temps.confirmForceClean, false);
   assert.equal(view.temps.skippedDirtyCount, 0);
+  assert.deepEqual(view.temps.skippedDirtyRunIds, []);
   assert.equal(view.bumpCount, 2);
 
   const treeAfter = renderWithGuard(env, () => tempsMod.renderTemps(view, env.createCx(), env.theme, state));
   assert.equal(findById(treeAfter, "temps-btn-force-clean-all"), null);
+});
+
+test("2b. C-184: bulk force-clean ignores newly finished runs, retains failed IDs, and fails closed without skipped_unmerged_ids", async () => {
+  const env = resetHerdrTestEnv();
+  const cliCalls = [];
+  let mode = "with-ids";
+  const view = createPanelView(async (args) => {
+    cliCalls.push(args);
+    if (args[1] === "--all") {
+      if (mode === "no-ids") {
+        return {
+          ok: true,
+          data: { counts: { cleaned: 0, skipped_live: 0, skipped_unmerged: 2, failed: 0 } },
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          counts: { cleaned: 0, skipped_live: 0, skipped_unmerged: 2, failed: 0 },
+          skipped_unmerged_ids: ["r-old-1", "r-old-2"],
+        },
+      };
+    }
+    if (args[1] === "r-old-2") {
+      return { ok: false, error: "worktree locked" };
+    }
+    return { ok: true, data: { run: { id: args[1], worktree_kept: false } } };
+  });
+
+  const state = makeBaseState({
+    runs: [
+      { id: "r-old-1", agent: "coder", machine: "local", status: "completed", worktree: "/tmp/wt1", worktree_kept: true },
+      { id: "r-old-2", agent: "coder", machine: "local", status: "completed", worktree: "/tmp/wt2", worktree_kept: true },
+    ],
+  });
+
+  const t1 = renderWithGuard(env, () => tempsMod.renderTemps(view, env.createCx(), env.theme, state));
+  findById(t1, "temps-btn-clean-all")._handlers.click({}, env.createCx());
+  await env.flushSpawns();
+  assert.deepEqual(view.temps.skippedDirtyRunIds, ["r-old-1", "r-old-2"]);
+
+  // Newly finished dirty run r-new-3 appears after preview -> must NOT be force-cleaned.
+  state.runs.push({ id: "r-new-3", agent: "coder", machine: "local", status: "completed", worktree: "/tmp/wt3", worktree_kept: true });
+
+  const t2 = renderWithGuard(env, () => tempsMod.renderTemps(view, env.createCx(), env.theme, state));
+  findById(t2, "temps-btn-force-clean-all")._handlers.click({}, env.createCx());
+  const t3 = renderWithGuard(env, () => tempsMod.renderTemps(view, env.createCx(), env.theme, state));
+  assert.equal(collectText(findById(t3, "temps-btn-force-clean-all")).join(""), "Confirm force clean (2)?");
+  findById(t3, "temps-btn-force-clean-all")._handlers.click({}, env.createCx());
+  await env.flushSpawns();
+
+  assert.deepEqual(cliCalls.slice(1), [
+    ["clean", "r-old-1", "--yes", "--json"],
+    ["clean", "r-old-2", "--yes", "--json"],
+  ]);
+  assert.ok(!cliCalls.some((c) => c.includes("--all") && c.includes("--yes")));
+  assert.deepEqual(view.temps.skippedDirtyRunIds, ["r-old-2"]);
+  assert.equal(view.temps.skippedDirtyCount, 1);
+  assert.match(view.temps.error, /r-old-2: worktree locked/);
+
+  // Older CLI omitting skipped_unmerged_ids/skipped must NOT expose unrestricted Force clean.
+  mode = "no-ids";
+  const t4 = renderWithGuard(env, () => tempsMod.renderTemps(view, env.createCx(), env.theme, state));
+  findById(t4, "temps-btn-clean-all")._handlers.click({}, env.createCx());
+  await env.flushSpawns();
+  assert.deepEqual(view.temps.skippedDirtyRunIds, []);
+  assert.equal(view.temps.skippedDirtyCount, 0);
+  assert.match(view.temps.error, /did not return skipped run IDs/);
+  const t5 = renderWithGuard(env, () => tempsMod.renderTemps(view, env.createCx(), env.theme, state));
+  assert.equal(findById(t5, "temps-btn-force-clean-all"), null);
 });
 
 test("7. Temps per-run Clean worktree uses two-step unmerged_work confirm, keys by run id, handles catch, and guards checking()", async () => {

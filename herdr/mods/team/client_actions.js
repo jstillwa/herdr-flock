@@ -4,25 +4,23 @@ import { readTextFile } from "herdr";
 import { DEFAULT_UPGRADE_REPO } from "./toml.js";
 import {
   hasHubFeature,
-  isCanonicalMachine,
   isCanonicalTerminal,
-  normalizeMachineId,
   normalizeTerminalAddress,
 } from "./views/helpers/queue.js";
-import { parseJsonSafe, requireHubFeature } from "./client_transport.js";
+import { parseJsonSafe } from "./client_transport.js";
+import { hubDurableRequest } from "./client_contracts.js";
+import { recordConfirmedBeadDelete } from "./client_beads.js";
 import { teamClientStudioActions } from "./client_actions_studio.js";
 import { teamClientInboxActions } from "./client_actions_inbox.js";
+import {
+  ALL_STAGE_LABELS,
+  STAGE_NEEDS_HUMAN,
+  STAGE_REVIEW,
+  isStageLabel,
+} from "./constants.js";
 import { applyBeadProjectMutation } from "./views/helpers/preflight.js";
 
-const STAGE_LABELS = ["stage:review", "stage:needs-human", "stage:failed"];
-const LEGACY_STAGE_LABELS = ["review", "needs-human", "failed"];
-const ALL_STAGE_LABELS = [...STAGE_LABELS, ...LEGACY_STAGE_LABELS];
 const MOVE_TARGET_COLUMNS = new Set(["Ready", "In Progress", "Awaiting merge", "Review", "Needs You", "Done"]);
-
-function isStageOrLegacyLabel(label) {
-  const clean = String(label || "").trim();
-  return clean.startsWith("stage:") || LEGACY_STAGE_LABELS.includes(clean);
-}
 
 function collectStageLabelsToRemove(labels, exclude = null) {
   if (!Array.isArray(labels)) {
@@ -32,7 +30,7 @@ function collectStageLabelsToRemove(labels, exclude = null) {
   const out = [];
   for (const raw of labels) {
     const lbl = String(raw || "").trim();
-    if (lbl && lbl !== exclude && isStageOrLegacyLabel(lbl) && !seen.has(lbl)) {
+    if (lbl && lbl !== exclude && isStageLabel(lbl) && !seen.has(lbl)) {
       seen.add(lbl);
       out.push(lbl);
     }
@@ -45,7 +43,7 @@ function mergeStageRemoval(beadLabels, exclude = null) {
   const out = [];
   for (const raw of [...(Array.isArray(beadLabels) ? beadLabels : []), ...ALL_STAGE_LABELS]) {
     const lbl = String(raw || "").trim();
-    if (lbl && lbl !== exclude && isStageOrLegacyLabel(lbl) && !seen.has(lbl)) {
+    if (lbl && lbl !== exclude && isStageLabel(lbl) && !seen.has(lbl)) {
       seen.add(lbl);
       out.push(lbl);
     }
@@ -71,36 +69,6 @@ function normalizeMessageStatusBody(client, payload) {
     }
   }
   return body;
-}
-
-async function normalizeDurableTargetBody(client, payload, opts = {}) {
-  const body = { ...(payload || {}) };
-  if (body.machine !== undefined && body.machine !== null) {
-    const rawMach = String(body.machine).trim();
-    if (!rawMach) {
-      body.machine = "";
-    } else if (isCanonicalMachine(rawMach)) {
-      body.machine = rawMach;
-    } else {
-      if (!client.state.identityContext && client.state.identityStatus === "pending") {
-        await client.discoverIdentity(false, { throwOnError: false, ...opts }).catch(() => null);
-      }
-      const norm = normalizeMachineId(rawMach, client.state.identityContext);
-      if (!norm.ok || !isCanonicalMachine(norm.canonical)) {
-        const err = new Error(norm.error || `machine must be empty or canonical 'core:<id>', got '${rawMach}'`);
-        err.code = norm.code || "invalid_identity";
-        throw err;
-      }
-      body.machine = norm.canonical;
-    }
-  }
-  return body;
-}
-
-async function hubDurableRequest(client, method, path, payload, { feature = "", opts = {} } = {}) {
-  if (feature) requireHubFeature(client.state, feature);
-  const body = await normalizeDurableTargetBody(client, payload, opts);
-  return client.hubRequest(method, path, { body, feature, opts });
 }
 
 function extractUpdatesPayload(data, defaultRepo = DEFAULT_UPGRADE_REPO) {
@@ -239,13 +207,13 @@ export const teamClientActions = {
     if (targetCol === "Awaiting merge" || targetCol === "Review") {
       return this.updateBead(beadId, {
         status: "in_progress",
-        add_labels: ["stage:review"],
-        remove_labels: mergeStageRemoval(bead.labels, "stage:review"),
+        add_labels: [STAGE_REVIEW],
+        remove_labels: mergeStageRemoval(bead.labels, STAGE_REVIEW),
       }, opts);
     }
     return this.updateBead(beadId, {
-      add_labels: ["stage:needs-human"],
-      remove_labels: mergeStageRemoval(bead.labels, "stage:needs-human"),
+      add_labels: [STAGE_NEEDS_HUMAN],
+      remove_labels: mergeStageRemoval(bead.labels, STAGE_NEEDS_HUMAN),
     }, opts);
   },
 
@@ -297,10 +265,19 @@ export const teamClientActions = {
 
   async deleteBead(beadId, opts = {}) {
     if (!beadId) throw new Error("Missing bead id");
-    return this.bdRequest("POST", "/v0/beads/issues:delete", {
+    const res = await this.bdRequest("POST", "/v0/beads/issues:delete", {
       body: { ids: [beadId], actor: "operator", force: true },
       opts,
     });
+    recordConfirmedBeadDelete(this, beadId);
+    if (Array.isArray(this.state?.beads)) {
+      this.state.beads = this.state.beads.filter((b) => b?.id !== beadId);
+    }
+    if (this.state?.readyIds instanceof Set) {
+      this.state.readyIds.delete(beadId);
+    }
+    this.localMutationSeq = (this.localMutationSeq || 0) + 1;
+    return res;
   },
 
   async addBeadComment(id, text, author = "human", opts = {}) {

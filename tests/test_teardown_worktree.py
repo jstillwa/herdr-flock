@@ -302,13 +302,22 @@ def test_remove_worktree_refuses_unmerged_branch_and_unregistered_path(tmp_path:
     assert res_unm["branch_kept"] is True
     assert _branch_exists(repo, wt["branch"])
 
-    # Merged into base_branch succeeds even when main repo HEAD is on a different branch
+    # Merged into base_branch succeeds even when main repo HEAD is on an unrelated pre-merge branch (C-272)
+    pre_merge_head = subprocess.run(
+        ["git", "rev-parse", "main"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
     wt_m = create_worktree(str(repo), str(wt_root), "bd-otherhead", "rother11")
     _commit_file(Path(wt_m["worktree"]), "m.txt", "m\n", "merged into main")
     subprocess.run(
         ["git", "merge", "--no-ff", wt_m["branch"], "-m", "merge"], cwd=repo, check=True, capture_output=True
     )
-    subprocess.run(["git", "checkout", "-b", "unrelated-main-head"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "checkout", "-b", "unrelated-main-head", pre_merge_head], cwd=repo, check=True, capture_output=True
+    )
+    anc_check = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", wt_m["branch"], "HEAD"], cwd=repo, check=False, capture_output=True
+    )
+    assert anc_check.returncode != 0, "unrelated-main-head must not already contain merged branch"
     res_m = remove_worktree(
         str(repo),
         wt_m["worktree"],
@@ -319,6 +328,46 @@ def test_remove_worktree_refuses_unmerged_branch_and_unregistered_path(tmp_path:
     assert res_m["worktree_removed"] is True
     assert res_m["branch_deleted"] is True
     assert not _branch_exists(repo, wt_m["branch"])
+
+
+def test_git_template_isolates_inherited_git_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """C-267: get_or_create_git_template strips GIT_DIR/GIT_WORK_TREE so canary repos are never mutated."""
+    from tests._git_fixtures import get_or_create_git_template, sanitized_git_env, set_git_template_root
+
+    canary = tmp_path / "canary"
+    canary.mkdir()
+    clean_env = sanitized_git_env()
+    subprocess.run(["git", "init", "-b", "main"], cwd=canary, env=clean_env, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "canary@example.com"], cwd=canary, env=clean_env, check=True)
+    subprocess.run(["git", "config", "user.name", "Canary"], cwd=canary, env=clean_env, check=True)
+    (canary / "canary.txt").write_text("do not touch\n", encoding="utf-8")
+    subprocess.run(["git", "add", "canary.txt"], cwd=canary, env=clean_env, check=True)
+    subprocess.run(["git", "commit", "-m", "canary init"], cwd=canary, env=clean_env, check=True, capture_output=True)
+    canary_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=canary, env=clean_env, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    monkeypatch.setenv("GIT_DIR", str(canary / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(canary))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(canary / ".git" / "index"))
+    tpl_root = tmp_path / "tpl-root"
+    set_git_template_root(tpl_root)
+    try:
+        tpl_dir, tpl_head = get_or_create_git_template({"unique_c267.txt": "template\n"})
+        assert (tpl_dir / "unique_c267.txt").is_file()
+        assert tpl_head != canary_head
+    finally:
+        set_git_template_root(tmp_path / "tpl-reset")
+
+    after_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=canary, env=clean_env, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    after_status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=canary, env=clean_env, check=True, capture_output=True, text=True
+    ).stdout
+    assert after_head == canary_head
+    assert after_status == ""
+    assert not (canary / "unique_c267.txt").exists()
 
 
 def test_teardown_refuses_dirty_submodule_and_proceeds_when_clean(tmp_path: Path) -> None:

@@ -3,7 +3,7 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { makeSleepOpts, runHc } from "../../client_transport.js";
-import { btn, cancelBtn } from "../ui.js";
+import { btn, cancelBtn, requestHubRefresh } from "../ui.js";
 import {
   budgetToneColor,
   computeAgentBudget,
@@ -642,11 +642,7 @@ function renderUnlinkedAgentPane(view, cx, t, state, ctx, profiles, ed, currentT
                           ed.drawerLinkError = "";
                           ed.creatingForTerminal = "";
                           loadAgentIntoEditor(view, p, false);
-                          if (typeof view.refreshHubAfterMutation === "function") {
-                            await view.refreshHubAfterMutation().catch(() => null);
-                          } else {
-                            view.bumpRefresh();
-                          }
+                          requestHubRefresh(view);
                         } catch (err) {
                           ed.drawerLinkError = String(err?.message || err);
                         } finally {

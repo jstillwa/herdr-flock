@@ -470,3 +470,47 @@ test("views/ui: runBusy manages busy/error/status, forwards sleep, and honors is
   assert.equal(target.error, "");
   assert.equal(notifyCount, 3);
 });
+
+test("requestWithTimeout and fetchSnapshot reject malformed HTTP 200 JSON without wiping client state (C-201)", async () => {
+  resetHerdrTestEnv();
+  const origFetch = globalThis.fetch;
+  try {
+    const client = new clientMod.TeamClient();
+    client.configLoaded = true;
+    client.hubToken = "hub-tok";
+    client.state.hubOnline = true;
+    client.state.hasSynced = true;
+    client._hasSyncedHub = true;
+    client.state.hubFeatures = ["snapshot", "webhooks"];
+    client.state.runs = [{ id: "r-keep", status: "running" }];
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      text: async () => "<html>proxy login</html>",
+    });
+
+    await assert.rejects(
+      () => transportMod.fetchSnapshot("http://127.0.0.1:8421/snapshot", "tok", null, { retries: 0 }),
+      (err) => err?.code === "invalid_json" && err?.status === 200 && /Malformed JSON/.test(err.message),
+    );
+
+    // ExpectJson=false allows plain-text 200 responses (e.g., Slack "ok").
+    const plain = await transportMod.requestWithTimeout("http://example.invalid/hook", "", {
+      method: "POST",
+      body: { hi: true },
+      expectJson: false,
+      redactUrlPath: true,
+    });
+    assert.equal(plain.resp.status, 200);
+
+    // Strike 1 of malformed /snapshot preserves existing runs/features and hubOnline.
+    await client.refreshHubSnapshot({ force: true });
+    assert.equal(client.state.hubOnline, true);
+    assert.deepEqual(client.state.runs, [{ id: "r-keep", status: "running" }]);
+    assert.deepEqual(client.state.hubFeatures, ["snapshot", "webhooks"]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

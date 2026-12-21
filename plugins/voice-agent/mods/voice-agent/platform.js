@@ -1,6 +1,6 @@
 // Cross-platform Python, process-detach, timeout, hc, and text helpers for voice-agent.
 
-import { checking, exec, hc, window } from "herdr";
+import { checking, exec, hc, window, writeTextFile } from "herdr";
 
 export function pythonCandidates() {
   if (window()?.platform === "windows") {
@@ -33,12 +33,17 @@ export function detach(py, args) {
   return exec(py, ["-c", DETACH_PY, ...args]);
 }
 
-export function ensureDirs(py, dirs) {
-  return exec(py, [
-    "-c",
-    "import os, sys; [os.makedirs(p, exist_ok=True) for p in sys.argv[1:]]",
-    ...dirs,
-  ]).catch(() => null);
+export function ensureDirs(py, dirs, privateDirs = []) {
+  const pyCode = [
+    "import os, sys",
+    "priv = set(sys.argv[1].split(os.pathsep)) if sys.argv[1] else set()",
+    "for p in sys.argv[2:]:",
+    "    os.makedirs(p, exist_ok=True)",
+    "    if p in priv and sys.platform != 'win32':",
+    "        os.chmod(p, 0o700)",
+  ].join("\n");
+  const sep = window()?.platform === "windows" ? ";" : ":";
+  return exec(py, ["-c", pyCode, privateDirs.join(sep), ...dirs]).catch(() => null);
 }
 
 export function touchFile(py, path) {
@@ -132,8 +137,22 @@ export async function captureTerminal(terminal, asyncCx = null, lines = 350) {
   return cap?.code === 0 ? (cap.stdout ?? "").replace(/\0/g, "") : "";
 }
 
-export async function parseLastReply(py, binDir, rawCapture, timeoutMs = 45000) {
-  const ext = await exec(py, [`${binDir}/read_last.py`, rawCapture.slice(-16000)], { timeout: timeoutMs }).catch(() => null);
+export async function parseLastReply(py, binDir, rawCapture, timeoutMs = 45000, stateDir = null) {
+  const payload = String(rawCapture ?? "").slice(-16000);
+  const dir = stateDir || `${String(binDir || "").replace(/[\\/]+bin[\\/]*$/, "")}/state`;
+  const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const tmpPath = `${dir}/read-last-${nonce}.txt`;
+  let wrote = false;
+  let ext = null;
+  try {
+    await writeTextFile(tmpPath, payload, null);
+    wrote = true;
+    ext = await exec(py, [`${binDir}/read_last.py`, "--input-file", tmpPath], { timeout: timeoutMs }).catch(() => null);
+  } catch {
+    ext = null;
+  } finally {
+    if (wrote) await removeFile(py, tmpPath);
+  }
   let parsed = null;
   try { parsed = JSON.parse(ext?.stdout ?? ""); } catch {}
   const full = String(parsed?.full ?? "").trim();

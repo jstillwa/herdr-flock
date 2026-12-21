@@ -63,6 +63,7 @@ class _RecordingBdClient:
         self.labels_added: list[tuple[str, str]] = []
         self.labels_removed: list[tuple[str, str]] = []
         self.released: list[str] = []
+        self.release_calls: list[tuple[str, str | None, bool]] = []
         self.closed: list[tuple[str, str | None]] = []
         self.updated: list[tuple[str, dict[str, Any]]] = []
         self._seq = 0
@@ -122,9 +123,15 @@ class _RecordingBdClient:
             lbls = [x for x in (self.issues[issue_id].get("labels") or []) if x != label]
             self.issues[issue_id]["labels"] = lbls
 
-    def release_issue(self, issue_id: str, force: bool = False) -> None:
-        del force
+    def release_issue(
+        self,
+        issue_id: str,
+        *,
+        expected_assignee: str | None = None,
+        force: bool = False,
+    ) -> None:
         self.released.append(issue_id)
+        self.release_calls.append((issue_id, expected_assignee, force))
 
     def update_issue(self, issue_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         self.updated.append((issue_id, dict(patch)))
@@ -1231,5 +1238,88 @@ def test_migration_v34_rehearsal_preserves_existing_runs_and_proposals(tmp_path:
         assert old_prop["target_audience"] == "operator"
         assert old_prop["lead_addr"] == ""
         assert old_prop["escalation_note"] == ""
+    finally:
+        store.close()
+
+
+def test_shepherd_digest_empty_window_omits_stale_messages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import herdr_team._copilot_digest_retro as digest_mod
+    from herdr_team.shepherd_copilot import generate_shepherd_digest
+
+    app = create_app(
+        db_path=tmp_path / "digest_empty_window.db",
+        hub_token=HUB_TOKEN,
+        hub_machine=CORE_LOCAL,
+        start_scheduler=False,
+    )
+    store: HubStore = app.state.store
+    captured_prompts: list[str] = []
+    try:
+        old_msg = store.post_message(
+            from_addr="webhook",
+            to_addr=f"{CORE_LOCAL}/t1",
+            body="STALE_WEBHOOK_SECRET_EXCERPT failed 24h ago",
+            kind="webhook",
+            project="alpha",
+            status="failed",
+        )
+        with store.db.tx() as conn:
+            conn.execute(
+                "UPDATE messages SET created_at = '2020-01-01T00:00:00Z' WHERE id = ?",
+                (old_msg["id"],),
+            )
+
+        def _fake_llm(prompt: str, **_: Any) -> dict[str, Any]:
+            captured_prompts.append(prompt)
+            return {"highlights": ["quiet hour"]}
+
+        monkeypatch.setattr(digest_mod, "_try_copilot_llm_json", _fake_llm)
+        note = generate_shepherd_digest(store, project="alpha", since_hours=1, no_llm=False)
+        assert "0 recent (0 failed deliveries)" in note["body"]
+        assert "STALE_WEBHOOK_SECRET_EXCERPT" not in note["body"]
+        assert note["contains_untrusted"] is False
+        assert len(captured_prompts) == 1
+        assert "STALE_WEBHOOK_SECRET_EXCERPT" not in captured_prompts[0]
+    finally:
+        store.close()
+
+
+def test_bead_close_retro_keeps_all_distinct_deterministic_rules(tmp_path: Path) -> None:
+    from herdr_team.shepherd_copilot import run_bead_close_retro
+
+    shared_prefix = "Always validate repository boundaries before writing"
+    bd = _RecordingBdClient(
+        {
+            "bd-multi-rule": {
+                "id": "bd-multi-rule",
+                "title": "Multi-rule retro",
+                "status": "closed",
+                "labels": ["project:sec"],
+                "comments": [
+                    {"body": f"Rule: {shared_prefix} markdown files."},
+                    {"body": f"Rule: {shared_prefix} sqlite backups."},
+                    {"body": f"Rule:   {shared_prefix.lower()}   markdown files."},
+                ],
+            }
+        }
+    )
+    app = create_app(
+        db_path=tmp_path / "retro_multi.db",
+        hub_token=HUB_TOKEN,
+        bd_client=bd,
+        hub_machine=CORE_LOCAL,
+        start_scheduler=False,
+    )
+    store: HubStore = app.state.store
+    try:
+        res = run_bead_close_retro(store, bead_id="bd-multi-rule", bd_client=bd, no_llm=True)
+        props = store.list_copilot_proposals(kind="context_rule", status="pending")
+        assert len(res["proposed_rules"]) == 2
+        assert len(props) == 2
+        titles = {p["title"] for p in props}
+        assert len(titles) == 2
+        summaries = {p["summary"] for p in props}
+        assert any("markdown files." in s for s in summaries)
+        assert any("sqlite backups." in s for s in summaries)
     finally:
         store.close()

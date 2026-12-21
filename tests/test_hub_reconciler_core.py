@@ -953,3 +953,153 @@ def test_reconcile_tick_contract_and_direct_helper_invocation(tmp_path: Path) ->
         assert escalations == []
     finally:
         store.close()
+
+
+def test_reconcile_starting_adoption_failure_never_reobserves_previous_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from herdr_team.hub import reconciler as rec_mod
+    from herdr_team.hub.reconciler import ReconcileTick
+    from herdr_team.terminals import TerminalIndex
+
+    def _make_tick(
+        store: HubStore, snap: dict[str, Any], active_runs: list[dict[str, Any]], now_dt: datetime
+    ) -> ReconcileTick:
+        index = TerminalIndex.from_snapshot(snap, hub_machine="dev-host-1")
+        return ReconcileTick(
+            store=store,
+            index=index,
+            hub_machine="dev-host-1",
+            local_machine=index.default_local,
+            visible_machines=index.visible_machines,
+            complete_machines=None,
+            reconcilable_machines=index.visible_machines,
+            all_active_runs=active_runs,
+            now_dt=now_dt,
+            now_iso=now_dt.isoformat(),
+            idle_watchdog_sec=60,
+            working_watchdog_sec=600,
+            loop_watchdog_count=5,
+            stall_watchdog_sec=300,
+            stall_auto_interrupt=False,
+            bead_lease_sec=600,
+            breaker_interrupt_sec=120,
+            breaker_release_sec=120,
+            starting_timeout_sec=0.0,
+            running_grace_sec=15.0,
+            crash_rearm_cooldown_sec=120.0,
+        )
+
+    store = HubStore(tmp_path / "adopt_starting.db")
+    try:
+        from herdr_team.hub import _reconciler_leases as leases_mod
+
+        # Call site 1: try_adopt_starting_run with [run_ok, run_mismatch, run_none, run_exc].
+        _, run_ok = store.create_run_intent(bead_id="bd-ok-1", agent="coder", machine="dev-host-1")
+        _, run_mismatch = store.create_run_intent(
+            bead_id="bd-bad-mis",
+            agent="coder",
+            machine="dev-host-1",
+            terminal="dev-host-1/t99",
+        )
+        _, run_none = store.create_run_intent(bead_id="bd-bad-none", agent="coder", machine="dev-host-1")
+        _, run_exc = store.create_run_intent(bead_id="bd-bad-exc", agent="coder", machine="dev-host-1")
+
+        snap1: dict[str, Any] = {
+            "machines": [],
+            "terminals": [
+                {
+                    "address": "t1",
+                    "state": "live",
+                    "status": "working",
+                    "turn": 1,
+                    "agent": "pi",
+                    "labels": {"team.run": run_ok["id"]},
+                },
+                {
+                    "address": "t2",
+                    "state": "live",
+                    "status": "working",
+                    "turn": 1,
+                    "agent": "pi",
+                    "labels": {"team.run": run_mismatch["id"]},
+                },
+                {
+                    "address": "t3",
+                    "state": "live",
+                    "status": "working",
+                    "turn": 1,
+                    "agent": "pi",
+                    "labels": {"team.run": run_none["id"]},
+                },
+                {
+                    "address": "t4",
+                    "state": "live",
+                    "status": "working",
+                    "turn": 1,
+                    "agent": "pi",
+                    "labels": {"team.run": run_exc["id"]},
+                },
+            ],
+        }
+
+        # Call site 2: timeout fallback adopt_starting_run_with_terminal with unlabeled terminals.
+        _, run_ok2 = store.create_run_intent(
+            bead_id="bd-ok-2",
+            agent="coder",
+            machine="dev-host-1",
+            terminal="dev-host-1/t11",
+        )
+        _, run_none2 = store.create_run_intent(
+            bead_id="bd-bad-none-2",
+            agent="coder",
+            machine="dev-host-1",
+            terminal="dev-host-1/t12",
+        )
+        _, run_exc2 = store.create_run_intent(
+            bead_id="bd-bad-exc-2",
+            agent="coder",
+            machine="dev-host-1",
+            terminal="dev-host-1/t13",
+        )
+
+        snap2 = realistic_snapshot(
+            terminals=[
+                {"address": "t11", "state": "live", "status": "working", "turn": 1, "agent": "pi"},
+                {"address": "t12", "state": "live", "status": "working", "turn": 1, "agent": "pi"},
+                {"address": "t13", "state": "live", "status": "working", "turn": 1, "agent": "pi"},
+            ],
+        )
+
+        orig_adopt = store.adopt_starting_run
+
+        def flaky_adopt(run_id: str, *, terminal: str, updated_at: str) -> dict[str, Any] | None:
+            if run_id in {run_none["id"], run_none2["id"]}:
+                return None
+            if run_id in {run_exc["id"], run_exc2["id"]}:
+                raise RuntimeError("adopt boom")
+            return orig_adopt(run_id, terminal=terminal, updated_at=updated_at)
+
+        monkeypatch.setattr(store, "adopt_starting_run", flaky_adopt)
+
+        now_dt = datetime.fromisoformat(run_ok["started_at"]) + timedelta(seconds=10)
+        tick1 = _make_tick(store, snap1, [run_ok, run_mismatch, run_none, run_exc], now_dt)
+        for run in (run_ok, run_mismatch, run_none, run_exc):
+            assert rec_mod._reconcile_active_run(tick1, run) == 1
+        assert [r["id"] for r in tick1.adopted_runs] == [run_ok["id"]]
+        assert [obs["run"]["id"] for obs in tick1.live_observations] == [run_ok["id"]]
+        assert len(tick1.errors) == 2
+        renewed1, _, _, _ = leases_mod.process_leases_and_breakers(tick1)
+        assert renewed1 == ["bd-ok-1"]
+
+        tick2 = _make_tick(store, snap2, [run_ok2, run_none2, run_exc2], now_dt)
+        for run in (run_ok2, run_none2, run_exc2):
+            assert rec_mod._reconcile_active_run(tick2, run) == 1
+        assert [r["id"] for r in tick2.adopted_runs] == [run_ok2["id"]]
+        assert [obs["run"]["id"] for obs in tick2.live_observations] == [run_ok2["id"]]
+        assert len(tick2.errors) == 1
+        renewed2, _, _, _ = leases_mod.process_leases_and_breakers(tick2)
+        assert renewed2 == ["bd-ok-2"]
+    finally:
+        store.close()

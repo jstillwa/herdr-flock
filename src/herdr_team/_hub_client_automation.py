@@ -73,6 +73,7 @@ class AutomationsClient:
         project: str = "",
         bypass_permissions: bool = False,
         allow_unscoped: bool = False,
+        no_worktree: bool = False,
         auto_merge: bool = False,
         max_concurrent_runs: int | None = None,
     ) -> dict[str, Any]:
@@ -90,6 +91,7 @@ class AutomationsClient:
             "project": project,
             "bypass_permissions": bypass_permissions,
             "allow_unscoped": allow_unscoped,
+            "no_worktree": no_worktree,
             "auto_merge": auto_merge,
         }
         if max_concurrent_runs is not None:

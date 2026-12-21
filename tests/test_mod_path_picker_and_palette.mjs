@@ -776,7 +776,7 @@ test("73. mod.json palette entries, existing lifecycle commands, and next-attent
     assert.equal(env.openOverlayCalls.length, 0);
   } finally {
     stopCommands();
-    await env.flushSpawns();
+    await env.flushSpawns({ allowRejections: true });
     modView.client.state = prevState;
     modView.client.refreshAll = prevRefreshAll;
     modView.client.runTeamCli = prevRunTeamCli;

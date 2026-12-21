@@ -94,18 +94,6 @@ def visible_machines_from_snapshot(
     return local_machine, visible
 
 
-def infer_local_machine_for_snapshot(
-    snapshot: dict[str, Any],
-    *,
-    hub_machine: str = "local",
-    hostname: str | None = None,
-) -> str:
-    """Return explicit observer/local machine from snapshot without hostname guessing."""
-    del hub_machine, hostname
-    existing = str(snapshot.get("observer_machine") or snapshot.get("local_machine") or "").strip()
-    return existing or "local"
-
-
 def terminal_machine(
     term: dict[str, Any],
     snapshot_local: str = "",

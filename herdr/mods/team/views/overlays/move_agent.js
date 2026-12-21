@@ -4,7 +4,7 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState } from "gpui-base";
 import { agents, checking, closeOverlay, machines, notify, openOverlay, props, terminals } from "herdr";
 import { HARNESSES } from "../../constants.js";
-import { bindField, btn, checkboxRow, fieldLabel, inputBox, pill, setField } from "../ui.js";
+import { bindField, btn, checkboxRow, fieldLabel, inputBox, pill, setField, requestHubRefresh } from "../ui.js";
 import { createDropdownSearchState } from "../dropdown.js";
 import { createPathBrowseState, renderPathInput } from "../path_picker.js";
 import { bypassHintForHarness } from "../agent_editor/form.js";
@@ -219,11 +219,7 @@ function submitMoveAgent(view, evCx, ov, ovId) {
     extractTerminal: (res) =>
       String(res?.data?.terminal || res?.data?.lead?.terminal || res?.data?.run?.terminal || "").trim(),
     onSuccess: async (res, _asyncCx, sleepOpts) => {
-      if (typeof view?.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view?.bumpRefresh?.();
-      }
+      requestHubRefresh(view);
       const data = res?.data || {};
       const destMach = String(data?.destination?.machine || ov.machine || "local").trim();
       const newTerminal = String(data?.terminal || data?.lead?.terminal || "").trim();

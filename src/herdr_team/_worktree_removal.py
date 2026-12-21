@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from herdr_team._worktree_probe import (
+    _DISALLOWED_BRANCH_REFS,
+    GIT_STATUS_PORCELAIN_ALL,
     WorktreeError,
     _is_local,
     _run_checked,
@@ -14,13 +16,12 @@ from herdr_team._worktree_probe import (
     is_missing_directory_message,
     is_missing_worktree_message,
     probe_worktree_status,
+    qualify_local_branch_ref,
 )
 from herdr_team._worktree_probe import (
     parse_worktree_list_porcelain as _parse_worktree_list_porcelain,
 )
 from herdr_team.herdr import HcRunner
-
-_DISALLOWED_BRANCH_REFS = frozenset({"HEAD", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD"})
 
 
 def inspect_branch_status(
@@ -37,17 +38,21 @@ def inspect_branch_status(
     clean_repo = (repo or "").strip()
     clean_base_branch = (base_branch or "").strip()
     clean_base_commit = (base_commit or "").strip()
-    target = clean_base_branch or "HEAD"
-    if (
-        not clean_branch
-        or not clean_repo
-        or clean_branch in _DISALLOWED_BRANCH_REFS
-        or clean_branch.startswith("-")
-        or target.startswith("-")
-    ):
+    if not clean_branch or not clean_repo:
+        return {"branch_exists": False, "merged": False, "unmerged_commit_count": 0, "unmerged_count_known": False}
+    try:
+        ref_name = qualify_local_branch_ref(clean_branch)
+    except WorktreeError:
         return {"branch_exists": False, "merged": False, "unmerged_commit_count": 0, "unmerged_count_known": False}
 
-    ref_name = f"refs/heads/{clean_branch}"
+    if not clean_base_branch or clean_base_branch == "HEAD":
+        target_ref = "HEAD"
+    else:
+        try:
+            target_ref = qualify_local_branch_ref(clean_base_branch)
+        except WorktreeError:
+            return {"branch_exists": False, "merged": False, "unmerged_commit_count": 0, "unmerged_count_known": False}
+
     try:
         ref_proc = _run_cmd(
             ["git", "show-ref", "--verify", "--quiet", ref_name],
@@ -58,29 +63,40 @@ def inspect_branch_status(
         if int(getattr(ref_proc, "returncode", 1)) != 0:
             return {"branch_exists": False, "merged": False, "unmerged_commit_count": 0, "unmerged_count_known": False}
 
-        anc_proc = _run_cmd(
-            ["git", "merge-base", "--is-ancestor", ref_name, target],
-            machine=machine,
-            cwd=clean_repo,
-            runner=runner,
-        )
-        if int(getattr(anc_proc, "returncode", 1)) == 0:
-            return {"branch_exists": True, "merged": True, "unmerged_commit_count": 0, "unmerged_count_known": True}
+        target_verified = target_ref == "HEAD"
+        if target_ref and target_ref != "HEAD":
+            target_proc = _run_cmd(
+                ["git", "show-ref", "--verify", "--quiet", target_ref],
+                machine=machine,
+                cwd=clean_repo,
+                runner=runner,
+            )
+            target_verified = int(getattr(target_proc, "returncode", 1)) == 0
 
-        count_proc = _run_cmd(
-            ["git", "rev-list", "--count", f"{target}..{ref_name}"],
-            machine=machine,
-            cwd=clean_repo,
-            runner=runner,
-        )
-        if int(getattr(count_proc, "returncode", 1)) == 0:
-            raw_cnt = (getattr(count_proc, "stdout", "") or "").strip()
-            return {
-                "branch_exists": True,
-                "merged": False,
-                "unmerged_commit_count": int(raw_cnt) if raw_cnt.isdigit() else 0,
-                "unmerged_count_known": raw_cnt.isdigit(),
-            }
+        if target_verified:
+            anc_proc = _run_cmd(
+                ["git", "merge-base", "--is-ancestor", ref_name, target_ref],
+                machine=machine,
+                cwd=clean_repo,
+                runner=runner,
+            )
+            if int(getattr(anc_proc, "returncode", 1)) == 0:
+                return {"branch_exists": True, "merged": True, "unmerged_commit_count": 0, "unmerged_count_known": True}
+
+            count_proc = _run_cmd(
+                ["git", "rev-list", "--count", f"{target_ref}..{ref_name}"],
+                machine=machine,
+                cwd=clean_repo,
+                runner=runner,
+            )
+            if int(getattr(count_proc, "returncode", 1)) == 0:
+                raw_cnt = (getattr(count_proc, "stdout", "") or "").strip()
+                return {
+                    "branch_exists": True,
+                    "merged": False,
+                    "unmerged_commit_count": int(raw_cnt) if raw_cnt.isdigit() else 0,
+                    "unmerged_count_known": raw_cnt.isdigit(),
+                }
 
         if clean_base_commit and not clean_base_commit.startswith("-"):
             fb_proc = _run_cmd(
@@ -543,11 +559,11 @@ def _inspect_residual_dirty_paths(
             seen.add(p)
             paths.append(p)
 
-    top_status = _run_checked(["git", "status", "--porcelain", "--ignore-submodules=none"], **kw)
+    top_status = _run_checked(list(GIT_STATUS_PORCELAIN_ALL), **kw)
     for line in top_status.splitlines():
         _add(_parse_porcelain_path(line))
 
-    sub_cmd = ["git", "submodule", "foreach", "--recursive", "git", "status", "--porcelain", "--ignore-submodules=none"]
+    sub_cmd = ["git", "submodule", "foreach", "--recursive", *GIT_STATUS_PORCELAIN_ALL]
     current_sub = ""
     for raw_line in _run_checked(sub_cmd, **kw).splitlines():
         line = raw_line.rstrip("\r\n")

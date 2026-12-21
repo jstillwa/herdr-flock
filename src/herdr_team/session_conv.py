@@ -181,11 +181,6 @@ def merge_consecutive_roles(turns: Sequence[Turn]) -> list[Turn]:
     return out
 
 
-def merge(turns: Sequence[Turn]) -> list[Turn]:
-    """Alias for merge_consecutive_roles."""
-    return merge_consecutive_roles(turns)
-
-
 def omitted_note(count: int) -> Turn:
     """Return the user turn placed ahead of a budget-capped conversation log."""
     return Turn(origin="herdr-move", role="user", text=f"[herdr-move] {count} earlier turns omitted")

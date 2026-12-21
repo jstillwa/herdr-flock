@@ -589,6 +589,8 @@ test("71. Async races, render allocations, dropdown folder search, hydrator pres
     await env.flushSpawns();
     assert.equal(auView.auto.status, "Saved schedule", "background re-hydration must preserve st.status");
 
+    const { _resetDiagLogForTests, getRecentDiagEvents } = await import("../herdr/mods/team/diag_log.js");
+    _resetDiagLogForTests();
     const throwingHydrator = uiMod.createAsyncHydrator(
       (k) => k,
       () => {
@@ -598,6 +600,11 @@ test("71. Async races, render allocations, dropdown folder search, hydrator pres
     throwingHydrator(env.createCx(), "k1");
     await env.flushSpawns();
     assert.equal(throwingHydrator.isPending(), false);
+    const hydrateErr = getRecentDiagEvents().find((e) => e.event === "hydrate_error");
+    assert.ok(hydrateErr, "createAsyncHydrator must record hydrate_error instead of swallowing silently");
+    assert.equal(hydrateErr.level, "error");
+    assert.equal(hydrateErr.target, "k1");
+    assert.match(hydrateErr.detail, /boom/);
   }
 
   // 7. Room composer shows Switch to Steer only for send delivery errors, never offline/cancel errors
@@ -637,4 +644,57 @@ test("71. Async races, render allocations, dropdown folder search, hydrator pres
     compTree = renderWithGuard(env, () => roomMod.renderRoomComposer(compView, env.createCx(), env.theme, st));
     assert.ok(findById(compTree, "room-composer-switch-steer"), "delivery error must offer Switch to Steer");
   }
+});
+
+test("detached completeActiveBead(done) guards drawer writes when drawer switches to another bead (C-194)", async () => {
+  const env = resetHerdrTestEnv();
+  const detailA = { id: "bead-A", title: "Bead A", status: "closed" };
+  const detailB = { id: "bead-B", title: "Bead B", status: "in_progress" };
+  const state = makeBaseState({ beads: [detailA, detailB] });
+  const view = createView("room-drawer", {}, state);
+  view.client._hasBgLoop = true;
+  const bgTasks = [];
+  view.client.enqueueBgTask = (fn) => bgTasks.push(fn);
+
+  // Success path: complete bead-A while switching drawer to bead-B mid-flight.
+  view.drawerTargetBeadId = "bead-A";
+  view.drawerBeadId = "bead-A";
+  view.drawerBeadDetail = { id: "bead-A", title: "Old A", status: "open" };
+  view.drawerError = "";
+  let resolveCliA = null;
+  const spliced = [];
+  view.client.runTeamCli = () => new Promise((resolve) => { resolveCliA = resolve; });
+  view.client.getBeadDetail = async () => detailA;
+  view.client.spliceBead = (b) => spliced.push(b);
+
+  lifecycleMod.completeActiveBead(view, env.createCx(), "bead-A", "done");
+  assert.equal(bgTasks.length, 1);
+  view.drawerTargetBeadId = "bead-B";
+  view.drawerBeadId = "bead-B";
+  view.drawerBeadDetail = detailB;
+  view.drawerError = "bead-B error";
+
+  const bgDone1 = bgTasks.shift()();
+  resolveCliA({ ok: true, data: { outcome: "review", verification_gate: { reason: "gate blocked A" } } });
+  await bgDone1;
+  assert.equal(view.drawerBeadId, "bead-B");
+  assert.equal(view.drawerBeadDetail, detailB);
+  assert.equal(view.drawerError, "bead-B error");
+  assert.deepEqual(spliced, [detailA], "shared bead cache must still update bead-A");
+
+  // Failure path: complete bead-A fails after switching to bead-B -> bead-B drawerError preserved.
+  view.drawerTargetBeadId = "bead-A";
+  view.drawerBeadId = "bead-A";
+  let resolveCliFail = null;
+  view.client.runTeamCli = () => new Promise((resolve) => { resolveCliFail = resolve; });
+  lifecycleMod.completeActiveBead(view, env.createCx(), "bead-A", "done");
+  view.drawerTargetBeadId = "bead-B";
+  view.drawerBeadId = "bead-B";
+  view.drawerBeadDetail = detailB;
+  view.drawerError = "keep B error";
+  const bgDone2 = bgTasks.shift()();
+  resolveCliFail({ ok: false, error: "bead-A failed" });
+  await bgDone2;
+  assert.equal(view.drawerError, "keep B error");
+  assert.equal(view.drawerBeadDetail, detailB);
 });

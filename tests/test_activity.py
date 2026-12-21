@@ -215,10 +215,20 @@ def test_detect_claude_open_subagents_tail_and_resolution(tmp_path: Path) -> Non
     assert closed_res["bg_jobs"] == 0
     assert closed_res["summary"] == ""
 
-    # Stale file beyond max_age_sec -> ignored
+    # Stale open session beyond max_age_sec -> non-zero while fresh, ignored once aged (C-278)
+    stale_cwd = "/work/stale-repo"
+    stale_proj_dir = tmp_path / encode_claude_project_dir(stale_cwd)
+    stale_proj_dir.mkdir(parents=True)
+    stale_jsonl = stale_proj_dir / "session-open.jsonl"
+    stale_jsonl.write_text("\n".join(tail_open) + "\n", encoding="utf-8")
+
+    fresh_open = detect_claude_open_subagents(stale_cwd, claude_projects_dir=tmp_path, max_age_sec=1200)
+    assert fresh_open["subagents"] == 1
+    assert fresh_open["bg_jobs"] == 1
+
     old_ts = time.time() - 3600
-    os.utime(jsonl_path, (old_ts, old_ts))
-    stale_res = detect_claude_open_subagents(cwd, claude_projects_dir=tmp_path, max_age_sec=1200)
+    os.utime(stale_jsonl, (old_ts, old_ts))
+    stale_res = detect_claude_open_subagents(stale_cwd, claude_projects_dir=tmp_path, max_age_sec=1200)
     assert stale_res == {"subagents": 0, "bg_jobs": 0, "summary": ""}
 
 

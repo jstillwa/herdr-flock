@@ -12,6 +12,7 @@ import {
   collectText,
   renderWithGuard,
   assertVisitedTooltips,
+  makeBaseIdentityCtx,
   createView as _createView,
 } from "./_mod_test_helpers.mjs";
 
@@ -116,6 +117,8 @@ test("2. Board renders Runbook button, epic Plan>Build>Review>Verify progress st
     hubOnline: true,
     bdOnline: true,
     hubFeatures: ["snapshot", "runbooks"],
+    identityStatus: "ready",
+    identityContext: makeBaseIdentityCtx("dev-box-01"),
     runbooks: [SAMPLE_RUNBOOK],
     runbookRuns: [{ id: "rbr-1", runbook_slug: "bugfix", epic_id: "herdr-e1", phases: SAMPLE_RUNBOOK.phases }],
     beads: [
@@ -167,6 +170,8 @@ test("3. Runbook Launch overlay previews dry-run DAG/slots/worktrees and Bead De
     hubOnline: true,
     bdOnline: true,
     hubFeatures: ["snapshot", "runbooks"],
+    identityStatus: "ready",
+    identityContext: makeBaseIdentityCtx("dev-box-01"),
     runbooks: [SAMPLE_RUNBOOK],
     runbookRuns: [{ id: "rbr-1", runbook_slug: "bugfix", epic_id: "herdr-e1", phases: SAMPLE_RUNBOOK.phases }],
     beads: [
@@ -472,4 +477,85 @@ test("5. Runbook Launch pins selector and unsupported warning outside ov-rb-body
   assert.ok(listTwo._calls.some(([m]) => m === "flex_none"));
   assert.equal(listTwo._calls.find(([m]) => m === "h")?.[1]?.[0], 108, "2 runbooks with description should compute 108px height");
   assert.deepEqual(walkScroll(treeTwo, ""), []);
+});
+
+test("6. previewRunbook and launchRunbook canonicalize local machine and reject unknown Desktop aliases (C-227)", async () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = makeBaseIdentityCtx("dev-box-01");
+  const view = createView(env, "panel", {
+    hubOnline: true,
+    bdOnline: true,
+    hubFeatures: ["snapshot", "runbooks"],
+    identityStatus: "ready",
+    identityContext: idCtx,
+  });
+
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    sent.push({ url: String(url), body: init.body ? JSON.parse(init.body) : null });
+    return { ok: true, status: 200, text: async () => JSON.stringify({ epic_id: "herdr-e99", beads: [] }) };
+  };
+  try {
+    await view.client.previewRunbook("bugfix", { title: "Auth", machine: "local" });
+    await view.client.launchRunbook("bugfix", { title: "Auth", machine: "local" });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].body.machine, idCtx.ownMachine);
+    assert.equal(sent[1].body.machine, idCtx.ownMachine);
+
+    await assert.rejects(
+      () => view.client.launchRunbook("bugfix", { title: "Auth", machine: "ghost-alias" }),
+      (err) => err?.code === "invalid_identity",
+    );
+    assert.equal(sent.length, 2, "unknown Desktop alias must be rejected before sending HTTP POST");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("7. saveRunbook validates hub-returned slug before mirror write and deleteRunbook syncs local runbooks (F-084, C-235)", async () => {
+  const env = resetHerdrTestEnv();
+  const idCtx = makeBaseIdentityCtx("dev-box-01");
+  const view = createView(env, "panel", {
+    hubOnline: true,
+    bdOnline: true,
+    hubFeatures: ["snapshot", "runbooks"],
+    identityStatus: "ready",
+    identityContext: idCtx,
+    runbooks: [],
+  });
+
+  const origFetch = globalThis.fetch;
+  let nextSlug = "../escape";
+  globalThis.fetch = async (_url, init = {}) => {
+    if (init.method === "DELETE") {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ deleted: true }) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ slug: nextSlug, name: "RB", yaml: "slug: rb\n" }),
+    };
+  };
+  env.execImpl = async () => ({ code: 0, stdout: JSON.stringify({ synced: [], removed: ["good-rb"] }), stderr: "" });
+  try {
+    await assert.rejects(
+      () => view.client.saveRunbook({ slug: "good-rb", name: "RB" }),
+      /Invalid runbook slug '\.\.\/escape'/,
+    );
+    assert.equal(env.writeTextFileCalls.length, 0, "unsafe hub-returned slug must not write local mirror");
+    assert.equal(view.client.state.runbooks.length, 0, "unsafe hub-returned slug must not enter client state");
+
+    nextSlug = "good-rb";
+    await view.client.saveRunbook({ slug: "good-rb", name: "RB" });
+    const rbPath = `${env.home}/.config/herdr-team/runbooks/good-rb.yaml`;
+    const manifestPath = `${env.home}/.config/herdr-team/runbooks/.herdr-sync.json`;
+    assert.equal(env.files.get(rbPath), "slug: rb\n");
+    assert.deepEqual(JSON.parse(env.files.get(manifestPath)), { version: 1, managed: ["good-rb.yaml"] });
+
+    await view.client.deleteRunbook("good-rb");
+    assert.deepEqual(env.execCalls.map((c) => c.args), [["runbooks", "sync", "--json"]]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

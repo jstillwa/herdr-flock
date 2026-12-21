@@ -10,7 +10,6 @@ from herdr_team._terminal_helpers import (
     _iter_snapshot_machines,
     extract_status,
     format_terminal_addr,
-    infer_local_machine_for_snapshot,
     is_live_terminal,
     local_send_addr,
     normalize_repo_path,
@@ -53,12 +52,14 @@ from herdr_team.identity import (
 )
 
 SHEPHERD_LABEL = "team.shepherd"
+SHELL_AGENTS: frozenset[str] = frozenset({"sh", "bash", "zsh", "fish", "pwsh", "dash", "nu", "ksh", "csh", "tcsh"})
 
 __all__ = [
     "HUMAN_SENTINEL",
     "IDENTITY_CAPABILITY",
     "IDENTITY_VERSION",
     "SERVICE_SENDERS",
+    "SHELL_AGENTS",
     "SHEPHERD_LABEL",
     "IdentityCache",
     "IdentityContext",
@@ -77,7 +78,6 @@ __all__ = [
     "format_canonical_machine",
     "format_canonical_terminal",
     "format_terminal_addr",
-    "infer_local_machine_for_snapshot",
     "is_canonical_machine",
     "is_canonical_terminal",
     "is_live_terminal",

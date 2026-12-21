@@ -2,50 +2,42 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from herdr_team.core.errors import _Conflict
+from herdr_team.core.stage_labels import FAILED_LABELS, NEEDS_HUMAN_LABELS
 from herdr_team.core.time import _parse_iso
-from herdr_team.hub._reconciler_exit_and_lead import (
-    _SHELL_AGENTS,
-    is_lead_target_live,
+from herdr_team.hub._bd_ops import (
+    filter_removable_bd_labels as _filter_removable_bd_labels,
 )
+from herdr_team.hub._bd_ops import (
+    get_issue_brief as _get_bd_issue_brief,
+)
+from herdr_team.hub._reconciler_exit_and_lead import is_lead_target_live
 from herdr_team.hub._reconciler_exit_and_lead import (
     is_live_worker_terminal as _is_live_worker_terminal,
 )
 from herdr_team.hub._reconciler_watchdog import ReconcileTick
 from herdr_team.identity import InvalidIdentityError
-from herdr_team.terminals import extract_status
+from herdr_team.terminals import SHELL_AGENTS, extract_status
+
+_CHAIN_DISPATCH_SINK: ContextVar[Callable[[str, dict[str, Any]], None] | None] = ContextVar(
+    "herdr_chain_dispatch_sink",
+    default=None,
+)
 
 
-def _get_bd_issue_brief(bd_client: Any, bead_id: str) -> dict[str, Any] | None:
-    """Fetch a bead issue dict without comments when bd_client supports get_issue."""
-    get_issue = getattr(bd_client, "get_issue", None)
-    if not callable(get_issue):
-        return None
+@contextmanager
+def bind_chain_dispatch_sink(sink: Callable[[str, dict[str, Any]], None] | None):
+    """Temporarily bind an async chain recovery dispatcher for the current reconciler tick."""
+    token = _CHAIN_DISPATCH_SINK.set(sink)
     try:
-        issue = get_issue(bead_id, include_comments=False)
-    except TypeError:
-        issue = get_issue(bead_id)
-    return issue if isinstance(issue, dict) else None
-
-
-def _filter_removable_bd_labels(
-    bd_client: Any,
-    bead_id: str,
-    candidates: Sequence[str],
-    *,
-    fallback: Sequence[str] | None = None,
-) -> list[str]:
-    """Return labels from `candidates` currently present on an open bead, or [] if closed."""
-    issue = _get_bd_issue_brief(bd_client, bead_id)
-    if issue is None:
-        return list(candidates if fallback is None else fallback)
-    if str(issue.get("status") or "").strip().lower() == "closed":
-        return []
-    present = set(issue.get("labels") or ())
-    return [lbl for lbl in candidates if lbl in present]
+        yield
+    finally:
+        _CHAIN_DISPATCH_SINK.reset(token)
 
 
 def _is_delivered_after(delivered_at: str, created_at: str) -> bool:
@@ -88,7 +80,7 @@ def _reconcile_pending_question_terminal_replies(tick: ReconcileTick) -> list[di
         if (
             live_term is None
             or live_term.get("state") != "live"
-            or str(live_term.get("agent") or "").strip().lower() in _SHELL_AGENTS
+            or str(live_term.get("agent") or "").strip().lower() in SHELL_AGENTS
         ):
             continue
         if tick.index._term_machine_id(live_term) not in tick.reconcilable_machines:
@@ -146,7 +138,7 @@ def _reconcile_pending_question_terminal_replies(tick: ReconcileTick) -> list[di
                     labels_to_remove = _filter_removable_bd_labels(
                         tick.bd_client,
                         bead_id,
-                        ("stage:needs-human", "needs-human"),
+                        NEEDS_HUMAN_LABELS,
                     )
                     for lbl in labels_to_remove:
                         tick.bd_client.remove_label(bead_id, lbl)
@@ -179,8 +171,8 @@ def _heal_live_exited_runs(
                     labels_to_remove = _filter_removable_bd_labels(
                         tick.bd_client,
                         run["bead_id"],
-                        ("stage:failed", "failed"),
-                        fallback=("stage:failed",),
+                        FAILED_LABELS,
+                        fallback=(FAILED_LABELS[0],),
                     )
                     for lbl in labels_to_remove:
                         tick.bd_client.remove_label(run["bead_id"], lbl)
@@ -231,6 +223,7 @@ def _process_exited_and_escalated_side_effects(
             continue
         from herdr_team.chains import advance_chain_run
 
+        sink = _CHAIN_DISPATCH_SINK.get()
         for cr in active_chains:
             if str(cr.get("current_run_id") or "").strip() != ex_rid:
                 continue
@@ -242,10 +235,12 @@ def _process_exited_and_escalated_side_effects(
                     outcome="exited_unreported",
                     run_id=ex_rid,
                     note="Worker exited without calling team complete",
-                    dispatch_next=False,
+                    dispatch_next=True,
+                    hc_runner=tick.hc_runner,
                     hub_machine=tick.hub_machine,
                     identity_ctx=tick.identity_ctx,
                     bd_client=tick.bd_client,
+                    async_dispatcher=sink,
                 )
             except Exception as exc:
                 tick.errors.append(f"chain:{cr.get('id')}: {exc}")
@@ -265,4 +260,5 @@ __all__ = [
     "_is_delivered_after",
     "_process_exited_and_escalated_side_effects",
     "_reconcile_pending_question_terminal_replies",
+    "bind_chain_dispatch_sink",
 ]

@@ -255,6 +255,16 @@ def init_or_resume_batch(
                 f"not {team_slug} ({mode})",
                 payload={"error": "launch_batch_mismatch", "batch_id": batch_id},
             )
+        clean_bead = (bead_id or "").strip()
+        existing_bead = str(existing.get("bead_id") or "").strip()
+        existing_project = str(existing.get("project") or "").strip()
+        existing_key = str(existing.get("launch_key") or "").strip()
+        if existing_bead != clean_bead or existing_project != project or (existing_key and existing_key != launch_key):
+            raise CliError(
+                f"Launch batch '{batch_id}' scope (bead='{existing_bead}', project='{existing_project}') "
+                f"does not match requested scope (bead='{clean_bead}', project='{project}')",
+                payload={"error": "launch_batch_mismatch", "batch_id": batch_id},
+            )
         if existing.get("status") == "completed":
             raise CliError(
                 f"Launch batch '{batch_id}' is already completed",

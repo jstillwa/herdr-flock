@@ -90,7 +90,6 @@ FUNCTION_SIZE_ALLOWLIST: dict[tuple[str, str], int] = {
     ("src/herdr_team/commands/_messaging_questions.py", "answer_question"): 311,
     ("src/herdr_team/commands/merge.py", "merge_run"): 301,
     ("src/herdr_team/commands/_assign_dispatch.py", "_execute_persistent_assignment"): 291,
-    ("src/herdr_team/hub/routes/messages.py", "build_router"): 291,
     ("src/herdr_team/commands/_teams_launch.py", "launch_floor_team"): 289,
     ("src/herdr_team/importer.py", "import_roster"): 279,
     ("src/herdr_team/shepherd_copilot.py", "execute_copilot_approval"): 275,
@@ -121,13 +120,9 @@ FUNCTION_SIZE_ALLOWLIST: dict[tuple[str, str], int] = {
     ("src/herdr_team/hub/store_automations.py", "AutomationsRepo.update_automation"): 177,
     ("src/herdr_team/_copilot_digest_retro.py", "generate_shepherd_digest"): 165,
     ("src/herdr_team/hub/wave.py", "_evaluate_completed_child_merge"): 164,
-    ("src/herdr_team/prompt_parsers/_jsonl_probes.py", "_probe_pi"): 164,
     ("src/herdr_team/delivery.py", "drain_batch._run"): 163,
-    ("src/herdr_team/hub/routes/teams.py", "build_router"): 161,
     ("src/herdr_team/hub/routes/chains.py", "build_router"): 160,
-    ("src/herdr_team/hub/store_webhook_events.py", "WebhookEventsRepo.admit_webhook_event"): 159,
     ("src/herdr_team/hub/wave.py", "run_wave_automation"): 157,
-    ("src/herdr_team/hub/store_leases.py", "LeasesRepo.acquire_bead_lease_conn"): 153,
     ("src/herdr_team/_worktree_removal.py", "verify_worktree_for_removal"): 151,
     # JS / MJS
     ("scripts/screenshots/renderer.mjs", "renderNodeToHtml"): 362,
@@ -165,7 +160,6 @@ FUNCTION_SIZE_ALLOWLIST: dict[tuple[str, str], int] = {
     ("herdr/mods/team/views/helpers/omnibar_commands.js", "buildOmnibarSuggestions"): 182,
     ("herdr/mods/team/views/automations/rule_form.js", "renderRuleSettings"): 180,
     ("herdr/mods/team/views/overlays/create_temp.js", "renderLaunchCard"): 179,
-    ("herdr/mods/team/views/helpers/git_diff.js", "parseUnifiedDiff"): 177,
     ("herdr/mods/team/views/helpers/fleet_indexes.js", "buildFleetIndexes"): 192,
     ("herdr/mods/team/views/inbox/index.js", "initInboxState"): 176,
     ("scripts/screenshots/shots/work.mjs", "buildShot11Overview"): 176,
@@ -176,8 +170,6 @@ FUNCTION_SIZE_ALLOWLIST: dict[tuple[str, str], int] = {
     ("herdr/mods/team/views/overlays/load_team_members.js", "renderTeamRosterCard"): 159,
     ("herdr/mods/team/views/temps.js", "renderTempRunCard"): 156,
     ("herdr/mods/team/views/room/drawer_agent.js", "renderAgentBudgetCard"): 186,
-    ("herdr/mods/team/views/automations/schedule_form.js", "saveSchedule"): 155,
-    ("herdr/mods/remote-files/body_views.js", "renderViewerToolbar"): 154,
     ("scripts/screenshots/shots/fixtures.mjs", "buildDemoBeads"): 154,
     ("herdr/mods/team/views/overlays/launch_probe.js", "retryLaunchFailure"): 151,
 }
@@ -735,3 +727,26 @@ def test_ruff_lint_and_format_gate() -> None:
         timeout=60,
     )
     assert fmt_proc.returncode == 0, f"ruff format --check failed:\n{fmt_proc.stdout}\n{fmt_proc.stderr}"
+
+
+def test_reviewer_profile_matches_worker_protocol() -> None:
+    """C-143: starter reviewer profile must not instruct completing beads, matching WORKER-PROTOCOL.md."""
+    reviewer_md = (REPO_ROOT / "agents" / "reviewer.md").read_text(encoding="utf-8")
+    protocol_md = (REPO_ROOT / "src" / "herdr_team" / "protocol" / "WORKER-PROTOCOL.md").read_text(encoding="utf-8")
+    assert "instead of claiming or completing the bead" in protocol_md
+    assert "team complete" not in reviewer_md
+    assert "team send lead" in reviewer_md
+
+
+def test_readme_contract_alignment() -> None:
+    """INV-OPS-06 (F-011, F-012): README matches removed handoff.md and bearer-auth exemptions."""
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "handoff.md" not in readme.lower()
+    assert "memory.md" in readme
+    assert "team complete" in readme
+    bearer_line = next((line for line in readme.splitlines() if line.startswith("- **Bearer Auth**:")), "")
+    assert bearer_line, "README.md is missing '- **Bearer Auth**:' bullet"
+    assert "every `team-hub` and `bd serve` route requires" not in bearer_line.lower()
+    assert "every route requires" not in bearer_line.lower()
+    assert "OPTIONS" in bearer_line
+    assert "POST /hooks/{slug}" in bearer_line

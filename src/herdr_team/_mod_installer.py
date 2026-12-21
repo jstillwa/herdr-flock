@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import tarfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -28,6 +29,7 @@ _PRESERVED_TOOLING_FILES: frozenset[str] = frozenset({"gpui-kit.d.ts", "jsconfig
 _PRUNABLE_SUFFIXES: frozenset[str] = frozenset({".js", ".py", ".ps1"})
 _LINK_HANDLER_PRIORITY: dict[str, int] = {"port-forward": 0, "remote-files": 1}
 _DRIVE_PREFIX_RE: re.Pattern[str] = re.compile(r"^[A-Za-z]:")
+logger = logging.getLogger(__name__)
 
 
 def _file_sha256(path: Path) -> str:
@@ -51,12 +53,15 @@ def _validate_archive_relpath(raw: str, label: str) -> PurePosixPath:
     return PurePosixPath(*parts)
 
 
-def _validate_tar_members(members: list[tarfile.TarInfo], dest_resolved: Path) -> list[tuple[tarfile.TarInfo, Path]]:
-    if len(members) > _MAX_TAR_MEMBERS:
-        raise ValueError(f"Tarball exceeds member limit ({len(members)} > {_MAX_TAR_MEMBERS})")
+def _validate_tar_members(
+    members: Iterable[tarfile.TarInfo],
+    dest_resolved: Path,
+) -> list[tuple[tarfile.TarInfo, Path]]:
     validated: list[tuple[tarfile.TarInfo, Path]] = []
     total_bytes = 0
-    for member in members:
+    for count, member in enumerate(members, 1):
+        if count > _MAX_TAR_MEMBERS:
+            raise ValueError(f"Tarball exceeds member limit (> {_MAX_TAR_MEMBERS})")
         # Reject symlinks, hardlinks, FIFOs, and device nodes outright to prevent symlink-chain zip-slip.
         if not (member.isreg() or member.isdir()):
             raise ValueError(f"Unsupported tarball entry type for {member.name!r}: {member.type!r}")
@@ -100,7 +105,7 @@ def safe_extract_tarball(
 
     dest_resolved = dest.resolve()
     with tarfile.open(archive, "r:*") as tf:
-        validated = _validate_tar_members(tf.getmembers(), dest_resolved)
+        validated = _validate_tar_members(tf, dest_resolved)
         dest.mkdir(parents=True, exist_ok=True)
         written_bytes = 0
         for member, rel_path in validated:
@@ -315,6 +320,58 @@ def _sync_layouts(src_mods: Path, src_layouts: Path, dest_layouts: Path) -> tupl
     return installed_layouts, updated_layouts
 
 
+def _snapshot_layouts(dest_layouts: Path) -> dict[Path, bytes | None]:
+    snapshots: dict[Path, bytes | None] = {}
+    for name in ("team.json", "team.svg"):
+        target = dest_layouts / name
+        snapshots[target] = target.read_bytes() if target.is_file() else None
+    if dest_layouts.is_dir():
+        for layout_path in sorted(dest_layouts.glob("*.json")):
+            if layout_path.is_file() and layout_path not in snapshots:
+                snapshots[layout_path] = layout_path.read_bytes()
+    return snapshots
+
+
+def _rollback_mod_install(
+    *,
+    dest_mods: Path,
+    attempted_mods: list[str],
+    mod_existed: Mapping[str, bool],
+    backup_dir: Path | None,
+    layout_snapshots: Mapping[Path, bytes | None],
+    layouts_touched: bool,
+) -> None:
+    for mod_name in attempted_mods:
+        dest_mod = dest_mods / mod_name
+        try:
+            if mod_existed.get(mod_name):
+                src_bak = backup_dir / mod_name if backup_dir is not None else None
+                if src_bak is not None and src_bak.is_dir():
+                    restore_tmp = dest_mods / f".{mod_name}.restore-{os.getpid()}"
+                    old_tmp = dest_mods / f".{mod_name}.failed-{os.getpid()}"
+                    shutil.rmtree(restore_tmp, ignore_errors=True)
+                    shutil.rmtree(old_tmp, ignore_errors=True)
+                    shutil.copytree(src_bak, restore_tmp)
+                    if dest_mod.exists():
+                        os.rename(dest_mod, old_tmp)
+                    os.rename(restore_tmp, dest_mod)
+                    shutil.rmtree(old_tmp, ignore_errors=True)
+            elif dest_mod.exists():
+                shutil.rmtree(dest_mod, ignore_errors=True)
+        except OSError as exc:
+            logger.warning("Failed to roll back mod %s: %s", mod_name, exc)
+    if not layouts_touched:
+        return
+    for layout_path, orig_bytes in layout_snapshots.items():
+        try:
+            if orig_bytes is None:
+                layout_path.unlink(missing_ok=True)
+            else:
+                atomic_write_bytes(layout_path, orig_bytes)
+        except OSError as exc:
+            logger.warning("Failed to roll back layout %s: %s", layout_path, exc)
+
+
 def install_mods_from_source(
     source_root: Path | str,
     *,
@@ -341,15 +398,31 @@ def install_mods_from_source(
     if run_check:
         _run_herdr_checks(mod_dirs, cmd_runner=cmd_runner)
 
+    mod_existed = {src_mod.name: (dest_mods / src_mod.name).is_dir() for src_mod in mod_dirs}
+    layout_snapshots = _snapshot_layouts(dest_layouts)
     backup_dir = _backup_existing_mods(dest_mods, mod_dirs, backups_dir)
     dest_mods.mkdir(parents=True, exist_ok=True)
 
     installed_mods: list[str] = []
-    for src_mod in mod_dirs:
-        _install_single_mod(src_mod, dest_mods / src_mod.name, install_meta=install_meta)
-        installed_mods.append(src_mod.name)
-
-    installed_layouts, updated_layouts = _sync_layouts(src_mods, src_layouts, dest_layouts)
+    attempted_mods: list[str] = []
+    layouts_touched = False
+    try:
+        for src_mod in mod_dirs:
+            attempted_mods.append(src_mod.name)
+            _install_single_mod(src_mod, dest_mods / src_mod.name, install_meta=install_meta)
+            installed_mods.append(src_mod.name)
+        layouts_touched = True
+        installed_layouts, updated_layouts = _sync_layouts(src_mods, src_layouts, dest_layouts)
+    except BaseException:
+        _rollback_mod_install(
+            dest_mods=dest_mods,
+            attempted_mods=attempted_mods,
+            mod_existed=mod_existed,
+            backup_dir=backup_dir,
+            layout_snapshots=layout_snapshots,
+            layouts_touched=layouts_touched,
+        )
+        raise
     return {
         "ok": True,
         "herdr_home": str(home),

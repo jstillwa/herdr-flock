@@ -108,6 +108,7 @@ test("room/drawer_bead: renders diff states, completes bead (review/done/error),
     identityContext: makeIdentityContext(),
   });
   const view = createView("room-drawer", {}, state);
+  view.drawerTargetBeadId = "bd-101";
 
   // Loading state before diff arrives
   view.drawerLoading = true;

@@ -281,6 +281,8 @@ export async function dispatchEscalationWebhook(url, payload, opts = {}) {
   await requestWithTimeout(url.trim(), "", {
     method: "POST",
     body: payload,
+    redactUrlPath: true,
+    expectJson: false,
     timeoutMs: Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : 10000,
     ...(opts?.sleep ? { sleep: opts.sleep } : {}),
   });

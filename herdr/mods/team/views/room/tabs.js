@@ -86,7 +86,8 @@ export function spawnRoomCompanionShell(ctx, state, view, cx) {
         const folderOk = !targetFolder || normalizeFolderPath(s.cwd) === targetFolder;
         const machOk = !wantMachine || s.machine === wantMachine;
         return folderOk && machOk;
-      }) || pool[0];
+      });
+      if (!match) return false;
       labelSpawnedCompanionShell(match, ownerParentRef, timerCx);
       if (composerFocused) {
         setShared(SHARED_KEYS.ROOM_ACTIVE_TERMINAL, match.peekAddress || match.address);

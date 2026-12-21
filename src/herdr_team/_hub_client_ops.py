@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from typing import Any
 
 from herdr_team._hub_client_base import HubResource, RequestFn
-from herdr_team._hub_client_core import _retarget_delivery_body
 from herdr_team.core.errors import HubError
 
 
@@ -47,6 +45,7 @@ class MergeQueueClient:
         repo: str = "",
         branch: str = "",
         base_branch: str = "",
+        require_checked_out_base: bool = False,
         worktree: str = "",
         machine: str = "",
         run_id: str = "",
@@ -67,6 +66,8 @@ class MergeQueueClient:
             "yes": bool(yes),
             "auto_process": bool(auto_process),
         }
+        if require_checked_out_base:
+            body["require_checked_out_base"] = True
         for key, val in (
             ("target_id", target_id),
             ("repo", repo),
@@ -526,14 +527,3 @@ class ResourcesClient:
 
     def update_team_launch_batch(self, batch_id: str, **fields: Any) -> dict[str, Any]:
         return self._launch_batches.update(batch_id, **fields)
-
-    def retarget_delivery(
-        self,
-        from_terminals: Iterable[str] | str,
-        to_terminal: str,
-        to_machine: str = "",
-        *,
-        project: str | None = None,
-    ) -> dict[str, Any]:
-        body = _retarget_delivery_body(from_terminals, to_terminal, to_machine, project)
-        return self._request("POST", "/messages/retarget", json_body=body)

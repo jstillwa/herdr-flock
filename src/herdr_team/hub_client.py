@@ -100,11 +100,7 @@ class HubClient:
         json_body: dict[str, Any] | None = None,
     ) -> Any:
         resp = self._send(method, path, params=params, json_body=json_body)
-        if resp.status_code >= 400:
-            self._raise_for_error(resp)
-        if resp.status_code == 204 or not resp.content:
-            return None
-        return self._decode_json(resp)
+        return self._transport.handle_response(resp)
 
     # --- System, health, identity, settings, and shepherd lease endpoints ---
 
@@ -286,6 +282,7 @@ _CLIENT_FACADE_SPECS: tuple[tuple[str, type[Any], tuple[str | tuple[str, str], .
             "claim_message",
             "ack_message",
             "delete_message",
+            "retarget_delivery",
         ),
     ),
     (
@@ -421,7 +418,6 @@ _CLIENT_FACADE_SPECS: tuple[tuple[str, type[Any], tuple[str | tuple[str, str], .
             "get_team_launch_batch",
             "find_resumable_team_launch_batch",
             "update_team_launch_batch",
-            "retarget_delivery",
         ),
     ),
 )

@@ -17,6 +17,18 @@ from herdr_team.hub.store_chains import _CHAIN_RUN_STATUSES
 from herdr_team.identity import validate_durable_machine
 
 
+def _initial_step_ctx(chain: dict[str, Any], step: dict[str, Any], cr: dict[str, Any], outcome: str) -> dict[str, Any]:
+    return {
+        "chain": chain,
+        "step": step,
+        "outcome": outcome,
+        "prev_step": "(manual)",
+        "verdict": "trigger",
+        "expected_step_id": str(cr.get("current_step_id") or ""),
+        "expected_hops": int(cr.get("hops") or 0),
+    }
+
+
 def build_router(ctx: HubContext) -> APIRouter:
     router = APIRouter()
 
@@ -95,16 +107,7 @@ def build_router(ctx: HubContext) -> APIRouter:
             return JSONResponse(status_code=404, content={"detail": "chain_not_found"})
         steps = chain.get("steps") or []
         if steps:
-            ctx.dispatch_chain_async(
-                str(cr["id"]),
-                {
-                    "chain": chain,
-                    "step": steps[0],
-                    "outcome": outcome,
-                    "prev_step": "(manual)",
-                    "verdict": "trigger",
-                },
-            )
+            ctx.dispatch_chain_async(str(cr["id"]), _initial_step_ctx(chain, steps[0], cr, outcome))
         return JSONResponse(status_code=202, content=cr)
 
     @router.get("/chain-runs")

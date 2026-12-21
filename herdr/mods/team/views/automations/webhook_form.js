@@ -3,7 +3,7 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { checking, terminals } from "herdr";
-import { btn, isBusyKey, runBusyKey, toggleSwitch, checkboxRow, fieldLabel, inputBox, textareaBox, setField } from "../ui.js";
+import { btn, isBusyKey, runBusyKey, toggleSwitch, checkboxRow, fieldLabel, inputBox, textareaBox, setField, requestHubRefresh } from "../ui.js";
 import { focusAgentInRoom, iconPath, formatShortTime, truncateText, getIdentityContext, isCanonicalMachine, isCanonicalTerminal, normalizeMachineId, routeForCanonicalTerminal } from "../helpers.js";
 import { hydrateTargetState, renderTargetSection } from "./target_section.js";
 
@@ -194,11 +194,7 @@ export function saveWebhook(view, cx, state) {
       if (isCreate) {
         const res = await view.client.createWebhook(payload, sleepOpts);
         if ((st.loadSeq || 0) !== myLoadSeq) {
-          if (typeof view.refreshHubAfterMutation === "function") {
-            await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-          } else {
-            view.bumpRefresh();
-          }
+          requestHubRefresh(view);
           return;
         }
         const created = res?.webhook || res;
@@ -213,11 +209,7 @@ export function saveWebhook(view, cx, state) {
       } else {
         const updated = await view.client.updateWebhook(targetId, payload, sleepOpts);
         if ((st.loadSeq || 0) !== myLoadSeq) {
-          if (typeof view.refreshHubAfterMutation === "function") {
-            await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-          } else {
-            view.bumpRefresh();
-          }
+          requestHubRefresh(view);
           return;
         }
         loadWebhookIntoEditor(view, updated || payload, false, {
@@ -226,11 +218,7 @@ export function saveWebhook(view, cx, state) {
         });
         st.status = `Saved webhook "${updated?.name || name}"`;
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }
@@ -250,11 +238,7 @@ export function rotateSelectedWebhookSecret(view, cx) {
     async (_asyncCx, sleepOpts) => {
       const res = await view.client.rotateWebhookSecret(targetId, sleepOpts);
       if ((st.loadSeq || 0) !== myLoadSeq) {
-        if (typeof view.refreshHubAfterMutation === "function") {
-          await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-        } else {
-          view.bumpRefresh();
-        }
+        requestHubRefresh(view);
         return;
       }
       const updated = res?.webhook || null;
@@ -268,11 +252,7 @@ export function rotateSelectedWebhookSecret(view, cx) {
       st.revealedSecret = secret;
       st.revealedSecretForId = String(updated?.id || targetId);
       st.status = "Rotated webhook secret -- copy the new secret below";
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }
@@ -586,11 +566,7 @@ function runWebhookEventDecision(view, evCx, st, evId, approve) {
       if (approve) {
         const res = await view.client.approveWebhookEvent(evId, sleepOpts);
         if ((st.loadSeq || 0) !== myLoadSeq) {
-          if (typeof view.refreshHubAfterMutation === "function") {
-            await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-          } else {
-            view.bumpRefresh();
-          }
+          requestHubRefresh(view);
           return;
         }
         st.status = res?.terminal
@@ -599,20 +575,12 @@ function runWebhookEventDecision(view, evCx, st, evId, approve) {
       } else {
         await view.client.rejectWebhookEvent(evId, sleepOpts);
         if ((st.loadSeq || 0) !== myLoadSeq) {
-          if (typeof view.refreshHubAfterMutation === "function") {
-            await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-          } else {
-            view.bumpRefresh();
-          }
+          requestHubRefresh(view);
           return;
         }
         st.status = `Rejected event ${evId}`;
       }
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(sleepOpts).catch(() => null);
-      } else {
-        view.bumpRefresh();
-      }
+      requestHubRefresh(view);
     },
   );
 }

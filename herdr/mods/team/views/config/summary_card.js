@@ -3,8 +3,7 @@
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { checking } from "herdr";
-import { makeSleepOpts } from "../../client_transport.js";
-import { btn, bumpDataVersion, checkboxRow, setField } from "../ui.js";
+import { btn, bumpDataVersion, checkboxRow, setField, requestHubRefresh } from "../ui.js";
 import { renderPathInput } from "../path_picker.js";
 import { renderModelDropdown } from "../model_picker.js";
 import { statusPill, cfgFeedback, cfgInputWrap, labeledField, cardShell } from "./index.js";
@@ -153,9 +152,7 @@ export function runSaveSummary(view, evCx) {
       view.client.configLoaded = false;
       await view.client.loadConfig(true).catch(() => null);
       cfgSt.summaryStatus = "Saved Fleet Summary settings to ~/.config/herdr-team/config.toml.";
-      if (typeof view.refreshHubAfterMutation === "function") {
-        await view.refreshHubAfterMutation(makeSleepOpts(asyncCx)).catch(() => null);
-      }
+      requestHubRefresh(view);
       bumpDataVersion();
     } catch (e) {
       cfgSt.summaryError = String(e?.detail || e?.message || e);
@@ -169,15 +166,15 @@ export function runSaveSummary(view, evCx) {
 
 function summaryKeyStatusPill(t, keyStatus, enabled) {
   if (!enabled || keyStatus === "unconfigured" || !keyStatus) {
-    return statusPill(t, "Heuristic mode", true, true);
+    return statusPill(t, "Heuristic mode", "neutral");
   }
   if (keyStatus === "loaded") {
-    return statusPill(t, "Key loaded", true, false);
+    return statusPill(t, "Key loaded", "ok");
   }
   if (keyStatus === "env") {
-    return statusPill(t, "Key via env", true, true);
+    return statusPill(t, "Key via env", "neutral");
   }
-  return statusPill(t, "Key missing", false, false);
+  return statusPill(t, "Key missing", "error");
 }
 
 function summaryFieldCol(t, label, id, inp, focused, opts = {}) {

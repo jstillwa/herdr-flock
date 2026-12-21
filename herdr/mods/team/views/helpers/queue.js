@@ -358,26 +358,74 @@ function buildReleaseAckPayload(claimToken, claimed, msg, errMsg, maxAttempts) {
   };
 }
 
+function isClaimTargetMatching(claimedToAddr, expectedCanonical, expectedAliases, idCtx) {
+  const raw = String(claimedToAddr || "").trim();
+  if (!raw) return true;
+  if (expectedCanonical) {
+    if (raw === expectedCanonical) return true;
+    if (idCtx) {
+      const norm = normalizeTerminalAddress(raw, idCtx, { isPersisted: true });
+      if (norm.ok && norm.canonical === expectedCanonical) return true;
+    }
+    return false;
+  }
+  if (expectedAliases.has(raw)) return true;
+  if (idCtx) {
+    const norm = normalizeTerminalAddress(raw, idCtx, { isPersisted: true });
+    if (norm.ok && expectedAliases.has(norm.canonical)) return true;
+  }
+  return false;
+}
+
+async function releaseRetargetedClaim(client, msgId, claimToken, maxAttempts, opts) {
+  await ackWithRetry(
+    client,
+    msgId,
+    {
+      status: MESSAGE_STATUS.QUEUED,
+      claim_token: String(claimToken || ""),
+      last_error: "retargeted during claim",
+      max_attempts: maxAttempts,
+      consume_attempt: false,
+      next_retry_at: null,
+    },
+    opts,
+  ).catch(() => null);
+}
+
 export async function failQueuedMessage(client, msg, targetAliases, reason, opts = {}) {
   const sleepOpts = typeof opts?.sleep === "function" ? { sleep: opts.sleep } : {};
   const maxAttempts = opts?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const leaseSec = Number(opts?.leaseSec) > 0 ? Number(opts.leaseSec) : 10;
+  const idCtx = opts?.identityContext || client?.state?.identityContext || null;
+  const expectedToAddr = String(msg?.to_addr || "").trim();
+  const cleanAliases = Array.isArray(targetAliases)
+    ? targetAliases.map((a) => String(a || "").trim()).filter(Boolean)
+    : [];
+  const expectedToAddrs = Array.from(new Set([...(expectedToAddr ? [expectedToAddr] : []), ...cleanAliases]));
+  const expectedAliasSet = new Set(expectedToAddrs);
   const claimed = await client.claimMessage(
     msg.id,
     {
       owner: opts?.owner || "desktop",
       lease_sec: leaseSec,
       require_fifo: true,
-      ...(Array.isArray(targetAliases) && targetAliases.length > 0 ? { target_aliases: targetAliases } : {}),
+      ...(cleanAliases.length > 0 ? { target_aliases: cleanAliases } : {}),
+      ...(expectedToAddrs.length > 0 ? { expected_to_addrs: expectedToAddrs } : {}),
     },
     sleepOpts,
   );
+  const claimToken = String(claimed?.claim_token || "");
+  if (!isClaimTargetMatching(claimed?.to_addr, expectedToAddr, expectedAliasSet, idCtx)) {
+    await releaseRetargetedClaim(client, msg.id, claimToken, maxAttempts, opts);
+    return { failed: false, skipped: true, retargeted: true, status: MESSAGE_STATUS.QUEUED };
+  }
   return ackWithRetry(
     client,
     msg.id,
     {
       status: MESSAGE_STATUS.FAILED,
-      claim_token: String(claimed?.claim_token || ""),
+      claim_token: claimToken,
       last_error: String(reason || "target terminal exited"),
       max_attempts: maxAttempts,
       consume_attempt: true,
@@ -462,6 +510,7 @@ export async function deliverQueuedMessage(client, msg, localAddr, opts = {}) {
         owner: "desktop",
         lease_sec: Number(opts?.leaseSec) > 0 ? Number(opts.leaseSec) : DEFAULT_MESSAGE_LEASE_SEC,
         require_fifo: Boolean(opts?.requireFifo),
+        expected_to_addrs: [canonicalKey],
         ...(Array.isArray(opts?.targetAliases) && opts.targetAliases.length > 0
           ? { target_aliases: opts.targetAliases }
           : {}),
@@ -469,8 +518,12 @@ export async function deliverQueuedMessage(client, msg, localAddr, opts = {}) {
       sleepOpts,
     );
     const claimToken = String(claimed?.claim_token || "");
-    const bodyText = String(claimed?.body ?? msg?.body ?? "");
     const maxAttempts = opts?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+    if (!isClaimTargetMatching(claimed?.to_addr, canonicalKey, new Set([canonicalKey]), idCtx)) {
+      await releaseRetargetedClaim(client, msg.id, claimToken, maxAttempts, opts);
+      return { delivered: false, skipped: true, retargeted: true, local: true };
+    }
+    const bodyText = String(claimed?.body ?? msg?.body ?? "");
     const sendTimeoutMs = Number(opts?.sendTimeoutMs) > 0
       ? Number(opts.sendTimeoutMs)
       : (Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : 15000);

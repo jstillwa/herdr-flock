@@ -64,7 +64,7 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Add tiered Desktop `bd serve` bead fetching and delta caching (`herdr/mods/team/client_beads.js`, `client.js`, `client_refresh.js`, `client_optimistic.js`, `views/board/toolbar.js`): steady-state polls fetch only open beads, targeted detail reads resolve 1-3 disappeared open beads, cold loads parallelize open full + closed brief pages, `Show archived` triggers an on-demand closed refresh, and unchanged polls preserve `state.beads`/`readyIds` references for `FleetIndexes`.
 - Add scoped gzip compression (`Content-Encoding: gzip`, `Vary: Accept-Encoding`) with deterministic single-entry caching and RFC 9110 weak ETags (`W/"rev-..."`) on `GET /snapshot` (`src/herdr_team/hub/http.py`, `hub/routes/snapshot.py`, `hub/app.py`, `herdr/mods/team/client_transport.js`), leaving SSE `/events` uncompressed.
-- Add single-page brief `bd serve` snapshot polling (`all_issues=True, limit=1000, brief=True` with `400`/`422` fallback) and `fetch_gen`-ordered atomic cache/revision publication in `team-hub` (`src/herdr_team/hub/_bd_snapshot.py`, `hub/context.py`, `beads.py`).
+- Add brief `bd serve` snapshot polling with page size 1,000 (`all_issues=True, limit=1000, brief=True` with `400`/`422` fallback, still paginating past 1,000 issues) and `fetch_gen`-ordered atomic cache/revision publication in `team-hub` (`src/herdr_team/hub/_bd_snapshot.py`, `hub/context.py`, `beads.py`).
 - Add structured rotating `drain.log.jsonl` (`2 MiB x 2` backups, `0600` perms) alongside UTC-timestamped, error-coalesced `drain.log` text output and duplicate-free `team logs --source drain` parsing (`src/herdr_team/commands/messages.py`, `core/diag_log.py`).
 
 ### Fixed
