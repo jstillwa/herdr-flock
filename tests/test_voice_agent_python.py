@@ -834,7 +834,8 @@ def test_wake_phrases_ok_herdr_aliases_and_test_wav_isolation(tmp_path: Path, mo
     assert ws.strip_wake_prefix("Hey Herdr! hello", ["hey herdr"]) == "hello"
 
     aliases = ws.kws_keyword_aliases(["ok herdr"])
-    assert "okay herder" in aliases and "ok herder" in aliases and "ok harder" in aliases and "ok header" in aliases
+    assert "okay herder" in aliases and "ok herder" in aliases and "ok herdr" in aliases
+    assert "ok harder" not in aliases and "ok header" not in aliases and "ok herd her" not in aliases
 
     # test_wav must write keywords to a temp directory and never clobber live wake-keywords.txt
     live_kw = tmp_path / "wake-keywords.txt"
@@ -926,7 +927,9 @@ def test_wake_log_bounded_permissions_and_ffmpeg_stderr_capture(
     assert last["returncode"] == 1
     assert "device denied" in last["stderr_tail"]
 
-    # start_daemon directs stderr to wake.log instead of DEVNULL
+    # start_daemon directs stderr to dedicated wake-stderr.log (0600), unaffected by wake.log os.replace()
+    stderr_log = tmp_path / "wake-stderr.log"
+    monkeypatch.setattr(wake, "WAKE_STDERR_LOG", str(stderr_log))
     py_fake = tmp_path / "python"
     py_fake.write_text("", encoding="utf-8")
     monkeypatch.setattr(wake.wake_setup, "venv_python", lambda: str(py_fake))
@@ -940,12 +943,20 @@ def test_wake_log_bounded_permissions_and_ffmpeg_stderr_capture(
 
     def _capture_popen(_cmd, **kw):
         captured_kw.update(kw)
+        os.write(kw["stderr"], b"early stderr line\n")
         return _FakePopen()
 
     monkeypatch.setattr(wake.subprocess, "Popen", _capture_popen)
     start_res = wake.start_daemon("ok herdr", 0.15, False)
     assert start_res["ok"] is True
     assert isinstance(captured_kw["stderr"], int)
+    assert stderr_log.is_file()
+    if sys.platform != "win32":
+        assert stat.S_IMODE(os.stat(stderr_log).st_mode) == 0o600
+    inode_before = os.stat(stderr_log).st_ino
+    wake.log_event("daemon_start", pid=4321)
+    assert os.stat(stderr_log).st_ino == inode_before
+    assert "early stderr line" in stderr_log.read_text(encoding="utf-8")
 
 
 def _sample_roster() -> dict:
@@ -1285,3 +1296,250 @@ def test_gemini_transcribe_routed_listen_stop_and_wake_events(tmp_path: Path, mo
     )
     empty_ev = events[-1][1]
     assert empty_ev is not None and empty_ev["kind"] == "empty"
+
+
+def test_agc_noise_floor_unlatch_and_short_quiet_vad() -> None:
+    import random
+    import struct
+
+    ws = _load_mod("wake_setup")
+    wake = _load_mod("wake")
+    rng = random.Random(7)
+
+    def _noise_chunk(sigma: float) -> bytes:
+        vals = [max(-32767, min(32767, int(rng.gauss(0.0, sigma)))) for _ in range(wake.CHUNK_SAMPLES)]
+        return struct.pack(f"<{len(vals)}h", *vals)
+
+    # 1. Stationary 250 RMS noise must adapt noise_rms up and release gain near 1.0x
+    agc_250 = ws.StreamingAGC()
+    for _ in range(80):
+        agc_250.process(_noise_chunk(250.0))
+    assert agc_250.noise_rms >= 210.0
+    assert agc_250.gain < 2.0
+
+    # capture_until_silence must NOT hang for 30s even if invoked with stale noise_rms=120
+    c250 = [_noise_chunk(250.0) for _ in range(wake.MAX_CAPTURE_CHUNKS)]
+    it = iter(c250)
+    cap_250 = wake.capture_until_silence(lambda: next(it, b""), c250[:4], 120.0, chime_grace_chunks=2)
+    assert len(cap_250) / (wake.SAMPLE_RATE * 2) < 6.0
+
+    # 2. Fan spin-up (100 -> 210 RMS) adapts cleanly and endpoints promptly
+    agc_fan = ws.StreamingAGC()
+    for _ in range(20):
+        agc_fan.process(_noise_chunk(100.0))
+    for _ in range(80):
+        agc_fan.process(_noise_chunk(210.0))
+    assert agc_fan.noise_rms >= 180.0
+    assert agc_fan.gain < 2.0
+    cfan = [_noise_chunk(210.0) for _ in range(wake.MAX_CAPTURE_CHUNKS)]
+    it_fan = iter(cfan)
+    cap_fan = wake.capture_until_silence(
+        lambda: next(it_fan, b""), [_noise_chunk(100.0)] * 4, 99.6, chime_grace_chunks=2
+    )
+    assert len(cap_fan) / (wake.SAMPLE_RATE * 2) < 6.0
+
+    # 3. Modulated speech over 100 RMS floor must NOT pull noise_rms upward
+    agc_sp = ws.StreamingAGC()
+    for _ in range(20):
+        agc_sp.process(_noise_chunk(100.0))
+    for i in range(40):
+        amp = 2200.0 if (i % 4 < 2) else 100.0
+        agc_sp.process(_noise_chunk(amp))
+    assert agc_sp.noise_rms < 140.0
+
+    # 4. Short quiet command whose onset lands in preroll[-1] captures cleanly when chime_grace_chunks=0
+    def _const(amp: int) -> bytes:
+        return struct.pack("<h", amp) * wake.CHUNK_SAMPLES
+
+    short_chunks = [_const(380), _const(110)] + [_const(0)] * 20
+    it_s = iter(short_chunks)
+    cap_short = wake.capture_until_silence(lambda: next(it_s, b""), [_const(500)], 85.0, chime_grace_chunks=0)
+    assert len(cap_short) > 0
+
+
+def test_routing_dev_prompts_empty_cmd_clipped_wake_and_hyphen_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vr = _load_mod("voice_routing")
+    listen = _load_mod("listen")
+    roster = _sample_roster()
+    roster["agents"].append(
+        {"address": "t99d", "code": "Dev-1", "space_name": "dev", "tab_name": "1", "program": "claude"}
+    )
+    wakes = ["ok herdr", "hey herdr"]
+
+    normal_dev_prompts = (
+        "Window resize is laggy",
+        "Agent loop hangs on timeout",
+        "Select distinct users from table",
+        "Focus ring is missing on buttons",
+        "Target branch should be main",
+        "MCP server is down",
+        "LLM call timed out",
+        "JWT token expired",
+        "SDK build failed",
+        "DOM update broke layout",
+        "AWS deploy failed",
+        "NPM install hung",
+        "PID file is stale",
+        "EOF reached early",
+    )
+    for prompt in normal_dev_prompts:
+        # Both Gemini JSON target_attempted=false AND deterministic fallback must leave these as default
+        res_json = vr.resolve_routed_speech(
+            {
+                "raw_text": prompt,
+                "command": prompt,
+                "action": "send",
+                "target_attempted": False,
+                "target_heard": None,
+                "matched_code": None,
+                "confidence": 1.0,
+            },
+            roster,
+            wakes,
+        )
+        assert res_json["route_status"] == "default" and res_json["text"] == prompt, prompt
+        res_det = vr.parse_transcript_route(prompt, roster, wakes)
+        assert res_det["route_status"] == "default" and res_det["text"] == prompt, prompt
+
+    # Gemini target_attempted=false STILL overridden on exact active match or spaced acronym
+    assert (
+        vr.resolve_routed_speech(
+            {
+                "raw_text": "B L C, unzip the file",
+                "command": "B L C, unzip the file",
+                "target_attempted": False,
+                "confidence": 1.0,
+            },
+            roster,
+            wakes,
+        )["route_status"]
+        == "unmatched"
+    )
+
+    # Non-empty matched_code / target_heard forces target_attempted=True even if flag is false
+    forced_unmatched = vr.resolve_routed_speech(
+        {
+            "raw_text": "BLC unzip",
+            "command": "unzip",
+            "target_attempted": False,
+            "target_heard": "BLC",
+            "matched_code": "BLC",
+            "confidence": 0.9,
+        },
+        roster,
+        wakes,
+    )
+    assert forced_unmatched["route_status"] == "unmatched" and forced_unmatched["text"] == ""
+
+    # Explicit empty "command": "" from Gemini JSON must NOT resurrect raw_text
+    wake_only = vr.resolve_routed_speech(
+        {
+            "raw_text": "Okay, heard her.",
+            "command": "",
+            "target_attempted": False,
+            "confidence": 1.0,
+        },
+        roster,
+        wakes,
+    )
+    assert wake_only["route_status"] == "default" and wake_only["text"] == ""
+
+    # Hyphenated active callsign matches spaced spoken form
+    assert vr.normalize_code_key("Dev-1") == vr.normalize_code_key("Dev 1") == "dev1"
+    assert vr.normalize_code_key("TLC") == vr.normalize_code_key("T L C") == "tlc"
+    dev_match = vr.parse_transcript_route("Dev 1, run tests", roster, wakes)
+    assert dev_match["route_status"] == "matched" and dev_match["target_address"] == "t99d"
+    assert dev_match["text"] == "run tests"
+
+    # Clipped wake-phrase tail on pre-roll
+    assert vr.strip_wake_prefix("Herder, TLC, unzip the file", ["ok herdr"]) == "TLC, unzip the file"
+    assert vr.strip_wake_prefix("Herdr, run tests", ["hey herdr"]) == "run tests"
+    assert vr.strip_wake_prefix("Flock is down", ["hey flock"]) == "Flock is down"
+    assert vr.strip_wake_prefix("Flock, check logs", ["hey flock"]) == "check logs"
+
+    # listen.stop() passes --phrase (and falls back to state/wake.json phrases when omitted)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    wav_path = state_dir / "recording.wav"
+    wav_path.write_bytes(b"RIFF" + b"\x00" * 6000)
+    (state_dir / "roster.json").write_text(json.dumps(roster), encoding="utf-8")
+    (state_dir / "wake.json").write_text(json.dumps({"phrases": ["ok herdr"]}), encoding="utf-8")
+    monkeypatch.setattr(listen, "STATE", str(state_dir))
+    monkeypatch.setattr(listen, "WAV", str(wav_path))
+    monkeypatch.setattr(listen, "LOCK", str(state_dir / "listen.lock"))
+    monkeypatch.setattr(listen, "ROSTER", str(state_dir / "roster.json"))
+    monkeypatch.setattr(listen, "WAKE_JSON", str(state_dir / "wake.json"))
+    monkeypatch.setattr(listen, "end_recording", lambda _sig: True)
+    monkeypatch.setenv("HERDR_VOICE_STT_ENGINE", "whisper")
+    monkeypatch.setattr(listen, "transcribe_audio", lambda _p: "Ok Herdr, TLC, unzip the file")
+    buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buf)
+    listen.stop()
+    res_wake_json = json.loads(buf.getvalue())
+    assert res_wake_json["route_status"] == "matched" and res_wake_json["target_address"] == "t10c"
+    assert res_wake_json["text"] == "unzip the file"
+
+    wav_path.write_bytes(b"RIFF" + b"\x00" * 6000)
+    (state_dir / "wake.json").unlink()
+    monkeypatch.setattr(listen, "transcribe_audio", lambda _p: "Ok Herdr, BLC, unzip the file")
+    buf2 = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buf2)
+    listen.stop(phrase="ok herdr")
+    res_cli = json.loads(buf2.getvalue())
+    assert res_cli["route_status"] == "unmatched" and res_cli["target_heard"] == "BLC"
+
+
+def test_wake_terminate_waits_after_kill_and_skips_exit_log_on_manual_talk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wake = _load_mod("wake")
+
+    # _terminate_mic calls wait() after kill()
+    calls: list[str] = []
+
+    class _StubbornProc:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            calls.append("terminate")
+
+        def wait(self, timeout=None):
+            calls.append(f"wait:{timeout}")
+            if len(calls) == 2:
+                raise TimeoutError("still alive")
+
+        def kill(self):
+            calls.append("kill")
+
+    wake._mic_proc = _StubbornProc()
+    wake._terminate_mic()
+    assert calls == ["terminate", "wait:2", "kill", "wait:1"]
+
+    # _daemon_loop does NOT log ffmpeg_exit on intentional manual_talk pause
+    log_events: list[str] = []
+    monkeypatch.setattr(wake, "log_event", lambda ev, **_kw: log_events.append(ev))
+    monkeypatch.setattr(wake, "_log_ffmpeg_exit", lambda *_a: log_events.append("ffmpeg_exit"))
+    monkeypatch.setattr(wake, "_terminate_mic", lambda: None)
+    monkeypatch.setattr(wake, "heartbeat_stale", lambda: False)
+    talk_checks = iter([False, True])
+    monkeypatch.setattr(wake, "is_manual_recording", lambda: next(talk_checks, False))
+    monkeypatch.setattr(wake.time, "sleep", lambda _s: wake.stopping.set())
+
+    class _FakeMicProc:
+        stdout = io.BytesIO(b"")
+
+    class _DummyThread:
+        pass
+
+    monkeypatch.setattr(wake, "_spawn_mic", lambda: (_FakeMicProc(), "Mic", [], _DummyThread()))
+
+    class _FakeKws:
+        def reset_stream(self, _s):
+            pass
+
+    wake.stopping.clear()
+    wake._daemon_loop(_FakeKws(), object(), ["ok herdr"], False, {}, lambda *_a, **_kw: None, lambda: "listening")
+    assert "ffmpeg_exit" not in log_events

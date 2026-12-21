@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Microphone input for the Herdr voice-agent mod.
 
-listen.py start     start recording (prints {"mic": <source>})
-listen.py stop      stop recording and transcribe via Bifrost/Gemini (prints {"text": ...})
-listen.py cancel    stop recording and throw it away
-listen.py warmup    check mic and API readiness
+listen.py start [--session ID]     start recording (prints {"mic": <source>})
+listen.py stop [--phrase TEXT]    stop recording and transcribe via Bifrost/Gemini (prints {"text": ...})
+listen.py cancel [--session ID]   stop recording and throw it away
+listen.py warmup                  check mic and API readiness
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ WAV = os.path.join(STATE, "recording.wav")
 PID = os.path.join(STATE, "recording.pid")
 SESSION = os.path.join(STATE, "recording.session")
 ROSTER = os.path.join(STATE, "roster.json")
+WAKE_JSON = os.path.join(STATE, "wake.json")
 CANCELED_SESSIONS = os.path.join(STATE, "canceled-sessions.json")
 LOCK = os.path.join(STATE, "listen.lock")
 _MAX_CANCELED_SESSIONS = 32
@@ -432,14 +433,31 @@ def transcribe_audio(wav_path: str) -> str:
         return _transcribe_bifrost(f.read(), lang)
 
 
-def stop() -> None:
+def _load_configured_wake_phrases(cli_phrase: str | None = None) -> list[str]:
+    if cli_phrase and cli_phrase.strip():
+        return voice_routing.expand_wake_phrases(cli_phrase)
+    wake_state = bifrost_common.read_json(WAKE_JSON)
+    if isinstance(wake_state, dict):
+        phrases = wake_state.get("phrases")
+        if isinstance(phrases, list):
+            cleaned = [str(p).strip() for p in phrases if str(p).strip()]
+            if cleaned:
+                return voice_routing.expand_wake_phrases(", ".join(cleaned))
+        phrase = wake_state.get("phrase")
+        if isinstance(phrase, str) and phrase.strip():
+            return voice_routing.expand_wake_phrases(phrase)
+    return voice_routing.expand_wake_phrases(voice_routing.DEFAULT_WAKE_PHRASE)
+
+
+def stop(phrase: str | None = None) -> None:
     with _listen_lock():
         stopped = end_recording(signal.SIGINT)
     if not stopped or not os.path.exists(WAV):
         print(json.dumps({"text": "", "error": "not recording"}))
         return
+    wake_phrases = _load_configured_wake_phrases(phrase)
     try:
-        result = transcribe_audio_routed(WAV)
+        result = transcribe_audio_routed(WAV, wake_phrases=wake_phrases)
         print(json.dumps(result))
     except Exception as e:
         print(json.dumps({"text": "", "error": str(e)}), file=sys.stderr)
@@ -479,8 +497,8 @@ def warmup() -> None:
     print(f"transcription ready via API ({os.environ.get('HERDR_VOICE_STT_MODEL', bifrost_common.DEFAULT_STT_MODEL)})")
 
 
-def _parse_session_arg(rest: list[str]) -> str | None:
-    if rest[:1] == ["--session"] and len(rest) == 2 and rest[1].strip():
+def _parse_flag_arg(rest: list[str], flag: str) -> str | None:
+    if rest[:1] == [flag] and len(rest) == 2 and rest[1].strip():
         return rest[1].strip()
     if rest:
         print(__doc__, file=sys.stderr)
@@ -492,11 +510,11 @@ def main() -> None:
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     rest = sys.argv[2:]
     if cmd == "start":
-        start(_parse_session_arg(rest))
+        start(_parse_flag_arg(rest, "--session"))
     elif cmd == "stop":
-        stop()
+        stop(_parse_flag_arg(rest, "--phrase"))
     elif cmd == "cancel":
-        cancel(_parse_session_arg(rest))
+        cancel(_parse_flag_arg(rest, "--session"))
     elif cmd == "warmup":
         warmup()
     else:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import collections
 import concurrent.futures
 import glob
 import math
@@ -32,7 +33,7 @@ WAKE_CHIME = os.path.join(STATE, "wake-chime.wav")
 DEFAULT_WAKE_PHRASE = voice_routing.DEFAULT_WAKE_PHRASE
 expand_wake_phrases = voice_routing.expand_wake_phrases
 strip_wake_prefix = voice_routing.strip_wake_prefix
-_HERDR_KWS_ALIASES: tuple[str, ...] = ("herder", "herdr", "herd her", "hurder", "her der", "header", "harder")
+_HERDR_KWS_ALIASES: tuple[str, ...] = ("herder", "herdr")
 MODEL_NAME = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
 MODEL_URL = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/{MODEL_NAME}.tar.bz2"
 
@@ -110,6 +111,23 @@ def pid_alive(pid_path: str) -> int | None:
     return pid if is_pid_running(pid) else None
 
 
+def estimate_stationary_floor(window: collections.deque[float] | list[float], current_noise: float) -> float | None:
+    """Estimate an elevated stationary ambient noise floor from recent chunk RMS values.
+
+    Only adapts upward when sustained frames stay steady (low dynamic range),
+    so transient or modulated speech does not pull the noise floor up.
+    """
+    if len(window) < 15:
+        return None
+    ordered = sorted(window)
+    n = len(ordered)
+    p20 = ordered[int(0.2 * (n - 1))]
+    p80 = ordered[int(0.8 * (n - 1))]
+    if p20 <= current_noise * 1.15 or p80 > p20 * 1.65:
+        return None
+    return max(40.0, min(900.0, p20))
+
+
 class StreamingAGC:
     """Pure-stdlib noise-gated streaming AGC with holdover and soft limiting."""
 
@@ -137,6 +155,7 @@ class StreamingAGC:
         self.gain = min_gain
         self.peak_rms = 0.0
         self._hold = 0
+        self._rms_window: collections.deque[float] = collections.deque(maxlen=25)
 
     def reset_peak(self) -> float:
         peak = self.peak_rms
@@ -159,6 +178,11 @@ class StreamingAGC:
         samples = struct.unpack(f"<{n}h", chunk[: n * 2])
         rms = math.sqrt(sum(s * s for s in samples) / n)
         self.peak_rms = max(self.peak_rms, rms)
+        self._rms_window.append(rms)
+
+        floor_est = estimate_stationary_floor(self._rms_window, self.noise_rms)
+        if floor_est is not None:
+            self.noise_rms = max(40.0, min(900.0, 0.7 * self.noise_rms + 0.3 * floor_est))
 
         speech_gate = max(180.0, self.noise_rms * self.speech_ratio)
         prev_gain = self.gain
@@ -170,7 +194,7 @@ class StreamingAGC:
         else:
             if rms < self.noise_rms:
                 self.noise_rms = 0.85 * self.noise_rms + 0.15 * rms
-            else:
+            elif floor_est is None:
                 self.noise_rms = 0.98 * self.noise_rms + 0.02 * rms
             self.noise_rms = max(40.0, min(900.0, self.noise_rms))
             if self._hold > 0:

@@ -14,11 +14,11 @@ const DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 const SPEEDS = [0.8, 0.9, 1, 1.15, 1.3];
 const WAKE_PRESETS = ["hey herdr", "ok herdr", "hey flock", "computer", "hey jarvis"];
 const DEFAULT_WAKE_PHRASE = WAKE_PRESETS[0];
-const DEFAULT_WAKE_THRESHOLD = 0.25;
+const DEFAULT_WAKE_THRESHOLD = 0.15;
 const WAKE_THRESHOLDS = [
-  { id: "strict", val: 0.35, label: "Strict", tip: "Fewer false triggers; speak clearly" },
+  { id: "strict", val: 0.25, label: "Strict", tip: "Fewer false triggers; speak clearly" },
   { id: "balanced", val: DEFAULT_WAKE_THRESHOLD, label: "Balanced", tip: "Recommended default sensitivity" },
-  { id: "sensitive", val: 0.15, label: "Sensitive", tip: "Easier to trigger from farther away" },
+  { id: "sensitive", val: 0.10, label: "Sensitive", tip: "Easier to trigger from farther away" },
 ];
 const savedWakePhrase = () => String(shared("voice-agent.wake_phrase") ?? DEFAULT_WAKE_PHRASE).trim() || DEFAULT_WAKE_PHRASE;
 
@@ -176,7 +176,7 @@ export default class VoiceAgentVoices extends View {
         .child(button("wake-save", dirty ? "Apply" : "Saved", null, (cx) => this.saveWakePhrase(this.wakeDraft, cx), dirty)))
       .child(h_flex().gap(6).items_center().flex_wrap()
         .children(WAKE_THRESHOLDS.map((s) =>
-          pill(`wake-thresh-${s.id}`, Math.abs(wakeThresh - s.val) < 0.03, s.label,
+          pill(`wake-thresh-${s.id}`, Math.abs(wakeThresh - s.val) < 0.025, s.label,
             () => setShared("voice-agent.wake_threshold", s.val), s.tip)))
         .child(pill("wake-echo-pause", !bargeIn, "Pause while speaking",
           () => setShared("voice-agent.wake_barge_in", false),
@@ -217,7 +217,7 @@ export default class VoiceAgentVoices extends View {
     const customTags = shared("voice-agent.tags") ?? {};
     const resolvedTags = shared("voice-agent.resolved_tags") ?? {};
     const autoTags = shared("voice-agent.auto_tags") ?? {};
-    const codeOf = (addr) => customTags[addr] || resolvedTags[addr] || autoTags[addr] || "";
+    const codeOf = (addr) => resolvedTags[addr] || customTags[addr] || autoTags[addr] || "";
     const selectedAgent = this.target === "default" ? null : list.find((a) => a.address === this.target);
     const selCode = selectedAgent ? codeOf(selectedAgent.address) : "";
     const triggerLabel = selectedAgent

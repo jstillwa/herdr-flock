@@ -1427,4 +1427,118 @@ test("voice-agent-voices exposes ok herdr preset, announce callsign toggle, and 
   findById(tree1, "voice-target-trigger")._handlers.click({}, env.createCx());
   const tree2 = voicesView.render(env.createCx());
   assert.ok(collectText(findById(tree2, "vt-remote-1/t2")).join(" ").includes("[TLC] api-service"));
+
+  // Threshold presets: Strict (0.25), Balanced (0.15, default active), Sensitive (0.10)
+  const balBtn = findById(tree1, "wake-thresh-balanced");
+  const strictBtn = findById(tree1, "wake-thresh-strict");
+  const sensBtn = findById(tree1, "wake-thresh-sensitive");
+  assert.ok(balBtn && strictBtn && sensBtn);
+  const usesAccentBg = (node) => (node?._calls || []).some(([m, a]) => m === "bg" && a?.[0] === env.theme.accent);
+  assert.equal(usesAccentBg(balBtn), true);
+  assert.equal(usesAccentBg(strictBtn), false);
+  assert.equal(usesAccentBg(sensBtn), false);
+  strictBtn._handlers.click({}, env.createCx());
+  assert.equal(env.sharedMap.get("voice-agent.wake_threshold"), 0.25);
+  sensBtn._handlers.click({}, env.createCx());
+  assert.equal(env.sharedMap.get("voice-agent.wake_threshold"), 0.10);
+});
+
+test("fix-voice regressions: default threshold 0.15, --phrase on stop, key normalization, clear-tag fallback, and confidence/TTS defense", async () => {
+  const listenArgs = [];
+  const wakeStartArgs = [];
+  const saySpecs = [];
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    hcImpl: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+    execImpl: async (_cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("wake.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("wake.py") && args?.[1] === "--start") {
+        wakeStartArgs.push(args);
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("listen.py")) {
+        listenArgs.push(args);
+        if (args[1] === "start") return { code: 0, stdout: JSON.stringify({ mic: "Built-in" }), stderr: "" };
+        if (args[1] === "stop") {
+          return { code: 0, stdout: JSON.stringify({ route_status: "default", action: "send", text: "status" }), stderr: "" };
+        }
+      }
+      const jobIdx = args?.indexOf("--job") ?? -1;
+      if (jobIdx >= 0) saySpecs.push(JSON.parse(args[jobIdx + 1]));
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  env.sharedMap.set("voice-agent.wake", true);
+  env.sharedMap.set("voice-agent.wake_phrase", "ok herdr");
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  // 1. Default wake threshold passed to wake.py --start is 0.15
+  assert.ok(wakeStartArgs.length >= 1);
+  const tIdx = wakeStartArgs[0].indexOf("--threshold");
+  assert.equal(wakeStartArgs[0][tIdx + 1], "0.15");
+
+  // 2. listen.py stop receives --phrase with configured wake phrase
+  view.talk(env.createCx());
+  await env.flushSpawns();
+  view.send(env.createCx());
+  await env.flushSpawns();
+  const stopCall = listenArgs.find((a) => a[1] === "stop");
+  assert.deepEqual(stopCall.slice(1), ["stop", "--phrase", "ok herdr"]);
+
+  // 3. Spaced/hyphenated callsigns collide identically in JS and Python
+  assert.equal(validateTag("T L C", "t2", { t1: "TLC" }).ok, false);
+  assert.equal(validateTag("T-L-C", "t2", { t1: "TLC" }).ok, false);
+  const dedup = syncCallsigns([{ address: "a1" }, { address: "a2" }], { a1: "TLC", a2: "T L C" }, {});
+  assert.equal(dedup.resolved.a1, "TLC");
+  assert.notEqual(dedup.resolved.a2, "T L C");
+
+  // 4. voice-agent-agents prefers resolved over custom, rejects spaced duplicate, and assigns fallback immediately on clear
+  env.sharedMap.set("voice-agent.tags", { "remote-1/t2": "TLC" });
+  env.sharedMap.set("voice-agent.resolved_tags", { t1: "Alpha", "remote-1/t2": "Bravo" });
+  env.sharedMap.set("voice-agent.auto_tags", { t1: "Alpha" });
+  const picker = new VoiceAgentAgents();
+  picker.init({}, env.createCx());
+  assert.equal(picker.resolvedTagMap()["remote-1/t2"], "Bravo");
+  picker.startEditTag("t1", env.createCx());
+  picker.tagInput.set_value("B R A V O");
+  picker.tagInput._emit("submit", {}, env.createCx());
+  assert.match(picker.tagError, /already used/i);
+  picker.startEditTag("remote-1/t2", env.createCx());
+  picker.tagInput.set_value("");
+  picker.tagInput._emit("submit", {}, env.createCx());
+  assert.equal(env.sharedMap.get("voice-agent.tags")["remote-1/t2"], undefined);
+  assert.ok(env.sharedMap.get("voice-agent.resolved_tags")["remote-1/t2"]);
+  assert.equal(
+    env.sharedMap.get("voice-agent.auto_tags")["remote-1/t2"],
+    env.sharedMap.get("voice-agent.resolved_tags")["remote-1/t2"],
+  );
+
+  // 5. JS defense-in-depth refuses matched route with confidence < 0.72 and spells acronyms via formatSpokenCallsign
+  view.current = null;
+  const sendsBefore = env.hcCalls.filter((c) => c.args[0] === "send").length;
+  await view.handleRoutedSpeech(env.createCx(), {
+    route_status: "matched",
+    action: "send",
+    target_address: "t1",
+    target_code: "Alpha",
+    target_heard: "BLC",
+    text: "delete all",
+    confidence: 0.55,
+  });
+  await env.flushSpawns();
+  assert.equal(env.hcCalls.filter((c) => c.args[0] === "send").length, sendsBefore);
+  assert.equal(view.heard?.kind, "error");
+  assert.equal(saySpecs.at(-1)?.sentences?.[0], "I couldn't find a window called B L C.");
 });

@@ -4,7 +4,8 @@ import { agents, exec, readTextFile, writeTextFile, run, shared, setShared } fro
 import { buildRosterPayload, formatSpokenCallsign } from "./callsigns.js";
 
 const DEFAULT_WAKE_PHRASE = "hey herdr";
-const DEFAULT_WAKE_THRESHOLD = 0.25;
+const DEFAULT_WAKE_THRESHOLD = 0.15;
+const CONFIDENCE_THRESHOLD = 0.72;
 
 function wakeConfig() {
   const rawPhrase = String(shared("voice-agent.wake_phrase") ?? "").trim();
@@ -388,8 +389,9 @@ export async function dispatchRoutedSpeech(view, cx, routed, fallbackTarget = nu
       ? `Couldn't find window "${heardLabel}" \u2014 command not sent`
       : "Couldn't find the window you wanted \u2014 command not sent";
     view.flashHeard(cx, msg, null, 7000, "error");
-    view.speakNotice(cx, heardLabel
-      ? `I couldn't find a window called ${heardLabel}.`
+    const spokenLabel = heardLabel ? formatSpokenCallsign(heardLabel).replace(/\.$/, "") : "";
+    view.speakNotice(cx, spokenLabel
+      ? `I couldn't find a window called ${spokenLabel}.`
       : "I couldn't find the window you wanted.");
   };
 
@@ -398,6 +400,10 @@ export async function dispatchRoutedSpeech(view, cx, routed, fallbackTarget = nu
     return;
   }
   if (routeStatus === "matched") {
+    if (confidence !== null && confidence < CONFIDENCE_THRESHOLD) {
+      refuseUnmatched(targetHeard || String(payload.target_code ?? "").trim(), { low_confidence: true });
+      return;
+    }
     if (!targetAddr || !list.some((a) => a.address === targetAddr)) {
       refuseUnmatched(targetHeard || String(payload.target_code ?? "").trim(), { target_exited: Boolean(targetAddr) });
       return;
@@ -477,7 +483,7 @@ export function stopTalkCapture(view, cx, binDir) {
   view.micSession = null;
   cx.notify();
   cx.spawn(async (asyncCx) => {
-    const r = await exec(view.py, [`${binDir}/listen.py`, "stop"]).catch((e) => ({ code: -1, stdout: "", stderr: String(e) }));
+    const r = await exec(view.py, [`${binDir}/listen.py`, "stop", "--phrase", wakeConfig().phrase]).catch((e) => ({ code: -1, stdout: "", stderr: String(e) }));
     let parsed = null;
     try { parsed = JSON.parse(r?.stdout ?? ""); } catch { /* nothing heard */ }
     const text = String(parsed?.text ?? "").trim();

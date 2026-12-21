@@ -53,156 +53,52 @@ CALLSIGN_POOL_WORDS: frozenset[str] = frozenset(
 
 # Common short words/acronyms that should not trigger false unmatched refusals
 # when they appear without an explicit routing cue (e.g. "UI looks broken").
-_COMMON_UPPER_WORDS: frozenset[str] = frozenset(
-    {
-        "OK",
-        "HI",
-        "NO",
-        "GO",
-        "DO",
-        "IF",
-        "SO",
-        "UP",
-        "MY",
-        "ME",
-        "WE",
-        "US",
-        "HE",
-        "IN",
-        "ON",
-        "AT",
-        "IT",
-        "IS",
-        "TO",
-        "OF",
-        "OR",
-        "AN",
-        "AS",
-        "BY",
-        "AM",
-        "PM",
-        "OH",
-        "PR",
-        "CI",
-        "CD",
-        "UI",
-        "UX",
-        "AI",
-        "ML",
-        "DB",
-        "OS",
-        "JS",
-        "TS",
-        "PY",
-        "SH",
-        "VS",
-        "CLI",
-        "API",
-        "URL",
-        "SQL",
-        "CSS",
-        "SSH",
-        "TLS",
-        "DNS",
-        "ENV",
-        "RAM",
-        "CPU",
-        "GPU",
-        "PDF",
-        "CSV",
-        "SVG",
-        "PNG",
-        "JPG",
-        "WAV",
-        "MP3",
-        "TTS",
-        "STT",
-        "VAD",
-        "AGC",
-        "KWS",
-        "LOG",
-        "RUN",
-        "FIX",
-        "ADD",
-        "GET",
-        "SET",
-        "PUT",
-        "DEL",
-        "ALL",
-        "NEW",
-        "OLD",
-        "YES",
-        "NOT",
-        "AND",
-        "FOR",
-        "THE",
-        "WHY",
-        "HOW",
-        "WHO",
-        "HTML",
-        "JSON",
-        "HTTP",
-        "YAML",
-        "TOML",
-        "UUID",
-        "REST",
-        "GRPC",
-        "DIFF",
-        "TEST",
-    }
+_COMMON_UPPER_WORDS: frozenset[str] = (
+    frozenset({"OK", "HI", "NO", "GO", "DO", "IF", "SO", "UP", "MY", "ME", "WE", "US", "HE", "IN", "ON", "AT", "IT"})
+    | frozenset({"IS", "TO", "OF", "OR", "AN", "AS", "BY", "AM", "PM", "OH", "PR", "CI", "CD", "UI", "UX", "AI", "ML"})
+    | frozenset({"DB", "OS", "JS", "TS", "PY", "SH", "VS", "IO", "FS", "IP", "ID", "VM", "QA", "DI", "BG", "FG", "CLI"})
+    | frozenset(
+        {"API", "URL", "SQL", "CSS", "SSH", "TLS", "DNS", "ENV", "RAM", "CPU", "GPU", "PDF", "CSV", "SVG", "PNG"}
+    )
+    | frozenset(
+        {"JPG", "WAV", "MP3", "TTS", "STT", "VAD", "AGC", "KWS", "LOG", "RUN", "FIX", "ADD", "GET", "SET", "PUT"}
+    )
+    | frozenset(
+        {"DEL", "ALL", "NEW", "OLD", "YES", "NOT", "AND", "FOR", "THE", "WHY", "HOW", "WHO", "MCP", "LLM", "JWT"}
+    )
+    | frozenset(
+        {"SDK", "DOM", "NPM", "AWS", "GCP", "PID", "EOF", "AST", "ORM", "CDN", "VPC", "IAM", "SLO", "SLA", "CVE"}
+    )
+    | frozenset(
+        {"XSS", "RPC", "XML", "SSL", "TCP", "UDP", "USB", "IDE", "GIT", "SSO", "MFA", "NVM", "NPX", "PIP", "PKG"}
+    )
+    | frozenset(
+        {"BIN", "SRC", "LIB", "DOC", "CFG", "DEV", "OPS", "SRE", "E2E", "DTO", "DAO", "SSD", "HDD", "LAN", "WAN"}
+    )
+    | frozenset({"VPN", "UTF", "HTML", "JSON", "HTTP", "YAML", "TOML", "UUID", "REST", "GRPC", "DIFF", "TEST", "RBAC"})
+    | frozenset({"CORS", "CSRF", "CRUD", "REPL", "LINT", "WARN", "INFO", "TODO", "CRLF", "PNPM", "ANSI", "UNIX"})
 )
 
-_NON_TARGET_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "a",
-        "all",
-        "an",
-        "any",
-        "are",
-        "be",
-        "can",
-        "do",
-        "everyone",
-        "has",
-        "her",
-        "here",
-        "him",
-        "his",
-        "how",
-        "is",
-        "it",
-        "its",
-        "me",
-        "my",
-        "now",
-        "on",
-        "one",
-        "our",
-        "out",
-        "please",
-        "some",
-        "someone",
-        "status",
-        "test",
-        "tests",
-        "that",
-        "the",
-        "their",
-        "them",
-        "there",
-        "this",
-        "those",
-        "up",
-        "us",
-        "was",
-        "we",
-        "what",
-        "which",
-        "who",
-        "you",
-        "your",
-    }
+_NON_TARGET_STOPWORDS: frozenset[str] = (
+    frozenset({"a", "all", "an", "any", "are", "be", "can", "do", "everyone", "has", "her", "here", "him", "his"})
+    | frozenset({"how", "is", "it", "its", "me", "my", "now", "on", "one", "our", "out", "please", "some", "someone"})
+    | frozenset(
+        {"status", "test", "tests", "that", "the", "their", "them", "there", "this", "those", "up", "us", "was"}
+    )
+    | frozenset({"we", "what", "which", "who", "you", "your"})
 )
+
+_NON_TARGET_NOUNS: frozenset[str] = (
+    frozenset({"bar", "border", "branch", "bug", "button", "cache", "color", "config", "count", "crash", "dialog"})
+    | frozenset({"diff", "distinct", "error", "event", "field", "focus", "font", "footer", "form", "frame", "grid"})
+    | frozenset({"handler", "header", "height", "input", "layout", "list", "loop", "manager", "menu", "modal", "mode"})
+    | frozenset({"output", "pane", "panel", "pool", "popup", "process", "prompt", "queue", "resize", "ring", "scroll"})
+    | frozenset({"service", "sidebar", "size", "state", "style", "tab", "table", "text", "thread", "title", "toolbar"})
+    | frozenset({"users", "view", "width", "window", "worker"})
+)
+
+_WAKE_PREFIX_HEADS: frozenset[str] = frozenset({"hey", "ok", "okay", "hi", "yo"})
+_DISTINCTIVE_WAKE_TAILS: frozenset[str] = frozenset({"herdr", "herder", "jarvis"})
 
 _TRIM_PUNCT = " \t\r\n.,:;!?\"'()[]-"
 _CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -256,7 +152,7 @@ def expand_wake_phrases(raw_phrase: str | None) -> list[str]:
 
 
 def strip_wake_prefix(text: str, phrases: Sequence[str]) -> str:
-    """Strip a leading wake phrase (and trailing punctuation) from a transcribed command."""
+    """Strip a leading wake phrase (or clipped wake-word tail from pre-roll)."""
     s = (text or "").strip()
     if not s:
         return ""
@@ -271,8 +167,18 @@ def strip_wake_prefix(text: str, phrases: Sequence[str]) -> str:
         pat = r"^(?:[\"'(\[\s]*)" + r"[\s,.:;-]+".join(words) + r"(?:[\s,.:;!?-]+|$)"
         m = re.match(pat, s, flags=re.IGNORECASE)
         if m:
-            s = s[m.end() :].strip()
-            break
+            return s[m.end() :].strip()
+    # Handle 400ms pre-roll clipping the leading "hey"/"ok" of a multi-word wake phrase.
+    clipped_tails: set[str] = set()
+    for phrase in unique:
+        parts = phrase.split()
+        if len(parts) >= 2 and parts[0] in _WAKE_PREFIX_HEADS and len(parts[-1]) >= 4:
+            clipped_tails.add(parts[-1])
+    for tail in sorted(clipped_tails, key=len, reverse=True):
+        sep = r"(?:[\s,.:;!?-]+|$)" if tail in _DISTINCTIVE_WAKE_TAILS else r"(?:\s*[,.:;!?-]+|$)"
+        m = re.match(r"^(?:[\"'(\[\s]*)" + re.escape(tail) + sep, s, flags=re.IGNORECASE)
+        if m:
+            return s[m.end() :].strip()
     return s
 
 
@@ -284,19 +190,13 @@ def _sanitize_label(val: object, max_len: int = 48) -> str:
 
 
 def normalize_code_key(text: str | None) -> str:
-    """Normalize a callsign for exact lookup (handles case, dots, and spaced letters)."""
+    """Normalize a callsign for exact lookup (strips case, dots, hyphens, and spaces)."""
     if not isinstance(text, str):
         return ""
     raw = text.strip().strip(_TRIM_PUNCT)
     if not raw:
         return ""
-    compact = re.sub(r"[.\-\s]+", " ", raw).strip()
-    parts = compact.split()
-    if 2 <= len(parts) <= 6 and all(len(p) == 1 and p.isascii() and p.isalpha() for p in parts):
-        return "".join(parts).lower()
-    if re.fullmatch(r"(?:[A-Za-z]\.){2,6}", raw):
-        return raw.replace(".", "").lower()
-    return re.sub(r"\s+", " ", compact).lower()
+    return re.sub(r"[.\-\s]+", "", raw).lower()
 
 
 def load_roster(path: str) -> dict | None:
@@ -484,10 +384,10 @@ def _match_spaced_letters(text: str) -> tuple[str, str, str] | None:
 
 
 def _match_active_leading(stripped: str, index: dict[str, dict]) -> tuple[dict, str] | None:
-    # Check multi-word active callsigns first (e.g. "Alpha 2"), longest first.
+    # Check multi-word and hyphenated active callsigns first (e.g. "Alpha 2", "Dev-1"), longest first.
     candidates = sorted(index.items(), key=lambda item: len(item[1]["code"]), reverse=True)
     for _key, agent in candidates:
-        words = [re.escape(w) for w in agent["code"].split() if w]
+        words = [re.escape(w) for w in re.split(r"[\s\-]+", agent["code"]) if w]
         if not words:
             continue
         pat = r"^(?:[\"'(\[\s]*)" + r"[\s,.:;-]+".join(words) + r"(?=$|[\s,.:;!?-]+)"
@@ -586,25 +486,42 @@ def _parse_cue_route(stripped: str, raw_text: str, index: dict[str, dict]) -> tu
                     target_heard=span.strip(),
                     confidence=0.35,
                 ),
-                "explicit_cue",
+                "spaced_acronym",
             )
 
-    tok_m = re.match(r"^([^\s,.:;!?]+)", after)
+    tok_m = re.match(r"^([^\s,.:;!?]+)(\s*[,.:;!?]+|\s+|$)", after)
     if not tok_m:
         return None
     tok = tok_m.group(1).strip(_TRIM_PUNCT)
     if not tok:
         return None
+    tok_sep = tok_m.group(2)
     tok_l = tok.lower()
-    is_strict_cue = explicit_entity or cue in ("focus", "select", "target", "tell", "window", "agent")
-    if is_strict_cue and tok_l not in _NON_TARGET_STOPWORDS:
+    has_punct_sep = any(c in tok_sep for c in ",.:;!?") or tok_sep == ""
+    if _is_pool_word(tok) or _is_acronym_token(tok):
+        act = (
+            "focus" if cue in ("focus", "show", "switch to") else ("select" if cue in ("select", "target") else "send")
+        )
+        return (
+            make_route_result("unmatched", act, "", raw_text, target_heard=tok, confidence=0.35),
+            "explicit_cue",
+        )
+    if tok_l in _NON_TARGET_STOPWORDS or tok_l in _NON_TARGET_NOUNS:
+        return None
+    if explicit_entity and (tok[0].isupper() or has_punct_sep):
         act = "focus" if cue == "focus" else ("select" if cue in ("select", "target") else "send")
         return (
             make_route_result("unmatched", act, "", raw_text, target_heard=tok, confidence=0.35),
             "explicit_cue",
         )
-    if _is_pool_word(tok) or _is_acronym_token(tok):
-        act = "focus" if cue in ("focus", "show", "switch to") else "send"
+    after_tok = after[tok_m.end() :]
+    if cue == "tell" and (has_punct_sep or re.match(r"^to\b", after_tok, flags=re.IGNORECASE)):
+        return (
+            make_route_result("unmatched", "send", "", raw_text, target_heard=tok, confidence=0.35),
+            "explicit_cue",
+        )
+    if cue in ("focus", "select", "target", "window", "agent") and tok[0].isupper():
+        act = "focus" if cue == "focus" else ("select" if cue in ("select", "target") else "send")
         return (
             make_route_result("unmatched", act, "", raw_text, target_heard=tok, confidence=0.35),
             "explicit_cue",
@@ -657,13 +574,14 @@ def _parse_transcript_route_with_reason(
         if is_clear_acronym and 2 <= len(collapsed) <= 4 and collapsed not in _COMMON_UPPER_WORDS:
             return (
                 make_route_result("unmatched", "send", "", raw, target_heard=span.strip(), confidence=0.35),
-                "acronym",
+                "spaced_acronym",
             )
 
-    first_m = re.match(r"^([^\s,.:;!?]+)", stripped)
+    first_m = re.match(r"^([^\s,.:;!?]+)(\s*[,.:;!?]+|\s+|$)", stripped)
     if first_m:
         first_tok = first_m.group(1).strip(_TRIM_PUNCT)
-        if _is_acronym_token(first_tok):
+        has_sep = any(c in first_m.group(2) for c in ",.:;!?") or first_m.group(2) == ""
+        if has_sep and _is_acronym_token(first_tok):
             return (
                 make_route_result("unmatched", "send", "", raw, target_heard=first_tok, confidence=0.35),
                 "acronym",
@@ -721,14 +639,15 @@ def resolve_routed_speech(
     if not raw_text:
         return make_route_result("default", "send", "", "", confidence=1.0)
 
+    has_explicit_command = "command" in parsed_json and isinstance(parsed_json.get("command"), str)
     command = str(parsed_json.get("command") or "").strip()
     if wake_phrases:
         command = strip_wake_prefix(command, wake_phrases)
     action_raw = str(parsed_json.get("action") or "send").strip().lower()
     action = action_raw if action_raw in _VALID_ACTIONS else "send"
-    target_attempted = bool(parsed_json.get("target_attempted"))
     target_heard = _clean_opt_str(parsed_json.get("target_heard"))
     matched_code = _clean_opt_str(parsed_json.get("matched_code"))
+    target_attempted = bool(parsed_json.get("target_attempted")) or bool(matched_code or target_heard)
     default_conf = 0.0 if target_attempted else 1.0
     confidence = _parse_confidence(parsed_json.get("confidence"), default_conf)
 
@@ -758,11 +677,14 @@ def resolve_routed_speech(
             confidence=confidence,
         )
 
-    # Safety net: catch obvious active callsigns, explicit cues, or acronyms Gemini missed.
+    # Safety net: only override Gemini target_attempted=false on exact active roster
+    # matches or unmistakable spaced/dotted callsign attempts (never plain English/dev acronyms).
     if has_active_roster(roster):
         det, reason = _parse_transcript_route_with_reason(raw_text, roster, wake_phrases)
-        if det["route_status"] == "matched" or reason in ("explicit_cue", "acronym"):
+        if det["route_status"] == "matched" or reason == "spaced_acronym":
             return det
 
-    cleaned_cmd = command or (strip_wake_prefix(raw_text, wake_phrases) if wake_phrases else raw_text)
+    cleaned_cmd = (
+        command if has_explicit_command else (strip_wake_prefix(raw_text, wake_phrases) if wake_phrases else raw_text)
+    )
     return make_route_result("default", "send", cleaned_cmd, raw_text, confidence=confidence)

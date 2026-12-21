@@ -25,15 +25,19 @@ export function normalizeTag(raw) {
   return cleaned;
 }
 
+export function callsignKey(raw) {
+  return String(raw ?? "").replace(/[\s.-]+/g, "").toLowerCase();
+}
+
 export function validateTag(raw, address, resolvedTags = {}) {
   const tag = normalizeTag(raw);
   if (!tag) {
     return { ok: false, tag: "", error: "Callsign cannot be empty" };
   }
-  const needle = tag.toLowerCase();
+  const needle = callsignKey(tag);
   for (const [otherAddr, otherCode] of Object.entries(resolvedTags ?? {})) {
     if (otherAddr === address) continue;
-    if (String(otherCode ?? "").trim().toLowerCase() === needle) {
+    if (callsignKey(otherCode) === needle) {
       return { ok: false, tag, error: `"${tag}" is already used by ${otherAddr}` };
     }
   }
@@ -57,7 +61,7 @@ function nextPoolWord(used) {
     const suffix = round === 1 ? "" : ` ${round}`;
     for (const base of CALLSIGN_POOL) {
       const candidate = `${base}${suffix}`;
-      if (!used.has(candidate.toLowerCase())) return candidate;
+      if (!used.has(callsignKey(candidate))) return candidate;
     }
   }
   return `Agent ${used.size + 1}`;
@@ -84,9 +88,10 @@ export function syncCallsigns(agentList, customTags = {}, autoTags = {}) {
   // 1. Reserve valid custom overrides first so auto words never collide with them.
   for (const addr of liveAddrs) {
     const norm = normalizeTag(custom[addr]);
-    if (norm && !used.has(norm.toLowerCase())) {
+    const key = callsignKey(norm);
+    if (norm && key && !used.has(key)) {
       resolved[addr] = norm;
-      used.add(norm.toLowerCase());
+      used.add(key);
     }
   }
 
@@ -94,10 +99,11 @@ export function syncCallsigns(agentList, customTags = {}, autoTags = {}) {
   for (const addr of liveAddrs) {
     if (resolved[addr]) continue;
     const prev = normalizeTag(auto[addr]);
-    if (prev && !used.has(prev.toLowerCase())) {
+    const key = callsignKey(prev);
+    if (prev && key && !used.has(key)) {
       resolved[addr] = prev;
       nextAuto[addr] = prev;
-      used.add(prev.toLowerCase());
+      used.add(key);
     }
   }
 
@@ -107,7 +113,7 @@ export function syncCallsigns(agentList, customTags = {}, autoTags = {}) {
     const word = nextPoolWord(used);
     resolved[addr] = word;
     nextAuto[addr] = word;
-    used.add(word.toLowerCase());
+    used.add(callsignKey(word));
   }
 
   return {

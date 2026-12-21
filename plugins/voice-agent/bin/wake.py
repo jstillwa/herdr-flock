@@ -34,6 +34,7 @@ DATA = wake_setup.DATA
 STATE = wake_setup.STATE
 WAKE_JSON = os.path.join(STATE, "wake.json")
 WAKE_LOG = os.path.join(STATE, "wake.log")
+WAKE_STDERR_LOG = os.path.join(STATE, "wake-stderr.log")
 WAKE_PID = wake_setup.WAKE_PID
 WAKE_KEYWORDS = os.path.join(STATE, "wake-keywords.txt")
 HEARTBEAT = os.path.join(DATA, "spool", ".heartbeat")
@@ -185,10 +186,11 @@ def capture_until_silence(
     """Record 100 ms PCM frames until trailing silence, no-speech timeout, or hard cap."""
     frames = list(preroll)
     clamped_noise = max(40.0, min(900.0, float(noise_rms)))
-    speech_thresh = max(260.0, clamped_noise * 2.2)
-    cont_thresh = max(190.0, clamped_noise * 1.7)
+    speech_thresh = max(165.0, clamped_noise * 1.9)
+    cont_thresh = max(125.0, clamped_noise * 1.5)
+    rms_window: collections.deque[float] = collections.deque(maxlen=25)
     heard_speech = False
-    voiced_streak = 0
+    voiced_streak = 1 if (chime_grace_chunks == 0 and preroll and pcm_rms(preroll[-1]) >= speech_thresh) else 0
     silent_chunks = 0
 
     for idx in range(MAX_CAPTURE_CHUNKS):
@@ -199,6 +201,12 @@ def capture_until_silence(
             break
         frames.append(chunk)
         rms = pcm_rms(chunk)
+        rms_window.append(rms)
+        floor_est = wake_setup.estimate_stationary_floor(rms_window, clamped_noise)
+        if floor_est is not None:
+            clamped_noise = max(40.0, min(900.0, 0.7 * clamped_noise + 0.3 * floor_est))
+            speech_thresh = max(165.0, clamped_noise * 1.9)
+            cont_thresh = max(125.0, clamped_noise * 1.5)
         in_grace = idx < chime_grace_chunks
         if not heard_speech:
             if not in_grace and rms >= speech_thresh:
@@ -246,6 +254,7 @@ def _terminate_mic() -> None:
         except Exception:
             try:
                 proc.kill()
+                proc.wait(timeout=1)
             except Exception:
                 pass
 
@@ -430,6 +439,7 @@ def _daemon_loop(
         log_event("mic_open", mic=mic_label)
         emit("listening", force=True)
         assert proc.stdout is not None
+        paused_for_talk = False
 
         while not stopping.is_set():
             now_mono = time.monotonic()
@@ -451,6 +461,7 @@ def _daemon_loop(
                 )
 
             if is_manual_recording():
+                paused_for_talk = True
                 _terminate_mic()
                 preroll.clear()
                 kws.reset_stream(stream)
@@ -496,7 +507,8 @@ def _daemon_loop(
             if stopping.is_set():
                 break
 
-        _log_ffmpeg_exit(proc, stderr_tail, stderr_thread, mic_label)
+        if not paused_for_talk:
+            _log_ffmpeg_exit(proc, stderr_tail, stderr_thread, mic_label)
         _terminate_mic()
         if not stopping.is_set():
             time.sleep(1.0)
@@ -582,10 +594,11 @@ def stop_daemon() -> bool:
 
 def _open_daemon_stderr_fd() -> int:
     os.makedirs(STATE, exist_ok=True)
-    fd = os.open(WAKE_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    # Use a dedicated file truncated on each start; never os.replace() it while held open.
+    fd = os.open(WAKE_STDERR_LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     if sys.platform != "win32":
         try:
-            os.chmod(WAKE_LOG, 0o600)
+            os.chmod(WAKE_STDERR_LOG, 0o600)
         except OSError:
             pass
     return fd

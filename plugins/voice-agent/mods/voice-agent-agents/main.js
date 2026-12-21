@@ -4,6 +4,28 @@ import { agents, checking, focused, spaces, theme, run, shared, setShared, props
 
 const ICON = (name) => `mods/voice-agent/${name}.svg`;
 const MAX_TAG_LEN = 16;
+const CALLSIGN_POOL = [
+  "Alpha", "Bravo", "Delta", "Echo", "Fox",
+  "Golf", "Hotel", "India", "Juliet", "Kilo",
+  "Lima", "Metro", "Nova", "Oscar", "Papa",
+  "Quebec", "Romeo", "Sierra", "Tango", "Uniform",
+  "Victor", "Whiskey", "Xray", "Yankee", "Zulu",
+];
+
+function callsignKey(raw) {
+  return String(raw ?? "").replace(/[\s.-]+/g, "").toLowerCase();
+}
+
+function nextPoolWord(used) {
+  for (let round = 1; round < 1000; round += 1) {
+    const suffix = round === 1 ? "" : ` ${round}`;
+    for (const base of CALLSIGN_POOL) {
+      const candidate = `${base}${suffix}`;
+      if (!used.has(callsignKey(candidate))) return candidate;
+    }
+  }
+  return `Agent ${used.size + 1}`;
+}
 
 function normalizeTag(raw) {
   const cleaned = String(raw ?? "")
@@ -22,10 +44,10 @@ function normalizeTag(raw) {
 function validateTag(raw, address, resolvedTags) {
   const tag = normalizeTag(raw);
   if (!tag) return { ok: false, tag: "", error: "Callsign cannot be empty" };
-  const needle = tag.toLowerCase();
+  const needle = callsignKey(tag);
   for (const [otherAddr, otherCode] of Object.entries(resolvedTags ?? {})) {
     if (otherAddr === address) continue;
-    if (String(otherCode ?? "").trim().toLowerCase() === needle) {
+    if (callsignKey(otherCode) === needle) {
       return { ok: false, tag, error: `"${tag}" is already used by ${otherAddr}` };
     }
   }
@@ -90,7 +112,7 @@ export default class VoiceAgentAgents extends View {
     const auto = shared("voice-agent.auto_tags") ?? {};
     const merged = {};
     for (const a of agents()) {
-      const code = custom[a.address] || resolved[a.address] || auto[a.address] || "";
+      const code = resolved[a.address] || custom[a.address] || auto[a.address] || "";
       if (code) merged[a.address] = code;
     }
     return merged;
@@ -117,12 +139,19 @@ export default class VoiceAgentAgents extends View {
     const trimmed = String(raw ?? "").trim();
     const nextTags = { ...(shared("voice-agent.tags") ?? {}) };
     const nextResolved = { ...(shared("voice-agent.resolved_tags") ?? {}) };
-    const auto = shared("voice-agent.auto_tags") ?? {};
+    const nextAuto = { ...(shared("voice-agent.auto_tags") ?? {}) };
     if (!trimmed) {
       delete nextTags[addr];
-      if (auto[addr]) nextResolved[addr] = auto[addr];
-      else delete nextResolved[addr];
+      const used = new Set();
+      for (const [otherAddr, otherCode] of Object.entries(this.resolvedTagMap())) {
+        if (otherAddr !== addr && otherCode) used.add(callsignKey(otherCode));
+      }
+      const prevAuto = normalizeTag(nextAuto[addr]);
+      const fallback = prevAuto && !used.has(callsignKey(prevAuto)) ? prevAuto : nextPoolWord(used);
+      nextAuto[addr] = fallback;
+      nextResolved[addr] = fallback;
       setShared("voice-agent.tags", nextTags);
+      setShared("voice-agent.auto_tags", nextAuto);
       setShared("voice-agent.resolved_tags", nextResolved);
       this.editingTagAddr = null;
       this.tagError = "";
