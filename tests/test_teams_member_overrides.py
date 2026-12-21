@@ -366,6 +366,10 @@ def test_floor_team_machine_override_claims_on_overridden_machine_and_default_cl
             worktree="",
             branch="",
             is_temp=False,
+            harness="claude",
+            model="sonnet",
+            thinking="medium",
+            bypass_permissions=False,
         )
         env["hub"].update_run(intent["id"], terminal="core:dev-02-core/t99", status="running")
         env["hc"].ls_terminals = [
@@ -482,6 +486,9 @@ def test_floor_team_does_not_reuse_persistent_terminals_from_different_repo(
             worktree="",
             branch="",
             is_temp=False,
+            harness="claude",
+            model="opus",
+            bypass_permissions=False,
         )
         env["hub"].update_run(lead_intent["id"], terminal="core:local-core-1/t10", status="running")
         worker_intent = env["hub"].create_run_intent(
@@ -494,6 +501,10 @@ def test_floor_team_does_not_reuse_persistent_terminals_from_different_repo(
             branch="",
             lead_addr="core:local-core-1/t10",
             is_temp=False,
+            harness="claude",
+            model="sonnet",
+            thinking="medium",
+            bypass_permissions=False,
         )
         env["hub"].update_run(worker_intent["id"], terminal="core:local-core-1/t11", status="running")
 
@@ -687,6 +698,9 @@ def test_reused_lead_in_floor_team_receives_bead_and_task_through_assign_path(
             worktree="",
             branch="",
             is_temp=False,
+            harness="claude",
+            model="opus",
+            bypass_permissions=False,
         )
         hub.update_run(lead_intent["id"], terminal="core:local-core-1/t10", status="running")
         hc.ls_terminals = [

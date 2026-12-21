@@ -177,7 +177,14 @@ def test_resolve_target_human_lead_direct_slug_prefix_and_no_cross_project_leaka
     assert idx.resolve_target("coder", project="alpha") == ("t3", "hub-box/t3")
     assert idx.resolve_target("coder", project="beta") == ("remote-worker/t10", "remote-worker/t10")
 
-    # 5. Unique name-prefix match when no active run exists for that agent
+    # 5. Unlabeled terminal with no active run MUST fail closed for explicit project="alpha" (F-039),
+    #    resolve when project="", and resolve for project="alpha" once project metadata is present.
+    with pytest.raises(TargetUnresolvedError):
+        idx.resolve_target("reviewer", project="alpha")
+    assert idx.resolve_target("reviewer", project="") == ("t4", "hub-box/t4")
+    for term in snap["terminals"]:
+        if term.get("address") == "t4":
+            term["labels"] = {**(term.get("labels") or {}), "team.project": "alpha"}
     assert idx.resolve_target("reviewer", project="alpha") == ("t4", "hub-box/t4")
 
     # 6. Strict zero cross-project leakage: project="gamma" MUST fail closed instead of falling back to raw token

@@ -78,7 +78,8 @@ def test_verify_explicit_space_queries_route_prefixed_label_without_hc_get() -> 
     )
     assert bare == SPACE_B
     assert _space_label_queries(hc) == [f"herdr.space={SPACE_B}", f"herdr.space={REMOTE_ALIAS}/{SPACE_B}"]
-    assert not any(c[:2] == ["hc", "get"] for c in hc.calls)
+    # F-031: when `hc ls` omits inline `space`, confirm the single label-matched candidate via `hc get`.
+    assert [c for c in hc.calls if c[:2] == ["hc", "get"]] == [["hc", "get", f"{REMOTE_ALIAS}/t3", "--json"]]
 
 
 def test_verify_explicit_space_trusts_inline_live_space_from_hc_ls_without_hc_get() -> None:
