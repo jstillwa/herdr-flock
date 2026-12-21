@@ -1059,9 +1059,12 @@ def _setup_local_hub_swap_fixture(tmp_path: Path) -> tuple[Path, Path, Path, Pat
     return live_dir, staged_dir, db_path, venv_python
 
 
-def test_execute_systemd_hub_swap_real_sqlite_backup_atomic_swap_and_prev_retention(tmp_path: Path) -> None:
+def test_execute_systemd_hub_swap_real_sqlite_backup_atomic_swap_and_prev_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from herdr_team._upgrade_server import execute_systemd_hub_swap
 
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     live_dir, staged_dir, db_path, venv_python = _setup_local_hub_swap_fixture(tmp_path)
     cmd_calls: list[list[str]] = []
 
@@ -1099,9 +1102,12 @@ def test_execute_systemd_hub_swap_real_sqlite_backup_atomic_swap_and_prev_retent
     assert any("systemctl" in " ".join(c) and "restart" in " ".join(c) for c in cmd_calls)
 
 
-def test_execute_systemd_hub_swap_cold_import_failure_aborts_before_swap(tmp_path: Path) -> None:
+def test_execute_systemd_hub_swap_cold_import_failure_aborts_before_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from herdr_team._upgrade_server import execute_systemd_hub_swap
 
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     live_dir, staged_dir, db_path, venv_python = _setup_local_hub_swap_fixture(tmp_path)
     cmd_calls: list[list[str]] = []
 
@@ -1126,17 +1132,26 @@ def test_execute_systemd_hub_swap_cold_import_failure_aborts_before_swap(tmp_pat
     assert not any("systemctl" in " ".join(c) and "restart" in " ".join(c) for c in cmd_calls)
 
 
-def test_execute_systemd_hub_swap_healthz_failure_restores_prev_and_restarts(tmp_path: Path) -> None:
+def test_execute_systemd_hub_swap_healthz_failure_restores_prev_and_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from herdr_team._upgrade_server import execute_systemd_hub_swap
 
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     live_dir, staged_dir, db_path, venv_python = _setup_local_hub_swap_fixture(tmp_path)
     restart_calls: list[list[str]] = []
+    health_calls = 0
 
     def fake_cmd(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         joined = " ".join(argv)
         if "systemctl" in joined and "restart" in joined:
             restart_calls.append(list(argv))
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    def flaky_health() -> bool:
+        nonlocal health_calls
+        health_calls += 1
+        return health_calls >= 2
 
     res = execute_systemd_hub_swap(
         live_dir,
@@ -1145,7 +1160,7 @@ def test_execute_systemd_hub_swap_healthz_failure_restores_prev_and_restarts(tmp
         venv_python=venv_python,
         unit_name="herdr-team-hub.service",
         cmd_runner=fake_cmd,
-        health_check=lambda: False,
+        health_check=flaky_health,
     )
     assert res["ok"] is False
     assert res.get("rolled_back") is True

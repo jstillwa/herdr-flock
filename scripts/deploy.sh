@@ -30,6 +30,7 @@ source "$ENV_FILE"
 : "${HUB_MACHINE:?HUB_MACHINE (hc machine name of the hub host) is required}"
 : "${HUB_URL:?HUB_URL is required}"
 HUB_CHECKOUT="${HUB_CHECKOUT:-}"                       # git checkout on the hub host to fast-forward
+REMOTE_HUB_TOKEN_FILE="${REMOTE_HUB_TOKEN_FILE:-}"   # optional remote hub-host token path override
 HUB_TOKEN_FILE="${HUB_TOKEN_FILE:-$HOME/.config/herdr-team/hub-token}"
 GIT_PUSH_USER="${GIT_PUSH_USER:-}"                     # gh account used for push/fetch (one-shot)
 DESKTOPS="${DESKTOPS:-}"                               # space-separated "ssh_alias:windows_repo_path"
@@ -61,50 +62,133 @@ if [[ $SKIP_PUSH == 0 ]]; then
 fi
 
 if [[ $SKIP_HUB == 0 ]]; then
-  say "hub host $HUB_MACHINE: stage source, cold-import, back up DB, swap + restart (auto rollback)"
+  say "hub host $HUB_MACHINE: lock, stage unique dir, stop, backup DB, swap + restart (auto rollback)"
   if [[ $DRY == 0 ]]; then
+    read -r -d '' STAGE_AND_SWAP_PY <<'PYEOF' || true
+import base64, fcntl, importlib.util, json, os, pathlib, shutil, sys, tarfile
+from datetime import datetime, timezone
+
+full_sha, hub_url, tok_override = sys.argv[1], sys.argv[2], sys.argv[3]
+unit = os.environ.get("HERDR_HUB_UNIT") or "herdr-team-hub.service"
+home = pathlib.Path.home()
+state_dir = home / ".local/state/herdr-team"
+state_dir.mkdir(parents=True, exist_ok=True)
+os.chmod(state_dir, 0o700)
+lock_path = state_dir / "deploy.lock"
+lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    print("ERROR: another hub deploy is already in progress", file=sys.stderr)
+    os.close(lock_fd)
+    sys.exit(8)
+
+ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+stamp = f"{ts}-{os.getpid()}"
+share_dir = home / ".local/share"
+share_dir.mkdir(parents=True, exist_ok=True)
+staged = share_dir / f"herdr-team-src.new-{stamp}"
+tmp_tar = share_dir / f".herdr-team-stage-{stamp}.tar"
+try:
+    staged.mkdir(parents=True, exist_ok=False)
+    with tmp_tar.open("wb") as out_fh:
+        base64.decode(sys.stdin.buffer, out_fh)
+    dest_res = staged.resolve()
+    with tarfile.open(tmp_tar, "r:") as tf:
+        for m in tf.getmembers():
+            if m.issym() or m.islnk() or not (m.isreg() or m.isdir()):
+                raise ValueError(f"Disallowed archive entry: {m.name}")
+            parts = [s for s in m.name.split("/") if s]
+            if not parts or any(s in (".", "..") for s in parts) or "\\" in m.name or m.name.startswith("/"):
+                raise ValueError(f"Unsafe archive path: {m.name}")
+            out_p = staged.joinpath(*parts)
+            out_res = out_p.resolve()
+            if out_res != dest_res and dest_res not in out_res.parents:
+                raise ValueError(f"Archive entry escapes staging dir: {m.name}")
+            if m.isdir():
+                out_p.mkdir(parents=True, exist_ok=True)
+            else:
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                fh = tf.extractfile(m)
+                if fh is None:
+                    raise ValueError(f"Unreadable member: {m.name}")
+                with fh, out_p.open("wb") as dst:
+                    shutil.copyfileobj(fh, dst)
+                os.chmod(out_p, 0o755 if (m.mode & 0o111) else 0o644)
+    tmp_tar.unlink(missing_ok=True)
+    scripts_py = staged / "src/herdr_team/_upgrade_server_scripts.py"
+    spec = importlib.util.spec_from_file_location("_herdr_swap_scripts", str(scripts_py))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    detect_ns = mod.load_detect_namespace()
+    swap_ns = mod.load_swap_namespace()
+    pkg_ver = swap_ns["read_pkg_version"](staged, "")
+    meta = {
+        "version": pkg_ver,
+        "git_sha": full_sha,
+        "channel": "main",
+        "tag": "",
+        "source": "deploy.sh",
+        "installed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+    meta_tmp = staged / ".install-meta.json.tmp"
+    meta_tmp.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    meta_tmp.replace(staged / "install-meta.json")
+    probe = detect_ns["detect_systemd_unit"](unit, home=home, os_name="Linux")
+    if probe.get("layout") not in ("systemd_uv", "systemd_src"):
+        reason = probe.get("reason") or probe.get("layout")
+        print(f"ERROR: unsupported hub layout: {reason}", file=sys.stderr)
+        sys.exit(9)
+    cfg = {
+        "mode": probe["layout"],
+        "unit": probe.get("unit") or unit,
+        "src_dir": probe.get("src_dir") or str(share_dir / "herdr-team-src"),
+        "venv_dir": probe.get("venv_dir") or "",
+        "db_path": probe.get("db_path") or str(state_dir / "hub.db"),
+        "staged_dir": str(staged),
+        "hub_url": hub_url,
+        "exec_host": probe.get("exec_host", ""),
+        "exec_port": probe.get("exec_port", ""),
+        "token_file": tok_override or probe.get("token_file", ""),
+        "git_sha": full_sha,
+        "require_app_marker": True,
+    }
+    res = swap_ns["run_swap_transaction"](cfg, home=home, lock_held=True)
+    if res.get("ok"):
+        hz = res.get("healthz") if isinstance(res.get("healthz"), dict) else {}
+        ver = hz.get("version") or pkg_ver
+        sha = str(hz.get("git_sha") or "")[:12]
+        print(f"healthz verified: version={ver} git_sha={sha}")
+        if res.get("backup_db"):
+            print(f"backup {res['backup_db']}")
+        sys.exit(0)
+    if res.get("journal"):
+        print(res["journal"], file=sys.stderr)
+    err = str(res.get("error") or "server_upgrade_failed")
+    detail = str(res.get("detail") or "")
+    if err == "deploy_in_progress":
+        print("ERROR: another hub deploy is already in progress", file=sys.stderr)
+        sys.exit(8)
+    if res.get("fresh_install_failed"):
+        print(f"FRESH INSTALL FAILED ({err}): {detail}", file=sys.stderr)
+        sys.exit(9)
+    if res.get("rolled_back"):
+        print(f"ROLLBACK COMPLETE ({err}): restored {cfg['src_dir']} and verified /healthz", file=sys.stderr)
+        sys.exit(9)
+    print(f"ROLLBACK FAILED ({err}): {detail}", file=sys.stderr)
+    sys.exit(9)
+finally:
+    tmp_tar.unlink(missing_ok=True)
+    if staged.exists():
+        shutil.rmtree(staged, ignore_errors=True)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    os.close(lock_fd)
+PYEOF
     git archive "$FULL_SHA" src pyproject.toml uv.lock README.md LICENSE | base64 \
-      | hc exec --on "$HUB_MACHINE" -i -- bash -c '
-          set -euo pipefail
-          STAGE_SHA="$1"
-          N="$HOME/.local/share/herdr-team-src.new"
-          rm -rf "$N"; mkdir -p "$N"
-          base64 -d | tar -x -C "$N"
-          UV_PY="$HOME/.local/share/uv/tools/herdr-team/bin/python"
-          if [[ -x "$UV_PY" ]]; then
-            PKG_VER=$(cd "$N" && PYTHONPATH=src "$UV_PY" -c "import herdr_team, herdr_team.hub_server, herdr_team.cli; print(herdr_team.__version__)")
-            echo "cold import ok (version $PKG_VER)"
-          else
-            PKG_VER=$(cd "$N" && PYTHONPATH=src python3 -c "import herdr_team; print(herdr_team.__version__)")
-            echo "cold import skipped (uv tool venv missing; version $PKG_VER)"
-          fi
-          python3 - "$N" "$PKG_VER" "$STAGE_SHA" <<"PYMETA"
-import json, pathlib, sys
-from datetime import UTC, datetime
-dest, ver, sha = pathlib.Path(sys.argv[1]), sys.argv[2].strip(), sys.argv[3].strip()
-meta = {
-    "version": ver,
-    "git_sha": sha,
-    "channel": "main",
-    "tag": "",
-    "source": "deploy.sh",
-    "installed_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-}
-tmp = dest / ".install-meta.json.tmp"
-tmp.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-tmp.replace(dest / "install-meta.json")
-PYMETA
-        ' _ "$FULL_SHA"
-    BACKUP_FILE=$(hc exec --on "$HUB_MACHINE" -- bash -c '
-      set -euo pipefail
-      D="$HOME/.local/state/herdr-team"
-      F="$D/backups/hub.db.pre-deploy.$(date -u +%Y%m%dT%H%M%SZ)"
-      mkdir -p "$D/backups"
-      sqlite3 "$D/hub.db" ".backup $F"
-      chmod 600 "$F"
-      printf "%s\n" "$F"' | tail -n 1 | tr -d '\r')
-    echo "backup $BACKUP_FILE"
-    hc exec --on "$HUB_MACHINE" -i --timeout 180 -- bash -s "$HUB_URL" "$FULL_SHA" "$BACKUP_FILE" < "$SCRIPT_DIR/deploy_hub_swap.sh"
+      | hc exec --on "$HUB_MACHINE" -i --timeout 240 -- python3 -c "$STAGE_AND_SWAP_PY" "$FULL_SHA" "$HUB_URL" "$REMOTE_HUB_TOKEN_FILE"
   fi
   if [[ -n "$HUB_CHECKOUT" ]]; then
     say "hub host checkout $HUB_CHECKOUT: fast-forward (skips when dirty)"
