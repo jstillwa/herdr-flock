@@ -140,37 +140,63 @@ def piper_model(name: str) -> str:
     return path
 
 
+def _play_queued_tts(sentences: list[str], synth_one, *, play_speed: float, report) -> None:
+    tmp = tempfile.mkdtemp(prefix="herdr-voice-agent-")
+    ready: queue.Queue[tuple[str, object]] = queue.Queue()
+    abort = threading.Event()
+
+    def synthesize() -> None:
+        try:
+            for i, sentence in enumerate(sentences):
+                if stopping.is_set() or abort.is_set():
+                    return
+                ready.put(("ok", synth_one(i, sentence, tmp)))
+        except BaseException as exc:
+            ready.put(("err", exc))
+        finally:
+            ready.put(("done", None))
+
+    threading.Thread(target=synthesize, daemon=True).start()
+    global player
+    try:
+        for i in range(len(sentences)):
+            while True:
+                if stopping.is_set():
+                    abort.set()
+                    return
+                try:
+                    kind, payload = ready.get(timeout=0.1)
+                    break
+                except queue.Empty:
+                    continue
+            if kind == "err":
+                abort.set()
+                raise payload  # type: ignore[misc]
+            if kind != "ok" or stopping.is_set():
+                abort.set()
+                return
+            report(i)
+            player = subprocess.Popen(play_command(str(payload), play_speed), **_popen_kwargs())
+            player.wait()
+    finally:
+        abort.set()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def speak_piper(job: dict, report) -> None:
     from piper import PiperVoice, SynthesisConfig
 
     voice = PiperVoice.load(piper_model(job["voice"].split(":", 1)[1]))
     speed = max(0.5, min(2.0, float(job.get("speed", 1.0))))
     config = SynthesisConfig(length_scale=1.0 / speed)
-    tmp = tempfile.mkdtemp(prefix="herdr-voice-agent-")
-    ready: queue.Queue[str | None] = queue.Queue()
 
-    def synthesize() -> None:
-        for i, sentence in enumerate(job["sentences"]):
-            if stopping.is_set():
-                break
-            path = os.path.join(tmp, f"{i}.wav")
-            with wave.open(path, "wb") as w:
-                voice.synthesize_wav(sentence, w, syn_config=config)
-            ready.put(path)
-        ready.put(None)
+    def synth_one(i: int, sentence: str, tmp: str) -> str:
+        path = os.path.join(tmp, f"{i}.wav")
+        with wave.open(path, "wb") as w:
+            voice.synthesize_wav(sentence, w, syn_config=config)
+        return path
 
-    threading.Thread(target=synthesize, daemon=True).start()
-    global player
-    try:
-        for i in range(len(job["sentences"])):
-            path = ready.get()
-            if path is None or stopping.is_set():
-                return
-            report(i)
-            player = subprocess.Popen(play_command(path, 1.0), **_popen_kwargs())
-            player.wait()
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    _play_queued_tts(job["sentences"], synth_one, play_speed=1.0, report=report)
 
 
 def parse_gemini_voice(voice_spec: str, job_model: str | None = None) -> tuple[str, str]:
@@ -186,37 +212,15 @@ def parse_gemini_voice(voice_spec: str, job_model: str | None = None) -> tuple[s
 def speak_gemini(job: dict, report) -> None:
     model, voice_name = parse_gemini_voice(job["voice"], job.get("model"))
     speed = max(0.5, min(2.0, float(job.get("speed", 1.0))))
-    tmp = tempfile.mkdtemp(prefix="herdr-voice-agent-")
-    ready: queue.Queue[tuple[str, object]] = queue.Queue()
 
-    def synthesize() -> None:
-        try:
-            for i, sentence in enumerate(job["sentences"]):
-                if stopping.is_set():
-                    break
-                audio_bytes, ext = bifrost_common.gemini_tts(sentence, voice=voice_name, model=model)
-                path = os.path.join(tmp, f"{i}.{ext}")
-                with open(path, "wb") as f:
-                    f.write(audio_bytes)
-                ready.put(("ok", path))
-            ready.put(("done", None))
-        except Exception as e:
-            ready.put(("err", e))
+    def synth_one(i: int, sentence: str, tmp: str) -> str:
+        audio_bytes, ext = bifrost_common.gemini_tts(sentence, voice=voice_name, model=model)
+        path = os.path.join(tmp, f"{i}.{ext}")
+        with open(path, "wb") as f:
+            f.write(audio_bytes)
+        return path
 
-    threading.Thread(target=synthesize, daemon=True).start()
-    global player
-    try:
-        for i in range(len(job["sentences"])):
-            kind, payload = ready.get()
-            if kind == "err":
-                raise payload  # type: ignore[misc]
-            if kind != "ok" or stopping.is_set():
-                return
-            report(i)
-            player = subprocess.Popen(play_command(str(payload), speed), **_popen_kwargs())
-            player.wait()
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    _play_queued_tts(job["sentences"], synth_one, play_speed=speed, report=report)
 
 
 def pid_file(job_id: str) -> str:

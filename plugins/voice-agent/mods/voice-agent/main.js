@@ -33,7 +33,9 @@ export default class VoiceAgent extends View {
     this.held = {};       // terminal -> sentences paused by global mute
     this.seen = {};       // terminal -> last spool event handled
     this.packs = [];      // optional local Piper voice names
-    this.mic = "idle";    // idle | recording | transcribing
+    this.mic = "idle";    // idle | starting | recording | transcribing
+    this.micSeq = 0;
+    this.micSession = null;
     this.readingLast = null; // terminal address while fetching/extracting last response
     this.heard = null;    // { text, to } after a spoken prompt or status hint
     this.clipOk = true;
@@ -58,7 +60,7 @@ export default class VoiceAgent extends View {
 
     cx.spawn(async (cx) => {
       this.py = await findPython();
-      await ensureDirs(this.py, [`${DATA}/spool`, `${DATA}/state`, `${DATA}/voices`]);
+      await ensureDirs(this.py, [`${DATA}/spool`, `${DATA}/state`, `${DATA}/voices`], [`${DATA}/spool`, `${DATA}/state`]);
       const chk = await exec(this.py, [`${BIN}/say.py`, "--check"]).catch(() => null);
       let info = null;
       try { info = JSON.parse(chk?.stdout ?? ""); } catch {}
@@ -119,7 +121,14 @@ export default class VoiceAgent extends View {
     await removeFile(this.py, `${DATA}/spool/.heartbeat`);
     await this.wake.shutdown();
     if (this.current) await exec(this.py, [`${BIN}/say.py`, "--stop"]).catch(() => {});
-    if (this.mic === "recording") await exec(this.py, [`${BIN}/listen.py`, "cancel"]).catch(() => {});
+    if (this.mic === "starting" || this.mic === "recording") {
+      const session = this.micSession;
+      this.micSeq += 1;
+      this.micSession = null;
+      this.mic = "idle";
+      const cancelArgs = session ? [`${BIN}/listen.py`, "cancel", "--session", session] : [`${BIN}/listen.py`, "cancel"];
+      await exec(this.py, cancelArgs).catch(() => {});
+    }
   }
 
   beat() {
@@ -235,7 +244,7 @@ export default class VoiceAgent extends View {
         if (this.autoReading[terminal]?.token !== token || !rawCapture.trim()) return;
         if (this.lastAutoCapture[terminal] === rawCapture && this.lastAutoSpoken[terminal]) return;
 
-        const extracted = await parseLastReply(this.py, BIN, rawCapture, READ_LAST_TIMEOUT_MS);
+        const extracted = await parseLastReply(this.py, BIN, rawCapture, READ_LAST_TIMEOUT_MS, `${DATA}/state`);
         if (this.autoReading[terminal]?.token !== token) return;
         if ((this.lastHookAt[terminal] || 0) >= startedAt - HOOK_DEDUPE_WINDOW_MS) return;
         if (!this.isEnabled(terminal) || !extracted.fullOrFallback) return;
@@ -319,7 +328,7 @@ export default class VoiceAgent extends View {
   // Explicitly reads the last response of the focused (or target) agent, whether or not
   // hooks are installed or that agent is enabled for auto-read.
   readLast(cx) {
-    if (this.readingLast || this.mic === "recording") return;
+    if (this.readingLast || this.mic !== "idle") return;
     if (shared("voice-agent.muted")) {
       return this.flashHeard(cx, "Speech is muted \u2014 turn Speech on to listen", null, 5000);
     }
@@ -344,7 +353,7 @@ export default class VoiceAgent extends View {
         return;
       }
 
-      const extracted = await parseLastReply(this.py, BIN, rawCapture, READ_LAST_TIMEOUT_MS);
+      const extracted = await parseLastReply(this.py, BIN, rawCapture, READ_LAST_TIMEOUT_MS, `${DATA}/state`);
       if (this.readingLast !== to) return;
       this.readingLast = null;
 
@@ -510,19 +519,30 @@ export default class VoiceAgent extends View {
       return cx.notify();
     }
     this.stop(cx); // don't listen to ourselves
-    this.mic = "recording";
+    const seq = ++this.micSeq;
+    const session = `${Date.now()}-${seq}-${Math.random().toString(36).slice(2, 8)}`;
+    this.mic = "starting";
+    this.micSession = session;
     this.micTarget = to;
     this.heard = null;
     cx.notify();
-    cx.spawn(async (cx) => {
-      const r = await exec(this.py, [`${BIN}/listen.py`, "start"]).catch(() => null);
+    cx.spawn(async (asyncCx) => {
+      const r = await exec(this.py, [`${BIN}/listen.py`, "start", "--session", session]).catch(() => null);
+      if (this.micSeq !== seq) {
+        await exec(this.py, [`${BIN}/listen.py`, "cancel", "--session", session]).catch(() => {});
+        return;
+      }
       if (r?.code !== 0) {
         let why = "";
         try { why = JSON.parse(r?.stdout ?? "").error ?? ""; } catch { /* no details */ }
         this.mic = "idle";
+        this.micSession = null;
         this.heard = { text: why || "Couldn't start the microphone", to: null };
-        cx.notify();
+        asyncCx.notify();
+        return;
       }
+      this.mic = "recording";
+      asyncCx.notify();
     });
   }
 
@@ -555,14 +575,17 @@ export default class VoiceAgent extends View {
   }
 
   send(cx) {
+    if (this.mic !== "recording") return;
+    const seq = this.micSeq;
     this.mic = "transcribing";
+    this.micSession = null;
     cx.notify();
     cx.spawn(async (cx) => {
       const r = await exec(this.py, [`${BIN}/listen.py`, "stop"]).catch((e) => ({ code: -1, stdout: "", stderr: String(e) }));
       let text = "";
       try { text = JSON.parse(r?.stdout ?? "").text ?? ""; } catch { /* nothing heard */ }
       const listenMeta = { listen: { code: r?.code, stderr: r?.stderr?.slice(-500) } };
-      this.mic = "idle";
+      if (this.micSeq === seq) this.mic = "idle";
       if (!text) {
         this.log({ to: this.micTarget, text, ...listenMeta, send: null });
         this.flashHeard(cx, r?.code === 0 ? "Didn't catch that" : "Couldn't transcribe the recording", null, 10000);
@@ -581,8 +604,12 @@ export default class VoiceAgent extends View {
   }
 
   cancelTalk(cx) {
+    const session = this.micSession;
+    this.micSeq += 1;
+    this.micSession = null;
     this.mic = "idle";
-    cx.spawn(async () => { await exec(this.py, [`${BIN}/listen.py`, "cancel"]).catch(() => {}); });
+    const cancelArgs = session ? [`${BIN}/listen.py`, "cancel", "--session", session] : [`${BIN}/listen.py`, "cancel"];
+    cx.spawn(async () => { await exec(this.py, cancelArgs).catch(() => {}); });
   }
 
   // ---- reading highlighted or copied text ----
@@ -696,19 +723,21 @@ export default class VoiceAgent extends View {
     const status = renderBannerStatus(this, { t, muted, sc, list, fAddr, enabled, who, waiting });
     const wk = this.wake.chip(t);
 
+    const micStarting = this.mic === "starting";
     const recording = this.mic === "recording";
+    const micActive = micStarting || recording;
     const floating = Boolean(props()?.overlay);
     const readLastTarget = this.readTarget();
     const controls = h_flex().gap(8).items_center()
       .child(chip("mute", !muted, muted ? "speaker-off" : "speaker", muted ? "Muted" : "Speech",
         muted ? "Turn speech back on" : "Mute all speech", (cx) => this.toggleMute(cx)))
-      .child(chip("talk", recording, "mic", recording ? "Send" : "Talk",
-        recording ? "Stop listening and send what you said" : `Say a prompt to ${who(this.target() ?? "") || "an agent"}`,
+      .child(chip("talk", micActive, "mic", recording ? "Send" : (micStarting ? "Starting\u2026" : "Talk"),
+        recording ? "Stop listening and send what you said" : (micStarting ? "Starting microphone\u2026" : `Say a prompt to ${who(this.target() ?? "") || "an agent"}`),
         (cx) => this.talk(cx), t.blocked))
-      .when(!recording, (el) => el.child(chip("wake", wk.on, wk.icon, wk.label, wk.tip,
+      .when(!micActive, (el) => el.child(chip("wake", wk.on, wk.icon, wk.label, wk.tip,
         (cx) => this.wake.toggle(cx), wk.color)))
-      .when(recording, (el) => el.child(chip("cancel", false, "stop", "Cancel", "Throw this recording away", (cx) => this.cancelTalk(cx))))
-      .when(!recording, (el) => el.child(chip(
+      .when(micActive, (el) => el.child(chip("cancel", false, "stop", "Cancel", "Throw this recording away", (cx) => this.cancelTalk(cx))))
+      .when(!micActive, (el) => el.child(chip(
         "read-last",
         Boolean(this.readingLast),
         "play",
@@ -716,8 +745,8 @@ export default class VoiceAgent extends View {
         readLastTarget ? `Read the last response from ${who(readLastTarget)} (${readLastTarget})` : "Read the last response from the current agent",
         (cx) => this.readLast(cx),
       )))
-      .when(Boolean(cur) && !recording, (el) => el.child(chip("stop", false, "stop", "Stop", "Stop reading now", (cx) => this.stop(cx))))
-      .when(Boolean(this.lastReply?.summarized) && !recording, (el) => el.child(chip("full", false, "play", "Read all",
+      .when(Boolean(cur) && !micActive, (el) => el.child(chip("stop", false, "stop", "Stop", "Stop reading now", (cx) => this.stop(cx))))
+      .when(Boolean(this.lastReply?.summarized) && !micActive, (el) => el.child(chip("full", false, "play", "Read all",
         `Read ${who(this.lastReply.terminal)}'s whole reply instead of the summary`, (cx) => this.readAll(cx))))
       .child(div().w(1).h(16).flex_shrink_0().bg(t.border))
       .child(chip("agents-btn", agentsOn, agentsOn ? "speaker" : "speaker-off", agentsLabel, agentsTip,
@@ -742,7 +771,7 @@ export default class VoiceAgent extends View {
         .on_click(() => closeOverlay(props().overlay))
         .child("\u2715")));
 
-    const active = Boolean(cur || recording || this.wake.state === "capturing");
+    const active = Boolean(cur || micActive || this.wake.state === "capturing");
     return v_flex().id("root").size_full().px(12).py(7).gap(6).justify_center().text_size(12)
       .bg(active ? t.selected : t.chrome)
       .when(!floating, (el) => el.border_t(1).border_color(t.border))

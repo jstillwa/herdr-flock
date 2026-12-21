@@ -1217,3 +1217,238 @@ def test_doctor_json_includes_cli_hub_and_mod_git_shas(
     finally:
         hub.close()
         app.state.store.close()
+
+
+def test_upgrade_editable_main_pins_exact_target_sha_and_fetches_missing_sha(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """C-168: editable --channel main merges exact cached SHA instead of moving origin/main."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    herdr_home = tmp_path / "herdr-home"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("HERDR_APP_HOME", str(herdr_home))
+    _install_fake_local_mod(herdr_home, version="0.2.0")
+
+    pinned_sha = "1111aaa2222bbb3333ccc4444"
+    repo_dir = _make_fake_repo_checkout(tmp_path / "pin-repo", version="0.3.0")
+    _patch_upgrade_symbols(
+        monkeypatch,
+        cli_info={
+            "mode": "editable_git",
+            "repo_root": str(repo_dir),
+            "version": "0.2.0",
+            "git_sha": "0000aaa1111",
+            "dirty": False,
+            "branch": "main",
+        },
+        cached_updates=_sample_cached_updates(main_sha=pinned_sha),
+    )
+
+    calls: list[list[str]] = []
+
+    def _cmd(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if "cat-file" in argv:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="missing")
+        if "rev-parse" in argv and "HEAD" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=f"{pinned_sha}\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    hub, _ = _make_mock_hub_client(cached_updates=_sample_cached_updates(main_sha=pinned_sha))
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        rc = cli.main(["upgrade", "--client", "--channel", "main", "--json"], cfg=cfg, hub_client=hub, cmd_runner=_cmd)
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is True
+        assert any(c[-3:] == ["fetch", "origin", pinned_sha] for c in calls), calls
+        merge_calls = [c for c in calls if "merge" in c and "--ff-only" in c]
+        assert len(merge_calls) == 1
+        assert merge_calls[0][-1] == pinned_sha
+        assert "origin/main" not in merge_calls[0]
+    finally:
+        hub.close()
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "branch"),
+    [
+        (["--channel", "releases"], "feat/topic"),
+        (["--channel", "releases", "--ref", "v0.3.0"], "feat/topic"),
+        (["--channel", "main", "--ref", "1111aaa2222bbb"], "feat/topic"),
+        (["--channel", "releases"], ""),
+    ],
+)
+def test_upgrade_editable_rejects_non_main_branch_unconditionally(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra_args: list[str],
+    branch: str,
+) -> None:
+    """C-167: non-main branch guard applies across releases, main, --ref, and detached HEAD."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    herdr_home = tmp_path / "herdr-home"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("HERDR_APP_HOME", str(herdr_home))
+    _install_fake_local_mod(herdr_home, version="0.2.0")
+
+    repo_dir = _make_fake_repo_checkout(tmp_path / "branch-repo", version="0.3.0")
+    _patch_upgrade_symbols(
+        monkeypatch,
+        cli_info={
+            "mode": "editable_git",
+            "repo_root": str(repo_dir),
+            "version": "0.2.0",
+            "git_sha": "aaaa111",
+            "dirty": False,
+            "branch": branch,
+        },
+        cached_updates=_sample_cached_updates(tag="v0.3.0", main_sha="1111aaa2222bbb"),
+    )
+
+    calls: list[list[str]] = []
+
+    def _cmd(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if "--abbrev-ref" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout="HEAD\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    hub, _ = _make_mock_hub_client()
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        rc = cli.main(["upgrade", "--client", *extra_args, "--json"], cfg=cfg, hub_client=hub, cmd_runner=_cmd)
+        assert rc != 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["error"] == "non_main_branch"
+        assert not any("fetch" in c or "merge" in c or (c and c[0] == "uv") for c in calls)
+    finally:
+        hub.close()
+
+
+def test_upgrade_ignores_hub_updates_with_mismatched_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """C-169: _probe_hub_and_fetch_updates rejects hub /updates from a different repo."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    herdr_home = tmp_path / "herdr-home"
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("HERDR_APP_HOME", str(herdr_home))
+    _install_fake_local_mod(herdr_home, version="0.2.0", git_sha="aaaa111")
+
+    wrong_repo_updates = {**_sample_cached_updates(tag="v9.9.9"), "repo": "evil/fork"}
+    expected_updates = _sample_cached_updates(tag="v0.3.0")
+    recorded = _patch_upgrade_symbols(
+        monkeypatch,
+        cli_info={
+            "mode": "uv_tool",
+            "repo_root": "",
+            "version": "0.2.0",
+            "git_sha": "aaaa111",
+            "dirty": False,
+            "branch": "",
+        },
+        cached_updates=expected_updates,
+    )
+    hub, _ = _make_mock_hub_client(version="0.2.0", git_sha="aaaa111", cached_updates=wrong_repo_updates)
+    cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
+    try:
+        rc = cli.main(["upgrade", "check", "--json"], cfg=cfg, hub_client=hub)
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["target_id"] == "v0.3.0"
+        assert len(recorded["fetch_calls"]) == 1
+        assert recorded["fetch_calls"][0]["kwargs"]["repo"] == "jstillwa/herdr-flock"
+    finally:
+        hub.close()
+
+
+def test_normalize_releases_fails_closed_on_invalid_sha256sums_asset(tmp_path: Path) -> None:
+    """C-170: invalid, empty, or duplicate SHA256SUMS.txt assets fail closed instead of dropping verification."""
+    from herdr_team.updates import _normalize_releases, fetch_github_updates
+
+    repo = "jstillwa/herdr-flock"
+    for bad_assets in (
+        [{"name": "SHA256SUMS.txt", "browser_download_url": "https://evil.test/SHA256SUMS.txt"}],
+        [{"name": "SHA256SUMS.txt", "browser_download_url": ""}],
+        [
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": f"https://github.com/{repo}/releases/download/v0.3.0/SHA256SUMS.txt",
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://evil.test/SHA256SUMS.txt",
+            },
+        ],
+    ):
+        raw = json.dumps(
+            [
+                {
+                    "tag_name": "v0.3.0",
+                    "name": "v0.3.0",
+                    "published_at": "2026-12-14T00:00:00Z",
+                    "draft": False,
+                    "prerelease": False,
+                    "assets": bad_assets,
+                }
+            ]
+        )
+        with pytest.raises(ValueError, match="SHA256SUMS"):
+            _normalize_releases(raw, repo)
+
+    # fetch_github_updates preserves prior cache and sets last_error rather than caching an unverified release
+    cache_path = tmp_path / "update-cache.json"
+    good_raw = json.dumps(
+        [
+            {
+                "tag_name": "v0.2.0",
+                "name": "v0.2.0",
+                "published_at": "2026-12-01T00:00:00Z",
+                "draft": False,
+                "prerelease": False,
+                "assets": [
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": f"https://github.com/{repo}/releases/download/v0.2.0/SHA256SUMS.txt",
+                    }
+                ],
+            }
+        ]
+    )
+    bad_raw = json.dumps(
+        [
+            {
+                "tag_name": "v0.3.0",
+                "name": "v0.3.0",
+                "published_at": "2026-12-14T00:00:00Z",
+                "draft": False,
+                "prerelease": False,
+                "assets": [{"name": "SHA256SUMS.txt", "browser_download_url": "https://evil.test/SHA256SUMS.txt"}],
+            }
+        ]
+    )
+    first = fetch_github_updates(
+        repo=repo,
+        cache_path=cache_path,
+        force=True,
+        http_get=lambda url, _h: (200, {}, good_raw) if "/releases" in url else (304, {}, ""),
+    )
+    assert [r["tag_name"] for r in first["releases"]] == ["v0.2.0"]
+    second = fetch_github_updates(
+        repo=repo,
+        cache_path=cache_path,
+        force=True,
+        http_get=lambda url, _h: (200, {}, bad_raw) if "/releases" in url else (304, {}, ""),
+    )
+    assert [r["tag_name"] for r in second["releases"]] == ["v0.2.0"]
+    assert "SHA256SUMS" in second["last_error"]

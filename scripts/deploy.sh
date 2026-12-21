@@ -38,11 +38,12 @@ DESKTOPS="${DESKTOPS:-}"                               # space-separated "ssh_al
 say() { printf '\n=== %s\n' "$*"; }
 run() { if [[ $DRY == 1 ]]; then echo "[dry-run] $*"; else "$@"; fi; }
 git_auth() {
-  # One-shot credential helper: the token is never written to git config or disk.
+  # One-shot credential helper: token is passed via process env, never argv or disk.
   if [[ -n "$GIT_PUSH_USER" ]]; then
     local tok; tok=$(gh auth token --user "$GIT_PUSH_USER")
-    GIT_TERMINAL_PROMPT=0 git -c credential.helper= \
-      -c "credential.helper=!f() { echo username=$GIT_PUSH_USER; echo password=$tok; }; f" "$@"
+    GIT_TERMINAL_PROMPT=0 GIT_CRED_USER="$GIT_PUSH_USER" GIT_CRED_PASS="$tok" \
+      git -c credential.helper= \
+      -c 'credential.helper=!f() { printf "username=%s\npassword=%s\n" "$GIT_CRED_USER" "$GIT_CRED_PASS"; }; f' "$@"
   else
     git "$@"
   fi
@@ -195,13 +196,22 @@ PYEOF
     if [[ $DRY == 0 ]]; then
       tok=""; [[ -n "$GIT_PUSH_USER" ]] && tok=$(gh auth token --user "$GIT_PUSH_USER")
       printf '%s' "$tok" | hc exec --on "$HUB_MACHINE" -i -- bash -c '
-        set -e; T=$(cat); cd "'"$HUB_CHECKOUT"'"
+        set -euo pipefail
+        checkout="$1"
+        cred_user="$2"
+        cred_pass="$(cat)"
+        cd "$checkout"
         if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
           echo "SKIP: checkout has uncommitted changes; commit them first"; exit 0; fi
-        if [ -n "$T" ]; then
-          GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c "credential.helper=!f() { echo username='"$GIT_PUSH_USER"'; echo password=$T; }; f" fetch -q origin main
-        else git fetch -q origin main; fi
-        git merge --ff-only -q origin/main && echo "checkout at $(git log -1 --oneline)"'
+        if [ -n "$cred_pass" ]; then
+          GIT_TERMINAL_PROMPT=0 GIT_CRED_USER="$cred_user" GIT_CRED_PASS="$cred_pass" \
+            git -c credential.helper= \
+            -c '\''credential.helper=!f() { printf "username=%s\npassword=%s\n" "$GIT_CRED_USER" "$GIT_CRED_PASS"; }; f'\'' \
+            fetch -q origin main
+        else
+          git fetch -q origin main
+        fi
+        git merge --ff-only -q origin/main && echo "checkout at $(git log -1 --oneline)"' _ "$HUB_CHECKOUT" "$GIT_PUSH_USER"
     fi
   fi
 fi
@@ -237,7 +247,10 @@ fi
 
 say "health"
 if [[ $DRY == 0 ]]; then
-  curl -fsS -m 5 -H "Authorization: Bearer $(cat "$HUB_TOKEN_FILE")" "$HUB_URL/healthz" \
+  hub_tok="$(tr -d '\r\n' < "$HUB_TOKEN_FILE")"
+  [[ -n "$hub_tok" ]] || { echo "error: empty hub token in $HUB_TOKEN_FILE" >&2; exit 2; }
+  printf 'Authorization: Bearer %s\n' "$hub_tok" \
+    | curl -fsS -m 5 -H @- "$HUB_URL/healthz" \
     | python3 -c 'import json,sys; d=json.load(sys.stdin); print("hub", d.get("status"), d.get("version"), "features", len(d.get("features") or []))'
   team doctor | tail -n 2
   sleep 20

@@ -82,7 +82,11 @@ def _probe_hub_and_fetch_updates(
                 if not hub_info["git_sha"] and resp.get("hub_git_sha"):
                     hub_info["git_sha"] = str(resp["hub_git_sha"]).strip()
                 cand = resp.get("updates")
-                if isinstance(cand, dict) and (cand.get("checked_at") or cand.get("releases") or cand.get("main")):
+                if (
+                    isinstance(cand, dict)
+                    and cand.get("repo") == repo
+                    and (cand.get("checked_at") or cand.get("releases") or cand.get("main"))
+                ):
                     cached = cand
         except Exception:
             cached = None

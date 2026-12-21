@@ -1074,3 +1074,217 @@ def test_embedded_scripts_compile_and_expose_unified_primitives() -> None:
     assert callable(swap_ns["snapshot_uv_venv"])
     assert '"--editable", "--force", "--reinstall-package", "herdr-team"' in REMOTE_SWAP_SCRIPT
     assert "EnvironmentFile" in REMOTE_DETECT_SCRIPT
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="bash deploy script is POSIX only")
+def test_deploy_sh_keeps_tokens_out_of_argv(tmp_path: Path) -> None:
+    """F-025 & F-027: git credential helper uses env indirection and curl uses -H @- stdin."""
+    deploy_txt = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert "password=$tok" not in deploy_txt
+    assert "password=$T" not in deploy_txt
+    assert "Authorization: Bearer $(cat" not in deploy_txt
+    assert "-H @-" in deploy_txt
+    assert "GIT_CRED_PASS=" in deploy_txt
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    git_log = tmp_path / "git.json"
+    curl_log = tmp_path / "curl.json"
+    gh_tok = "SENTINEL_GH_TOK_42"
+    hub_tok = "SENTINEL_HUB_TOK_99"
+
+    _make_executable(fake_bin / "gh", f"#!/bin/sh\nprintf '%s\\n' '{gh_tok}'\n")
+    _make_executable(
+        fake_bin / "git",
+        f"""#!{sys.executable}
+import json, os, pathlib, subprocess, sys
+helper_out = ""
+for i, arg in enumerate(sys.argv):
+    if arg.startswith("credential.helper=!"):
+        helper_out = subprocess.check_output(["/bin/sh", "-c", arg[len("credential.helper=!"):]], text=True)
+with pathlib.Path({str(git_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "argv": sys.argv[1:],
+        "cred_user": os.environ.get("GIT_CRED_USER"),
+        "cred_pass": os.environ.get("GIT_CRED_PASS"),
+        "helper_out": helper_out,
+    }}) + "\\n")
+""",
+    )
+    _make_executable(
+        fake_bin / "curl",
+        f"""#!{sys.executable}
+import json, pathlib, sys
+pathlib.Path({str(curl_log)!r}).write_text(json.dumps({{
+    "argv": sys.argv[1:],
+    "stdin": sys.stdin.read(),
+}}))
+print(json.dumps({{"status": "ok", "version": "0.4.1", "features": []}}))
+""",
+    )
+
+    m_git_auth = re.search(r"(git_auth\(\) \{.*?\n\})", deploy_txt, re.DOTALL)
+    assert m_git_auth is not None
+    env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "GIT_PUSH_USER": "octo-bot"}
+    res_git = subprocess.run(
+        ["bash", "-c", m_git_auth.group(1) + "\ngit_auth push -q origin main"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert res_git.returncode == 0, res_git.stderr
+    gdata = json.loads(git_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert gh_tok not in " ".join(gdata["argv"])
+    assert gdata["cred_user"] == "octo-bot"
+    assert gdata["cred_pass"] == gh_tok
+    assert f"username=octo-bot\npassword={gh_tok}\n" == gdata["helper_out"]
+
+    # Remote hub checkout fast-forward snippet passes checkout/user as $1/$2 and token via stdin/env
+    git_log.write_text("", encoding="utf-8")
+    checkout_dir = tmp_path / "hub checkout 'quoted'"
+    checkout_dir.mkdir()
+    m_remote = re.search(
+        r"printf '%s' \"\$tok\" \| hc exec .*? (bash -c '.*?' _ \"\$HUB_CHECKOUT\" \"\$GIT_PUSH_USER\")",
+        deploy_txt,
+        re.DOTALL,
+    )
+    assert m_remote is not None
+    res_rem = subprocess.run(
+        ["bash", "-c", m_remote.group(1)],
+        env={**env, "HUB_CHECKOUT": str(checkout_dir), "GIT_PUSH_USER": "octo-bot"},
+        input=gh_tok,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert res_rem.returncode == 0, res_rem.stderr
+    entries = [json.loads(line) for line in git_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert all(gh_tok not in " ".join(e["argv"]) for e in entries)
+    fetch_entry = next(e for e in entries if "fetch" in e["argv"])
+    merge_entry = next(e for e in entries if "merge" in e["argv"])
+    assert fetch_entry["cred_user"] == "octo-bot"
+    assert fetch_entry["cred_pass"] == gh_tok
+    assert f"username=octo-bot\npassword={gh_tok}\n" == fetch_entry["helper_out"]
+    assert merge_entry["cred_pass"] is None
+
+    # Post-deploy curl health check sends bearer header over stdin (-H @-)
+    tok_file = tmp_path / "hub-token"
+    tok_file.write_text(f"{hub_tok}\n", encoding="utf-8")
+    m_curl = re.search(r"(  hub_tok=.*?'import json,sys;.*?'\n)", deploy_txt, re.DOTALL)
+    assert m_curl is not None
+    res_curl = subprocess.run(
+        ["bash", "-c", m_curl.group(1)],
+        env={**env, "HUB_TOKEN_FILE": str(tok_file), "HUB_URL": "http://127.0.0.1:8421"},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert res_curl.returncode == 0, res_curl.stderr
+    cdata = json.loads(curl_log.read_text(encoding="utf-8"))
+    assert hub_tok not in " ".join(cdata["argv"])
+    assert "Authorization" not in " ".join(cdata["argv"])
+    assert "-H" in cdata["argv"] and "@-" in cdata["argv"]
+    assert f"Authorization: Bearer {hub_tok}\n" == cdata["stdin"]
+
+
+def test_deploy_desktop_ps1_fails_closed_and_preserves_bundle(tmp_path: Path) -> None:
+    """C-175 & C-176: deploy_desktop.ps1 checks fetch, merge, install_mod.sh, and doctor exit codes."""
+    import shutil
+
+    pwsh = shutil.which("pwsh")
+    if pwsh is None:
+        pytest.skip("pwsh not installed")
+
+    ps1_src = (REPO_ROOT / "scripts" / "deploy_desktop.ps1").read_text(encoding="utf-8")
+    home = tmp_path / "home"
+    appdata = tmp_path / "appdata"
+    repo = tmp_path / "repo"
+    tool_scripts = appdata / "uv" / "tools" / "herdr-team" / "Scripts"
+    for d in (home, tool_scripts, repo / "scripts"):
+        d.mkdir(parents=True)
+
+    # Initialize a real git repo with diverged remote bundle
+    def _git(*args: str, cwd: Path = repo) -> None:
+        subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True)
+
+    _git("init", "-b", "main")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test")
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text('[project]\nname="herdr-team"\n', encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "base")
+
+    # Upstream branch with a different commit
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", str(repo), str(other)], check=True, capture_output=True, text=True)
+    _git("config", "user.email", "test@example.com", cwd=other)
+    _git("config", "user.name", "Test", cwd=other)
+    (other / "upstream.txt").write_text("up\n", encoding="utf-8")
+    _git("add", ".", cwd=other)
+    _git("commit", "-m", "upstream", cwd=other)
+    bundle = home / "herdr-main.bundle"
+    _git("bundle", "create", str(bundle), "main", cwd=other)
+
+    # Diverge local checkout
+    (repo / "local.txt").write_text("local\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "local")
+
+    # Install fake python.exe, bash, and team.exe
+    _make_executable(
+        tool_scripts / "python.exe",
+        f"#!{sys.executable}\nimport pathlib, sys\nprint({str(repo / 'src/herdr_team/__init__.py')!r})\n",
+    )
+    fake_bash = tmp_path / "fake-bash.sh"
+    _make_executable(fake_bash, '#!/bin/sh\necho "mod install boom" >&2\nexit 17\n')
+    fake_team = tmp_path / "fake-team.sh"
+    _make_executable(fake_team, '#!/bin/sh\necho "doctor failed" >&2\nexit 23\n')
+
+    ps1 = tmp_path / "deploy.ps1"
+    ps1.write_text(ps1_src.replace("__REPO__", str(repo)), encoding="utf-8")
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "APPDATA": str(appdata),
+        "HERDR_GIT_BASH": str(fake_bash),
+        "HERDR_TEAM_EXE": str(fake_team),
+    }
+
+    # 1. Diverged merge --ff-only fails closed and preserves bundle (C-175)
+    r_merge = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(ps1)], env=env, capture_output=True, text=True, check=False, timeout=30
+    )
+    assert r_merge.returncode != 0
+    assert "git merge --ff-only failed" in r_merge.stderr
+    assert bundle.is_file(), "bundle must NOT be deleted when merge --ff-only fails"
+
+    # 2. Corrupt bundle makes git fetch fail closed and preserves bundle (C-175)
+    bundle.write_text("not a git bundle", encoding="utf-8")
+    r_fetch = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(ps1)], env=env, capture_output=True, text=True, check=False, timeout=30
+    )
+    assert r_fetch.returncode != 0
+    assert "git fetch bundle failed" in r_fetch.stderr
+    assert bundle.is_file(), "bundle must NOT be deleted when git fetch fails"
+
+    # 3. Failing install_mod.sh fails closed with exit 17 (C-176)
+    bundle.unlink()
+    r_mod = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(ps1)], env=env, capture_output=True, text=True, check=False, timeout=30
+    )
+    assert r_mod.returncode == 17, f"stdout={r_mod.stdout}\nstderr={r_mod.stderr}"
+    assert "install_mod.sh failed" in r_mod.stderr
+
+    # 4. Failing team.exe doctor fails closed with exit 23
+    _make_executable(fake_bash, "#!/bin/sh\necho 'mod ok'\nexit 0\n")
+    r_doc = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(ps1)], env=env, capture_output=True, text=True, check=False, timeout=30
+    )
+    assert r_doc.returncode == 23, f"stdout={r_doc.stdout}\nstderr={r_doc.stderr}"
+    assert "team.exe doctor failed" in r_doc.stderr

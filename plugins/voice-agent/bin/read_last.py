@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Extract the last assistant response from terminal scrollback and format it for speech.
 
-  read_last.py TEXT      prints JSON {"summary": "...", "full": "..."}
+  read_last.py --input-file PATH  prints JSON {"summary": "...", "full": "..."}
   echo TEXT | read_last.py
+  read_last.py TEXT               legacy positional input
 
 Used by the Voice Agent banner's "Read last" button so any agent in Herdr (Pi, Claude Code,
 Codex, OpenCode, etc., local or remote) can have its latest reply read aloud without hooks.
@@ -14,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -160,14 +162,41 @@ def extract_last(raw_capture: str) -> dict[str, str]:
     return fallback_extract(cleaned)
 
 
+def _read_cli_input(argv: list[str]) -> str:
+    if argv[:1] == ["--input-file"]:
+        if len(argv) != 2 or not argv[1]:
+            print("usage: read_last.py --input-file PATH", file=sys.stderr)
+            sys.exit(2)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(argv[1], flags)
+        except OSError as exc:
+            print(f"failed to open input file: {exc}", file=sys.stderr)
+            sys.exit(2)
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            os.close(fd)
+            print(f"failed to stat input file: {exc}", file=sys.stderr)
+            sys.exit(2)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            print("failed to open input file: not a regular file", file=sys.stderr)
+            sys.exit(2)
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    if argv:
+        return argv[0]
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    print(__doc__, file=sys.stderr)
+    sys.exit(2)
+
+
 def main() -> None:
-    if len(sys.argv) >= 2:
-        raw = sys.argv[1]
-    elif not sys.stdin.isatty():
-        raw = sys.stdin.read()
-    else:
-        print(__doc__, file=sys.stderr)
-        sys.exit(2)
+    raw = _read_cli_input(sys.argv[1:])
     print(json.dumps(extract_last(raw)))
 
 

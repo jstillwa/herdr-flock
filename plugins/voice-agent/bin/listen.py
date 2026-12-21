@@ -9,6 +9,7 @@ listen.py warmup    check mic and API readiness
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -26,6 +27,10 @@ STATE = os.path.join(DATA, "state")
 MODELS = os.path.join(DATA, "models")
 WAV = os.path.join(STATE, "recording.wav")
 PID = os.path.join(STATE, "recording.pid")
+SESSION = os.path.join(STATE, "recording.session")
+CANCELED_SESSIONS = os.path.join(STATE, "canceled-sessions.json")
+LOCK = os.path.join(STATE, "listen.lock")
+_MAX_CANCELED_SESSIONS = 32
 
 VIRTUAL_AUDIO_RE = re.compile(
     r"(teams|blackhole|loopback|soundflower|virtual|aggregate|zoom|obs|monitor)", re.IGNORECASE
@@ -200,13 +205,77 @@ def recorder() -> tuple[list[str], str | None]:
     return _capture_command(stream=False)
 
 
+@contextlib.contextmanager
+def _listen_lock():
+    os.makedirs(STATE, exist_ok=True)
+    fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _read_active_session() -> str | None:
+    try:
+        with open(SESSION, encoding="utf-8") as f:
+            val = f.read().strip()
+        return val or None
+    except OSError:
+        return None
+
+
+def _read_canceled_sessions() -> list[str]:
+    data = bifrost_common.read_json(CANCELED_SESSIONS)
+    if not isinstance(data, list):
+        return []
+    return [str(x) for x in data if isinstance(x, str) and x]
+
+
+def _mark_session_canceled(session: str) -> None:
+    items = [s for s in _read_canceled_sessions() if s != session]
+    items.append(session)
+    bifrost_common.write_json_atomic(CANCELED_SESSIONS, items[-_MAX_CANCELED_SESSIONS:])
+
+
+def _clear_session_file() -> None:
+    try:
+        os.unlink(SESSION)
+    except OSError:
+        pass
+
+
 def end_recording(sig: int) -> bool:
     try:
         with open(PID) as f:
             pid = int(f.read())
         os.unlink(PID)
     except (OSError, ValueError):
+        _clear_session_file()
         return False
+    _clear_session_file()
     try:
         if sys.platform == "win32":
             win_sig = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM) if sig == signal.SIGINT else signal.SIGTERM
@@ -221,11 +290,11 @@ def end_recording(sig: int) -> bool:
     return True
 
 
-def start() -> None:
+def start(session: str | None = None) -> None:
     if sys.platform != "win32":
         os.umask(0o077)
     os.makedirs(STATE, exist_ok=True)
-    end_recording(signal.SIGINT)
+    # Run slow audio device discovery outside the lock so cancel() never blocks behind it.
     try:
         cmd, mic_label = recorder()
     except NoMicrophone as e:
@@ -242,9 +311,19 @@ def start() -> None:
         )
     else:
         popen_kw["start_new_session"] = True
-    proc = subprocess.Popen(cmd, **popen_kw)
-    with open(PID, "w") as f:
-        f.write(str(proc.pid))
+    with _listen_lock():
+        if session and session in _read_canceled_sessions():
+            print(json.dumps({"canceled": True}))
+            return
+        end_recording(signal.SIGINT)
+        proc = subprocess.Popen(cmd, **popen_kw)
+        with open(PID, "w") as f:
+            f.write(str(proc.pid))
+        if session:
+            with open(SESSION, "w", encoding="utf-8") as f:
+                f.write(session)
+        else:
+            _clear_session_file()
     print(json.dumps({"mic": mic_label}))
 
 
@@ -289,7 +368,9 @@ def transcribe_audio(wav_path: str) -> str:
 
 
 def stop() -> None:
-    if not end_recording(signal.SIGINT) or not os.path.exists(WAV):
+    with _listen_lock():
+        stopped = end_recording(signal.SIGINT)
+    if not stopped or not os.path.exists(WAV):
         print(json.dumps({"text": "", "error": "not recording"}))
         return
     try:
@@ -306,12 +387,18 @@ def stop() -> None:
             pass
 
 
-def cancel() -> None:
-    end_recording(signal.SIGTERM)
-    try:
-        os.unlink(WAV)
-    except OSError:
-        pass
+def cancel(session: str | None = None) -> None:
+    with _listen_lock():
+        if session:
+            _mark_session_canceled(session)
+            active = _read_active_session()
+            if active != session:
+                return
+        end_recording(signal.SIGTERM)
+        try:
+            os.unlink(WAV)
+        except OSError:
+            pass
 
 
 def warmup() -> None:
@@ -327,14 +414,24 @@ def warmup() -> None:
     print(f"transcription ready via API ({os.environ.get('HERDR_VOICE_STT_MODEL', bifrost_common.DEFAULT_STT_MODEL)})")
 
 
+def _parse_session_arg(rest: list[str]) -> str | None:
+    if rest[:1] == ["--session"] and len(rest) == 2 and rest[1].strip():
+        return rest[1].strip()
+    if rest:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
+    return None
+
+
 def main() -> None:
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    rest = sys.argv[2:]
     if cmd == "start":
-        start()
+        start(_parse_session_arg(rest))
     elif cmd == "stop":
         stop()
     elif cmd == "cancel":
-        cancel()
+        cancel(_parse_session_arg(rest))
     elif cmd == "warmup":
         warmup()
     else:

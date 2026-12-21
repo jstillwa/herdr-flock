@@ -534,21 +534,14 @@ def _upgrade_editable_git_source(
     if cli_info.get("dirty") or (st_proc is not None and (st_proc.returncode != 0 or (st_proc.stdout or "").strip())):
         return {"ok": False, "error": "dirty_checkout", "detail": f"Uncommitted changes in {repo_root}"}, False, {}
 
-    if channel == "main" and not explicit_ref:
-        branch = str(cli_info.get("branch") or "").strip()
-        if not branch:
-            br_proc = _run_cmd(runner, ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"])
-            branch = (br_proc.stdout or "").strip()
-        if branch != "main":
-            return (
-                {
-                    "ok": False,
-                    "error": "non_main_branch",
-                    "detail": f"Checkout at {repo_root} is on branch '{branch or 'detached'}', expected 'main'",
-                },
-                False,
-                {},
-            )
+    _ = explicit_ref
+    branch = str(cli_info.get("branch") or "").strip()
+    if not branch:
+        br_proc = _run_cmd(runner, ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"])
+        branch = (br_proc.stdout or "").strip() if br_proc.returncode == 0 else ""
+    if branch != "main":
+        detail = f"Checkout at {repo_root} is on branch '{branch or 'detached'}', expected 'main'"
+        return {"ok": False, "error": "non_main_branch", "detail": detail}, False, {}
 
     prev_sha = str(cli_info.get("git_sha") or "").strip()
     if not prev_sha:
@@ -559,16 +552,28 @@ def _upgrade_editable_git_source(
     steps.append({"name": "git_fetch", "ok": fetch_proc.returncode == 0})
     if fetch_proc.returncode != 0:
         return (
-            {
-                "ok": False,
-                "error": "git_fetch_failed",
-                "detail": (fetch_proc.stderr or fetch_proc.stdout).strip(),
-            },
+            {"ok": False, "error": "git_fetch_failed", "detail": (fetch_proc.stderr or fetch_proc.stdout).strip()},
             False,
             {},
         )
 
-    merge_ref = "origin/main" if channel == "main" and not explicit_ref else target_ref
+    merge_ref = target_ref
+    if HEX_SHA_RE.fullmatch(target_ref):
+        cat_proc = _run_cmd(runner, ["git", "-C", str(repo_root), "cat-file", "-e", f"{target_ref}^{{commit}}"])
+        if cat_proc.returncode != 0:
+            sha_fetch = _run_cmd(runner, ["git", "-C", str(repo_root), "fetch", "origin", target_ref])
+            steps.append({"name": "git_fetch_sha", "ok": sha_fetch.returncode == 0, "ref": target_ref})
+            if sha_fetch.returncode != 0:
+                return (
+                    {
+                        "ok": False,
+                        "error": "git_fetch_failed",
+                        "detail": (sha_fetch.stderr or sha_fetch.stdout).strip(),
+                    },
+                    False,
+                    {},
+                )
+
     anc_proc = _run_cmd(runner, ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", "HEAD", merge_ref])
     if anc_proc.returncode != 0:
         return (
@@ -585,11 +590,7 @@ def _upgrade_editable_git_source(
     steps.append({"name": "git_merge", "ok": merge_proc.returncode == 0, "ref": merge_ref})
     if merge_proc.returncode != 0:
         return (
-            {
-                "ok": False,
-                "error": "git_ff_failed",
-                "detail": (merge_proc.stderr or merge_proc.stdout).strip(),
-            },
+            {"ok": False, "error": "git_ff_failed", "detail": (merge_proc.stderr or merge_proc.stdout).strip()},
             False,
             {},
         )
