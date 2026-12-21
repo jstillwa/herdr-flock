@@ -777,3 +777,511 @@ def test_find_pi_bifrost_url_precedence_and_malformed_json(tmp_path: Path, monke
         encoding="utf-8",
     )
     assert bc._find_pi_bifrost_url() == "https://auth-camel.example"
+
+
+def test_streaming_agc_boosts_quiet_speech_gates_noise_and_soft_limits() -> None:
+    import math
+    import struct
+
+    wake = _load_mod("wake")
+
+    def _tone_chunk(amp: float, freq: float = 440.0) -> bytes:
+        vals = [int(max(-32768, min(32767, amp * math.sin(2.0 * math.pi * freq * i / 16000)))) for i in range(1600)]
+        return struct.pack("<1600h", *vals)
+
+    # Stationary quiet noise floor (~110 RMS): gain stays near 1.0, no runaway boost
+    agc = wake.StreamingAGC(noise_init=120.0)
+    noise_chunk = _tone_chunk(155.0)  # RMS ~ 110
+    gains = []
+    for _ in range(30):
+        _floats, _rms, g = agc.process(noise_chunk)
+        gains.append(g)
+    assert max(gains) < 1.05
+    assert 90.0 <= agc.noise_rms <= 130.0
+
+    # Quiet arm's-length speech (~500 RMS) gets boosted toward ~4000-5000 RMS
+    quiet_speech = _tone_chunk(707.0)  # RMS ~ 500
+    for _ in range(8):
+        floats, raw_rms, g = agc.process(quiet_speech)
+    out_rms = math.sqrt(sum((x * 32768.0) ** 2 for x in floats) / len(floats))
+    assert 480.0 <= raw_rms <= 520.0
+    assert 7.0 <= g <= 10.0
+    assert 3500.0 <= out_rms <= 5200.0
+
+    # Holdover keeps gain up across a brief inter-syllable quiet frame
+    held_g = agc.process(noise_chunk)[2]
+    assert held_g > 6.0
+
+    # Very loud signal hits soft limiter cleanly without hard clipping past [-1.0, 1.0]
+    loud_agc = wake.StreamingAGC()
+    loud_chunk = _tone_chunk(32500.0)
+    loud_floats, _r, loud_g = loud_agc.process(loud_chunk)
+    assert loud_g == pytest.approx(1.0)
+    assert max(abs(x) for x in loud_floats) < 1.0
+    assert max(abs(x) for x in loud_floats) > 0.85
+
+
+def test_wake_phrases_ok_herdr_aliases_and_test_wav_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    ws = _load_mod("wake_setup")
+    wake = _load_mod("wake")
+
+    assert ws.expand_wake_phrases("ok herdr") == ["okay herder", "ok herder", "okay herdr", "ok herdr"]
+    assert ws.expand_wake_phrases("Okay Herder") == ["okay herder", "ok herder"]
+    assert ws.strip_wake_prefix("Ok Herdr, run tests", ["ok herdr"]) == "run tests"
+    assert ws.strip_wake_prefix("Okay Herder: check status", ["ok herdr"]) == "check status"
+    assert ws.strip_wake_prefix("Hey Herdr! hello", ["hey herdr"]) == "hello"
+
+    aliases = ws.kws_keyword_aliases(["ok herdr"])
+    assert "okay herder" in aliases and "ok herder" in aliases and "ok harder" in aliases and "ok header" in aliases
+
+    # test_wav must write keywords to a temp directory and never clobber live wake-keywords.txt
+    live_kw = tmp_path / "wake-keywords.txt"
+    live_kw.write_text("SENTINEL @KEEP_ME\n", encoding="utf-8")
+    monkeypatch.setattr(wake, "WAKE_KEYWORDS", str(live_kw))
+    seen_kw_paths: list[str] = []
+
+    class _FakeStream:
+        def accept_waveform(self, _sr: int, _floats: list[float]) -> None:
+            pass
+
+    class _FakeKws:
+        def __init__(self, **kw) -> None:
+            seen_kw_paths.append(kw["keywords_file"])
+
+        def create_stream(self) -> _FakeStream:
+            return _FakeStream()
+
+        def is_ready(self, _stream) -> bool:
+            return False
+
+    monkeypatch.setattr(
+        wake.wake_setup,
+        "model_files",
+        lambda _m=None: {"tokens": "t", "bpe": "b", "encoder": "e", "decoder": "d", "joiner": "j"},
+    )
+    monkeypatch.setattr(
+        wake.wake_setup,
+        "write_keywords_file",
+        lambda phrases, _m, out_path: (Path(out_path).write_text("tmp\n"), ws.expand_wake_phrases(", ".join(phrases)))[
+            1
+        ],
+    )
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", types.SimpleNamespace(KeywordSpotter=_FakeKws))
+
+    wav_file = tmp_path / "clip.wav"
+    with wave.open(str(wav_file), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x00" * 3200)
+
+    res = wake.test_wav(str(wav_file), "ok herdr", 0.15, do_transcribe=False)
+    assert res["detected"] is False
+    assert "noise_rms" in res and "gain" in res
+    assert seen_kw_paths and seen_kw_paths[0] != str(live_kw)
+    assert live_kw.read_text(encoding="utf-8") == "SENTINEL @KEEP_ME\n"
+
+
+def test_wake_log_bounded_permissions_and_ffmpeg_stderr_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import collections
+    import os
+    import stat
+    import threading
+
+    wake = _load_mod("wake")
+    log_path = tmp_path / "wake.log"
+    monkeypatch.setattr(wake, "STATE", str(tmp_path))
+    monkeypatch.setattr(wake, "WAKE_LOG", str(log_path))
+
+    for i in range(215):
+        wake.log_event("health", seq=i, noise_rms=110.0)
+
+    lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == wake.MAX_LOG_LINES
+    assert json.loads(lines[0])["seq"] == 15
+    assert json.loads(lines[-1])["seq"] == 214
+    if sys.platform != "win32":
+        mode = stat.S_IMODE(os.stat(log_path).st_mode)
+        assert mode == 0o600
+
+    # ffmpeg stderr drain + unexpected exit logging
+    tail: collections.deque[str] = collections.deque(maxlen=wake.STDERR_TAIL_LINES)
+    fake_stderr = io.BytesIO(b"avfoundation: device denied\nInput/output error\n")
+    t = threading.Thread(target=wake._drain_stderr, args=(fake_stderr, tail))
+    t.start()
+    t.join(timeout=2.0)
+
+    class _ExitedProc:
+        def poll(self) -> int:
+            return 1
+
+    wake.stopping.clear()
+    wake._log_ffmpeg_exit(_ExitedProc(), tail, t, "MacBook Pro Microphone")
+    last = json.loads(log_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert last["event"] == "ffmpeg_exit"
+    assert last["returncode"] == 1
+    assert "device denied" in last["stderr_tail"]
+
+    # start_daemon directs stderr to wake.log instead of DEVNULL
+    py_fake = tmp_path / "python"
+    py_fake.write_text("", encoding="utf-8")
+    monkeypatch.setattr(wake.wake_setup, "venv_python", lambda: str(py_fake))
+    monkeypatch.setattr(wake.wake_setup, "model_files", lambda: {"tokens": "t"})
+    monkeypatch.setattr(wake.wake_setup, "has_sherpa", lambda _p: True)
+    monkeypatch.setattr(wake, "stop_daemon", lambda: False)
+    captured_kw: dict = {}
+
+    class _FakePopen:
+        pid = 4321
+
+    def _capture_popen(_cmd, **kw):
+        captured_kw.update(kw)
+        return _FakePopen()
+
+    monkeypatch.setattr(wake.subprocess, "Popen", _capture_popen)
+    start_res = wake.start_daemon("ok herdr", 0.15, False)
+    assert start_res["ok"] is True
+    assert isinstance(captured_kw["stderr"], int)
+
+
+def _sample_roster() -> dict:
+    return {
+        "updated_at": 1797866000000,
+        "default_target": "jls-dev-01/t25w",
+        "agents": [
+            {
+                "address": "jls-dev-01/t25w",
+                "code": "Alpha",
+                "space_name": "herdr-app",
+                "tab_name": "1",
+                "program": "Antigravity",
+            },
+            {
+                "address": "t10c",
+                "code": "TLC",
+                "space_name": "pokerwithfriends",
+                "tab_name": "1",
+                "program": "pi",
+            },
+            {
+                "address": "t22k",
+                "code": "Echo",
+                "space_name": "docs",
+                "tab_name": "2",
+                "program": "claude",
+            },
+        ],
+    }
+
+
+def test_voice_routing_deterministic_parser_and_safety_invariants() -> None:
+    vr = _load_mod("voice_routing")
+    roster = _sample_roster()
+    wakes = ["ok herdr", "hey herdr"]
+
+    # Active callsign + command (including spaced and dotted acronyms)
+    r1 = vr.parse_transcript_route("Ok Herdr, TLC, unzip the file", roster, wakes)
+    assert r1["route_status"] == "matched"
+    assert r1["action"] == "send"
+    assert r1["target_address"] == "t10c"
+    assert r1["target_code"] == "TLC"
+    assert r1["text"] == "unzip the file"
+
+    r2 = vr.parse_transcript_route("Ok Herdr T L C unzip the file", roster, wakes)
+    assert r2["route_status"] == "matched" and r2["target_address"] == "t10c" and r2["text"] == "unzip the file"
+
+    r3 = vr.parse_transcript_route("T.L.C. check status", roster, wakes)
+    assert r3["route_status"] == "matched" and r3["target_address"] == "t10c" and r3["text"] == "check status"
+
+    # Focus and select actions
+    r_focus = vr.parse_transcript_route("Ok Herdr focus Alpha", roster, wakes)
+    assert r_focus["route_status"] == "matched" and r_focus["action"] == "focus"
+    assert r_focus["target_address"] == "jls-dev-01/t25w" and r_focus["text"] == ""
+
+    r_sel = vr.parse_transcript_route("select TLC", roster, wakes)
+    assert r_sel["route_status"] == "matched" and r_sel["action"] == "select" and r_sel["target_address"] == "t10c"
+
+    r_standalone = vr.parse_transcript_route("Ok Herdr Alpha.", roster, wakes)
+    assert r_standalone["route_status"] == "matched" and r_standalone["action"] == "select"
+
+    r_tell = vr.parse_transcript_route("tell Echo to stop", roster, wakes)
+    assert r_tell["route_status"] == "matched" and r_tell["action"] == "send"
+    assert r_tell["target_address"] == "t22k" and r_tell["text"] == "stop"
+
+    # Unmatched attempted targets must refuse safely
+    for utterance in (
+        "Ok Herdr B L C, unzip the file",
+        "B.L.C. run tests",
+        "XYZ, unzip the file",
+        "focus Charlie",
+        "select Bravo",
+        "tell Delta to stop",
+        "window Foo check logs",
+        "Charlie, run tests",
+    ):
+        ru = vr.parse_transcript_route(utterance, roster, wakes)
+        assert ru["route_status"] == "unmatched", utterance
+        assert ru["text"] == "" and ru["target_address"] is None and ru["target_code"] is None
+
+    # Normal prompts must stay default (avoid false refusals)
+    for normal in (
+        "Ok Herdr run the tests",
+        "show me the diff",
+        "tell me the status",
+        "UI looks broken",
+        "API returns 500",
+        "to the point please",
+        "focus on the failing test",
+    ):
+        rn = vr.parse_transcript_route(normal, roster, wakes)
+        assert rn["route_status"] == "default", normal
+        assert rn["action"] == "send" and rn["target_address"] is None
+
+    # Hallucinated code, forged target_address, address-as-code, and low confidence -> unmatched
+    bad_hallucinated = vr.resolve_routed_speech(
+        {
+            "raw_text": "BLC unzip",
+            "command": "unzip",
+            "action": "send",
+            "target_attempted": True,
+            "target_heard": "BLC",
+            "matched_code": "BLC",
+            "target_address": "evil/t99",
+            "confidence": 0.99,
+        },
+        roster,
+        wakes,
+    )
+    assert bad_hallucinated["route_status"] == "unmatched"
+    assert bad_hallucinated["target_address"] is None and bad_hallucinated["text"] == ""
+
+    addr_as_code = vr.resolve_routed_speech(
+        {
+            "raw_text": "t10c unzip",
+            "command": "unzip",
+            "action": "send",
+            "target_attempted": True,
+            "target_heard": "t10c",
+            "matched_code": "t10c",
+            "confidence": 0.95,
+        },
+        roster,
+        wakes,
+    )
+    assert addr_as_code["route_status"] == "unmatched" and addr_as_code["target_address"] is None
+
+    low_conf = vr.resolve_routed_speech(
+        {
+            "raw_text": "TLC unzip",
+            "command": "unzip",
+            "action": "send",
+            "target_attempted": True,
+            "target_heard": "TLC",
+            "matched_code": "TLC",
+            "confidence": 0.65,
+        },
+        roster,
+        wakes,
+    )
+    assert low_conf["route_status"] == "unmatched" and low_conf["confidence"] == 0.65 and low_conf["text"] == ""
+
+    # Forged target_address on a valid code is ignored in favor of roster address
+    forged_ok = vr.resolve_routed_speech(
+        {
+            "raw_text": "Ok Herdr TLC unzip it",
+            "command": "Ok Herdr unzip it",
+            "action": "send",
+            "target_attempted": True,
+            "target_heard": "T L C",
+            "matched_code": "t l c",
+            "target_address": "evil/t99",
+            "confidence": 0.91,
+        },
+        roster,
+        wakes,
+    )
+    assert forged_ok["route_status"] == "matched"
+    assert forged_ok["target_address"] == "t10c"
+    assert forged_ok["target_code"] == "TLC"
+    assert forged_ok["text"] == "unzip it"
+
+    # Gemini false-negative safety net catches missed active callsign or spaced acronym
+    missed_hit = vr.resolve_routed_speech(
+        {
+            "raw_text": "Ok Herdr TLC, unzip the file",
+            "command": "TLC, unzip the file",
+            "action": "send",
+            "target_attempted": False,
+            "target_heard": None,
+            "matched_code": None,
+            "confidence": 0.9,
+        },
+        roster,
+        wakes,
+    )
+    assert missed_hit["route_status"] == "matched" and missed_hit["target_address"] == "t10c"
+    assert missed_hit["text"] == "unzip the file"
+
+
+def test_gemini_transcribe_routed_listen_stop_and_wake_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import struct
+
+    bc = _load_mod("bifrost_common")
+    listen = _load_mod("listen")
+    wake = _load_mod("wake")
+
+    roster = _sample_roster()
+    monkeypatch.setattr(
+        bc, "resolve_gemini_route", lambda: ("https://gw.example/genai/v1beta", {"Authorization": "Bearer k"})
+    )
+
+    # 1. Single-call fenced JSON response routes cleanly
+    seen_calls: list[dict] = []
+
+    def _fake_post_json(url, body, headers, timeout=45):
+        seen_calls.append({"url": url, "body": body})
+        reply = json.dumps(
+            {
+                "raw_text": "Ok Herdr TLC unzip the file",
+                "command": "unzip the file",
+                "action": "send",
+                "target_attempted": True,
+                "target_heard": "TLC",
+                "matched_code": "TLC",
+                "confidence": 0.93,
+            }
+        )
+        return {"candidates": [{"content": {"parts": [{"text": f"```json\n{reply}\n```"}]}}]}
+
+    monkeypatch.setattr(bc, "_post_json", _fake_post_json)
+    routed = bc.gemini_transcribe_routed(b"RIFF" + b"\x00" * 6000, roster, wake_phrases=["ok herdr"])
+    assert len(seen_calls) == 1
+    prompt_text = seen_calls[0]["body"]["contents"][0]["parts"][1]["text"]
+    assert "TLC (space: pokerwithfriends)" in prompt_text
+    assert routed["route_status"] == "matched"
+    assert routed["target_address"] == "t10c"
+    assert routed["text"] == "unzip the file"
+
+    # 2. Non-JSON plain-text Gemini output falls back to deterministic parser
+    monkeypatch.setattr(
+        bc,
+        "_post_json",
+        lambda *_a, **_kw: {"candidates": [{"content": {"parts": [{"text": "B L C, unzip the file"}]}}]},
+    )
+    fallback = bc.gemini_transcribe_routed(b"RIFF" + b"\x00" * 6000, roster, wake_phrases=["ok herdr"])
+    assert fallback["route_status"] == "unmatched" and fallback["target_heard"] == "B L C"
+
+    # 3. Empty/missing roster preserves backwards-compatible default transcription
+    monkeypatch.setattr(bc, "gemini_transcribe", lambda *_a, **_kw: "Ok Herdr run tests")
+    no_roster = bc.gemini_transcribe_routed(b"RIFF" + b"\x00" * 6000, None, wake_phrases=["ok herdr"])
+    assert no_roster["route_status"] == "default"
+    assert no_roster["text"] == "run tests"
+    assert no_roster["target_address"] is None
+
+    # 4. listen.stop() emits full routed JSON (with empty-roster fallback)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    wav_path = state_dir / "recording.wav"
+    wav_path.write_bytes(b"RIFF" + b"\x00" * 6000)
+    monkeypatch.setattr(listen, "STATE", str(state_dir))
+    monkeypatch.setattr(listen, "WAV", str(wav_path))
+    monkeypatch.setattr(listen, "LOCK", str(state_dir / "listen.lock"))
+    monkeypatch.setattr(listen, "ROSTER", str(state_dir / "roster.json"))
+    monkeypatch.setattr(listen, "end_recording", lambda _sig: True)
+    monkeypatch.setenv("HERDR_VOICE_STT_ENGINE", "bifrost")
+
+    monkeypatch.setattr(listen.bifrost_common, "gemini_transcribe", lambda *_a, **_kw: "Ok Herdr run tests")
+    cap_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", cap_buf)
+    listen.stop()
+    stop_payload = json.loads(cap_buf.getvalue())
+    assert stop_payload["route_status"] == "default"
+    assert stop_payload["text"] == "Ok Herdr run tests"
+
+    # 5. wake._handle_wake_hit() emits transcript, unmatched, select, and empty payloads
+    events: list[tuple[str, dict | None]] = []
+    monkeypatch.setattr(wake, "play_chime", lambda: None)
+    monkeypatch.setattr(wake, "WAKE_LOG", str(state_dir / "wake.log"))
+    loud = struct.pack("<h", 4000) * wake.CHUNK_SAMPLES
+    quiet = struct.pack("<h", 20) * wake.CHUNK_SAMPLES
+
+    class _FakeProc:
+        stdout = io.BytesIO(loud * 5 + quiet * 20)
+
+    wake.stopping.clear()
+    monkeypatch.setattr(
+        wake.listen,
+        "transcribe_wav_bytes_routed",
+        lambda *_a, **_kw: {
+            "text": "",
+            "raw_text": "BLC unzip",
+            "route_status": "unmatched",
+            "action": "send",
+            "target_address": None,
+            "target_code": None,
+            "target_heard": "BLC",
+            "confidence": 0.35,
+        },
+    )
+    wake._handle_wake_hit(
+        _FakeProc(),
+        "OK_HERDER",
+        [quiet],
+        110.0,
+        600.0,
+        7.5,
+        ["ok herdr"],
+        lambda st, ex=None, force=False: events.append((st, ex)),
+    )
+    final_ev = events[-1][1]
+    assert final_ev is not None and final_ev["kind"] == "unmatched"
+    assert final_ev["route_status"] == "unmatched" and final_ev["target_heard"] == "BLC"
+
+    events.clear()
+    _FakeProc.stdout = io.BytesIO(loud * 5 + quiet * 20)
+    monkeypatch.setattr(
+        wake.listen,
+        "transcribe_wav_bytes_routed",
+        lambda *_a, **_kw: {
+            "text": "",
+            "raw_text": "select TLC",
+            "route_status": "matched",
+            "action": "select",
+            "target_address": "t10c",
+            "target_code": "TLC",
+            "target_heard": "TLC",
+            "confidence": 0.94,
+        },
+    )
+    wake._handle_wake_hit(
+        _FakeProc(),
+        "OK_HERDER",
+        [quiet],
+        110.0,
+        600.0,
+        7.5,
+        ["ok herdr"],
+        lambda st, ex=None, force=False: events.append((st, ex)),
+    )
+    sel_ev = events[-1][1]
+    assert sel_ev is not None and sel_ev["kind"] == "transcript"
+    assert sel_ev["action"] == "select" and sel_ev["target_address"] == "t10c"
+
+    events.clear()
+    _FakeProc.stdout = io.BytesIO(quiet * 60)
+    wake._handle_wake_hit(
+        _FakeProc(),
+        "OK_HERDER",
+        [quiet],
+        110.0,
+        600.0,
+        7.5,
+        ["ok herdr"],
+        lambda st, ex=None, force=False: events.append((st, ex)),
+    )
+    empty_ev = events[-1][1]
+    assert empty_ev is not None and empty_ev["kind"] == "empty"
