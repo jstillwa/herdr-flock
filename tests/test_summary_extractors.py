@@ -32,7 +32,7 @@ from herdr_team.summaries import (
     detect_harness,
     extract_terminal_batch,
 )
-from tests._summary_fixtures import _encode_pi_session_dir, _write_pi_jsonl
+from tests._summary_fixtures import _encode_pi_session_dir, _write_pi_jsonl, _write_pi_map
 
 
 def test_summary_config_validation_roundtrip_and_env_overrides(
@@ -265,9 +265,9 @@ def test_extract_pi_session_maps_and_parent_id_branch(
             {"id": "3", "parentId": "2b", "message": {"role": "user", "content": "Now run lint"}},
         ],
     )
-    (map_dir / "hc-t1").write_text(json.dumps({"sessionFile": str(s1)}), encoding="utf-8")
+    _write_pi_map(map_dir, "hc-t1", s1, pid=101, hc_terminal_id="t1")
 
-    # 2. <fg_pid> plain-path entry
+    # 2. <fg_pid> JSON entry with matching PID
     s2 = tmp_path / "s2.jsonl"
     _write_pi_jsonl(
         s2,
@@ -280,7 +280,7 @@ def test_extract_pi_session_maps_and_parent_id_branch(
             },
         ],
     )
-    (map_dir / "2222").write_text(f"{s2}\n", encoding="utf-8")
+    _write_pi_map(map_dir, "2222", s2, pid=2222)
 
     # 3. CWD fallback under ~/.pi/agent/sessions/--<encoded-cwd>--/ preserving dots
     cwd3 = str(tmp_path / "github.com" / "org" / "repo-pi")
@@ -759,3 +759,290 @@ def test_extract_dots_and_spaces_cwd_pi_and_claude(
     assert "Primary spaced dot" in out["p1"]["transcript"]
     assert "Legacy spaced dot" in out["p2"]["transcript"]
     assert "Claude spaced dot" in out["c1"]["transcript"]
+
+
+def test_c131_pi_map_security_rejects_spoofed_maps_both_readers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import sys
+
+    from herdr_team._summary_extract import _ext_find_pi_verified
+    from herdr_team.prompt_parsers._jsonl_probes import _probe_pi
+    from herdr_team.prompt_parsers.jsonl import _remote_probe_script
+    from herdr_team.session_readers import build_remote_reader_script
+    from herdr_team.session_writers import build_remote_writer_script
+    from herdr_team.summaries import _remote_extractor_script
+
+    if os.name == "nt":
+        pytest.skip("POSIX uid/mode/symlink security checks")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    rt_dir = tmp_path / "rt"
+    rt_dir.mkdir(parents=True)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "empty-tmp"))
+    (tmp_path / "empty-tmp").mkdir()
+
+    session_file = tmp_path / "real.jsonl"
+    _write_pi_jsonl(
+        session_file,
+        [
+            {
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "call_ok",
+                            "name": "ask_user_question",
+                            "arguments": {
+                                "questions": [
+                                    {
+                                        "header": "Ok",
+                                        "question": "Verified question?",
+                                        "options": [{"label": "Yes", "description": ""}],
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                },
+            }
+        ],
+    )
+    map_dir = rt_dir / "herdr-pi"
+    item = {"address": "t1", "bare_id": "t1", "harness": "pi", "pid": 100, "fg_pid": 5555, "cwd": ""}
+    probe_argv = ["", "", "", json.dumps([5555]), "t1", ""]
+
+    def _both_rejected() -> None:
+        assert _ext_find_pi_verified(item) is None
+        assert _probe_pi(probe_argv) is None
+
+    # 1. Valid baseline succeeds in both readers
+    _write_pi_map(map_dir, "5555", session_file, pid=5555)
+    assert _ext_find_pi_verified(item) == session_file
+    assert _probe_pi(probe_argv) is not None
+
+    # 2. All 4 sliced remote scripts execute cleanly standalone (no missing imports like stat/re)
+    for label, script, payload in (
+        ("extractor", _remote_extractor_script(), json.dumps({"max_turns": 3, "force": False, "items": [item]})),
+        (
+            "reader",
+            build_remote_reader_script(),
+            json.dumps({"harness": "pi", "bare_id": "t1", "fg_pid": 5555, "cwd": ""}),
+        ),
+        (
+            "writer",
+            build_remote_writer_script(),
+            json.dumps({"harness": "invalid", "turns": []}),
+        ),
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-c", script], input=payload, capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, f"{label} failed: {proc.stderr}"
+        if label == "extractor":
+            assert json.loads(proc.stdout)["t1"]["session_verified"] is True
+        elif label == "reader":
+            assert json.loads(proc.stdout)["session_verified"] is True
+    probe_proc = subprocess.run(
+        [sys.executable, "-c", _remote_probe_script("_probe_pi"), *probe_argv],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe_proc.returncode == 0, probe_proc.stderr
+    assert json.loads(probe_proc.stdout)["tool_use_id"] == "call_ok"
+
+    # 3. Plain-text path rejected
+    (map_dir / "5555").write_text(f"{session_file}\n", encoding="utf-8")
+    os.chmod(map_dir / "5555", 0o600)
+    _both_rejected()
+
+    # 4. Insecure file modes (group/world readable/writable) rejected
+    _write_pi_map(map_dir, "5555", session_file, pid=5555)
+    for bad_file_mode in (0o620, 0o622, 0o644, 0o666):
+        os.chmod(map_dir / "5555", bad_file_mode)
+        _both_rejected()
+    os.chmod(map_dir / "5555", 0o600)
+
+    # 5. Insecure directory modes rejected
+    for bad_dir_mode in (0o720, 0o755, 0o777):
+        os.chmod(map_dir, bad_dir_mode)
+        _both_rejected()
+    os.chmod(map_dir, 0o700)
+
+    # 6. Invalid PID / wrong hcTerminalId / stale PID / oversized JSON rejected
+    for name, body in (
+        ("5555", json.dumps({"sessionFile": str(session_file)})),
+        ("5555", json.dumps({"sessionFile": str(session_file), "pid": True})),
+        ("5555", json.dumps({"sessionFile": str(session_file), "pid": 9999})),
+        ("5555", json.dumps({"sessionFile": str(session_file), "pid": 5555, "pad": "x" * 70000})),
+        ("5555", "{bad json"),
+        ("hc-t1", json.dumps({"sessionFile": str(session_file), "pid": 9999, "hcTerminalId": "t1"})),
+        ("hc-t1", json.dumps({"sessionFile": str(session_file), "pid": 5555, "hcTerminalId": "other"})),
+    ):
+        (map_dir / "5555").unlink(missing_ok=True)
+        (map_dir / "hc-t1").unlink(missing_ok=True)
+        (map_dir / name).write_text(body, encoding="utf-8")
+        os.chmod(map_dir / name, 0o600)
+        _both_rejected()
+
+    # 7. Dead PID with empty pids rejected on hc-<id>
+    (map_dir / "5555").unlink(missing_ok=True)
+    _write_pi_map(map_dir, "hc-t1", session_file, pid=999999, hc_terminal_id="t1")
+    assert _ext_find_pi_verified({**item, "pid": 0, "fg_pid": 0}) is None
+    assert _probe_pi(["", "", "", "[]", "t1", ""]) is None
+    (map_dir / "hc-t1").unlink(missing_ok=True)
+
+    # 8. Symlinked target session file rejected
+    sym_target = tmp_path / "sym-session.jsonl"
+    sym_target.symlink_to(session_file)
+    _write_pi_map(map_dir, "5555", sym_target, pid=5555)
+    _both_rejected()
+
+    # 9. Symlinked map file rejected
+    (map_dir / "5555").unlink()
+    real_map = tmp_path / "real-map.json"
+    real_map.write_text(json.dumps({"sessionFile": str(session_file), "pid": 5555}), encoding="utf-8")
+    os.chmod(real_map, 0o600)
+    (map_dir / "5555").symlink_to(real_map)
+    _both_rejected()
+    (map_dir / "5555").unlink()
+
+    # 10. Symlinked herdr-pi directory rejected
+    real_dir = tmp_path / "real-herdr-pi"
+    _write_pi_map(real_dir, "5555", session_file, pid=5555)
+    map_dir.rmdir()
+    map_dir.symlink_to(real_dir)
+    _both_rejected()
+    map_dir.unlink()
+
+    # 11. Foreign UID rejected (simulated via os.fstat/os.lstat wrapper)
+    _write_pi_map(map_dir, "5555", session_file, pid=5555)
+    orig_fstat = os.fstat
+    foreign_uid = os.getuid() + 1
+
+    class _FakeStat:
+        def __init__(self, real: os.stat_result) -> None:
+            self.st_mode = real.st_mode
+            self.st_size = real.st_size
+            self.st_uid = foreign_uid
+
+    monkeypatch.setattr(os, "fstat", lambda fd: _FakeStat(orig_fstat(fd)))
+    _both_rejected()
+
+
+def test_c133_codex_resume_argv_roundtrip_build_harness_argv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from herdr_team._herdr_harness import build_harness_argv
+    from herdr_team._summary_extract import _ext_find_codex_argv_tid
+    from herdr_team.agents import AgentProfile
+
+    tid = "01950000-0000-7000-8000-000000001234"
+    cases: list[dict[str, Any]] = [
+        {
+            "thinking": "",
+            "bypass_permissions": False,
+            "groups": [],
+            "enforce_groups": False,
+            "extra_args": (),
+            "task": None,
+        },
+        {
+            "thinking": "high",
+            "bypass_permissions": True,
+            "groups": [],
+            "enforce_groups": False,
+            "extra_args": (),
+            "task": "Fix bug",
+        },
+        {
+            "thinking": "max",
+            "bypass_permissions": True,
+            "groups": ["read", "command"],
+            "enforce_groups": True,
+            "extra_args": (
+                "-c",
+                "foo=bar",
+                "--profile",
+                "work",
+                "--add-dir",
+                "/tmp/extra",
+                "--enable",
+                "web_search",
+                "--output-last-message",
+                "/tmp/last.txt",
+                "--full-auto",
+            ),
+            "task": "Review PR",
+        },
+    ]
+    for opts in cases:
+        profile = AgentProfile(
+            slug="coder",
+            name="Coder",
+            role="coder",
+            description="desc",
+            harness="codex",
+            model="gpt-5.3-codex",
+            thinking=opts["thinking"],
+            bypass_permissions=opts["bypass_permissions"],
+            groups=opts["groups"],
+            enforce_groups=opts["enforce_groups"],
+            extra_args=opts["extra_args"],
+        )
+        argv = build_harness_argv(profile, 'System "prompt"', opts["task"], resume_session=tid)
+        assert argv[:3] == ["codex", "resume", "--no-daemon"]
+        assert _ext_find_codex_argv_tid({"fg_argv": argv}) == tid
+
+    # Edge cases: --last, pre-resume options, `--` separator, node launcher, prompt mentioning resume
+    assert _ext_find_codex_argv_tid({"fg_argv": ["codex", "resume", "--no-daemon", "--last"]}) == ""
+    assert _ext_find_codex_argv_tid({"fg_argv": ["codex", "--model", "gpt-5.3-codex", "resume", tid]}) == tid
+    assert _ext_find_codex_argv_tid({"fg_argv": ["codex", "resume", "--model=gpt-5", "--", tid]}) == tid
+    assert _ext_find_codex_argv_tid({"fg_argv": ["node", "/usr/local/bin/codex", "resume", "--no-daemon", tid]}) == tid
+    assert _ext_find_codex_argv_tid({"fg_argv": ["codex", "--no-daemon", "-m", "gpt-5", "please resume work"]}) == ""
+
+    # End-to-end verified session binding with real build_harness_argv output in shared cwd
+    monkeypatch.setenv("HOME", str(tmp_path))
+    shared_cwd = str(tmp_path / "shared-codex")
+    Path(shared_cwd).mkdir()
+    codex_dir = tmp_path / ".codex"
+    (codex_dir / "sessions").mkdir(parents=True)
+    r1 = codex_dir / "sessions" / "rollout-1.jsonl"
+    r2 = codex_dir / "sessions" / "rollout-2.jsonl"
+    _write_pi_jsonl(r1, [{"type": "event_msg", "payload": {"type": "user_message", "message": "Bound codex run"}}])
+    _write_pi_jsonl(r2, [{"type": "event_msg", "payload": {"type": "user_message", "message": "Other peer run"}}])
+    conn = sqlite3.connect(codex_dir / "state_5.sqlite")
+    conn.execute(
+        "CREATE TABLE threads (id TEXT, rollout_path TEXT, cwd TEXT, source TEXT, archived INTEGER, updated_at INTEGER)"
+    )
+    conn.execute("INSERT INTO threads VALUES (?, ?, ?, 'cli', 0, 200)", (tid, str(r1), shared_cwd))
+    conn.execute("INSERT INTO threads VALUES ('tid-peer', ?, ?, 'cli', 0, 100)", (str(r2), shared_cwd))
+    conn.commit()
+    conn.close()
+
+    argv_bound = build_harness_argv(
+        AgentProfile(slug="coder", name="Coder", role="coder", description="d", harness="codex", model="gpt-5.3-codex"),
+        "sys",
+        "Continue",
+        resume_session=tid,
+    )
+    out = extract_terminal_batch(
+        {
+            "max_turns": 3,
+            "items": [
+                {"address": "cx1", "harness": "codex", "fg_argv": argv_bound, "cwd": shared_cwd},
+                {"address": "cx2", "harness": "codex", "cwd": shared_cwd},
+            ],
+        }
+    )
+    assert out["cx1"]["session_verified"] is True
+    assert "Bound codex run" in out["cx1"]["transcript"]
+    assert out["cx2"]["session_verified"] is False
+    assert out["cx2"]["transcript"] == ""

@@ -31,7 +31,7 @@ from herdr_team.summaries import (
     summarize_fleet,
     update_summary_cache,
 )
-from tests._summary_fixtures import MockSummaryHcRunner, _setup_pi_llm_env, _write_pi_jsonl
+from tests._summary_fixtures import MockSummaryHcRunner, _setup_pi_llm_env, _write_pi_jsonl, _write_pi_map
 
 
 def test_llm_payload_qwen_unwrap_retry_cache_and_promotion(
@@ -307,10 +307,9 @@ def test_summary_cache_concurrent_scoped_writers_both_persist(
     monkeypatch.setenv("HOME", str(tmp_path))
     rt_dir = tmp_path / "rt"
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
-    (rt_dir / "herdr-pi").mkdir(parents=True)
     s_local = tmp_path / "local.jsonl"
     _write_pi_jsonl(s_local, [{"message": {"role": "user", "content": "Local concurrent task"}}])
-    (rt_dir / "herdr-pi" / "hc-t1").write_text(str(s_local), encoding="utf-8")
+    _write_pi_map(rt_dir / "herdr-pi", "hc-t1", s_local, pid=10, hc_terminal_id="t1")
 
     terminals = [
         {
@@ -705,7 +704,7 @@ def test_journal_lifecycle_cap_session_reset_carry_forward_and_no_heuristic_fill
     # session_id change (/new on same terminal) resets journal = []
     s2 = tmp_path / "pi2.jsonl"
     _write_pi_jsonl(s2, [{"id": "1", "parentId": None, "message": {"role": "user", "content": "New /new session"}}])
-    (tmp_path / "rt" / "herdr-pi" / "hc-t1").write_text(str(s2), encoding="utf-8")
+    _write_pi_map(tmp_path / "rt" / "herdr-pi", "hc-t1", s2, pid=101, hc_terminal_id="t1")
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         r_new_sess = summarize_fleet(cfg_llm, hc_runner=hc, http_client=client, cache_path=cache_path)
     assert [e["text"] for e in r_new_sess["items"][0]["journal"]] == ["Extra step"]

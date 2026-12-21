@@ -31,6 +31,7 @@ from tests._summary_fixtures import (
     _encode_pi_session_dir,
     _setup_pi_llm_env,
     _write_pi_jsonl,
+    _write_pi_map,
 )
 
 
@@ -42,10 +43,9 @@ def test_batched_remote_extraction_and_cli_summary(
     monkeypatch.setenv("HOME", str(tmp_path))
     rt_dir = tmp_path / "rt"
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
-    (rt_dir / "herdr-pi").mkdir(parents=True)
     s_local = tmp_path / "local.jsonl"
     _write_pi_jsonl(s_local, [{"message": {"role": "user", "content": "Local work"}}])
-    (rt_dir / "herdr-pi" / "hc-t1").write_text(str(s_local), encoding="utf-8")
+    _write_pi_map(rt_dir / "herdr-pi", "hc-t1", s_local, pid=10, hc_terminal_id="t1")
 
     hc = MockSummaryHcRunner(
         [
@@ -238,14 +238,12 @@ def test_llm_non_object_json_root_and_bad_choices_isolate_per_terminal(
     monkeypatch.setenv("HOME", str(tmp_path))
     rt_dir = tmp_path / "rt"
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
-    (rt_dir / "herdr-pi").mkdir(parents=True)
-
     s1 = tmp_path / "pi1.jsonl"
     s2 = tmp_path / "pi2.jsonl"
     _write_pi_jsonl(s1, [{"id": "1", "parentId": None, "message": {"role": "user", "content": "First terminal task"}}])
     _write_pi_jsonl(s2, [{"id": "1", "parentId": None, "message": {"role": "user", "content": "Second terminal task"}}])
-    (rt_dir / "herdr-pi" / "hc-t1").write_text(str(s1), encoding="utf-8")
-    (rt_dir / "herdr-pi" / "hc-t2").write_text(str(s2), encoding="utf-8")
+    _write_pi_map(rt_dir / "herdr-pi", "hc-t1", s1, pid=101, hc_terminal_id="t1")
+    _write_pi_map(rt_dir / "herdr-pi", "hc-t2", s2, pid=102, hc_terminal_id="t2")
 
     hc = MockSummaryHcRunner(
         [
@@ -628,13 +626,12 @@ def test_summary_terminal_flag_scopes_extract_and_preserves_cache(
     monkeypatch.setenv("HOME", str(tmp_path))
     rt_dir = tmp_path / "rt"
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
-    (rt_dir / "herdr-pi").mkdir(parents=True)
     s_local1 = tmp_path / "l1.jsonl"
     s_local2 = tmp_path / "l2.jsonl"
     _write_pi_jsonl(s_local1, [{"message": {"role": "user", "content": "Local one initial"}}])
     _write_pi_jsonl(s_local2, [{"message": {"role": "user", "content": "Local two initial"}}])
-    (rt_dir / "herdr-pi" / "hc-t1").write_text(str(s_local1), encoding="utf-8")
-    (rt_dir / "herdr-pi" / "hc-t2").write_text(str(s_local2), encoding="utf-8")
+    _write_pi_map(rt_dir / "herdr-pi", "hc-t1", s_local1, pid=10, hc_terminal_id="t1")
+    _write_pi_map(rt_dir / "herdr-pi", "hc-t2", s_local2, pid=11, hc_terminal_id="t2")
 
     hc = MockSummaryHcRunner(
         [
@@ -787,8 +784,6 @@ def test_background_mode_cooldown_and_verified_only_journal_gate(
     monkeypatch.setenv("HOME", str(tmp_path))
     rt_dir = tmp_path / "rt"
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
-    (rt_dir / "herdr-pi").mkdir(parents=True)
-
     verified_dir = tmp_path / "proj-verified"
     unverified_dir = tmp_path / "proj-unverified"
     verified_dir.mkdir()
@@ -797,7 +792,7 @@ def test_background_mode_cooldown_and_verified_only_journal_gate(
     # Verified Pi session (via herdr-pi runtime map)
     s_ver = tmp_path / "verified.jsonl"
     _write_pi_jsonl(s_ver, [{"id": "1", "parentId": None, "message": {"role": "user", "content": "Verified task"}}])
-    (rt_dir / "herdr-pi" / "hc-tv").write_text(str(s_ver), encoding="utf-8")
+    _write_pi_map(rt_dir / "herdr-pi", "hc-tv", s_ver, pid=101, hc_terminal_id="tv")
 
     # Unverified Pi session (only via cwd fallback, no herdr-pi entry)
     unver_sess_dir = tmp_path / ".pi" / "agent" / "sessions" / _encode_pi_session_dir(unverified_dir)
@@ -1061,3 +1056,159 @@ def test_cached_only_reconciles_clear_epoch_during_hc_ls_discovery(
     assert res_cached["cached_only"] is True
     assert res_cached["items"][0]["journal"] == []
     assert res_cached["items"][0]["journal_updated_at"] == ""
+
+
+def test_c132_single_terminal_summary_preserves_shared_cwd_peer_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from herdr_team.prompt_parsers.jsonl import encode_claude_project_dir
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    shared_cwd = str(tmp_path / "shared-claude-repo")
+    Path(shared_cwd).mkdir()
+    sessions_dir = tmp_path / ".claude" / "sessions"
+    sessions_dir.mkdir(parents=True)
+    proj_dir = tmp_path / ".claude" / "projects" / encode_claude_project_dir(shared_cwd)
+    s_peer = proj_dir / "peer-sess.jsonl"
+    _write_pi_jsonl(s_peer, [{"type": "user", "message": {"role": "user", "content": "Secret peer transcript"}}])
+    (sessions_dir / "501.json").write_text(
+        json.dumps({"pid": 501, "sessionId": "peer-sess", "cwd": shared_cwd}),
+        encoding="utf-8",
+    )
+
+    remote_cwd = "/srv/shared-remote"
+    hc = MockSummaryHcRunner(
+        [
+            {
+                "address": "c_ver",
+                "name": "claude-peer",
+                "state": "live",
+                "agent": "claude",
+                "cwd": shared_cwd,
+                "status": "working",
+                "foreground": {"name": "claude", "argv": ["claude"], "pid": 501, "cwd": shared_cwd},
+            },
+            {
+                "address": "c_unver",
+                "name": "claude-unver",
+                "state": "live",
+                "agent": "claude",
+                "cwd": shared_cwd,
+                "status": "idle",
+                "foreground": {"name": "claude", "argv": ["claude"], "pid": 502, "cwd": shared_cwd},
+            },
+            {
+                "address": "dev-host-1/r_ver",
+                "name": "remote-peer",
+                "state": "live",
+                "agent": "claude",
+                "cwd": remote_cwd,
+                "status": "working",
+                "where": "dev-host-1",
+                "foreground": {"name": "claude", "argv": ["claude"], "pid": 601, "cwd": remote_cwd},
+            },
+            {
+                "address": "dev-host-1/r_unver",
+                "name": "remote-unver",
+                "state": "live",
+                "agent": "claude",
+                "cwd": remote_cwd,
+                "status": "idle",
+                "where": "dev-host-1",
+                "foreground": {"name": "claude", "argv": ["claude"], "pid": 602, "cwd": remote_cwd},
+            },
+        ]
+    )
+    hc.machines = [{"name": "dev-host-1", "state": "connected"}]
+    remote_payloads: list[dict[str, Any]] = []
+
+    def fake_exec(argv: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        assert input_text is not None
+        _, _, rest = input_text.partition(_HC_SCRIPT_MARKER)
+        payload = json.loads(rest)
+        remote_payloads.append(payload)
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps(
+                {
+                    "core:dev-host-1-core/r_unver": {
+                        "unchanged": False,
+                        "sig": "",
+                        "transcript": "",
+                        "heuristic": {"task": "(no transcript yet)", "done": "Session started", "now": "Idle"},
+                        "session_id": "",
+                        "session_verified": False,
+                    }
+                }
+            ),
+            stderr="",
+        )
+
+    hc.exec_handler = fake_exec
+    cache_path = tmp_path / "cache" / "summaries.json"
+
+    # 1. Local single-terminal targeting unverified peer must NOT steal verified peer's session or call remote
+    monkeypatch.setenv("TEST_SUMMARY_KEY", "llm-secret-token")
+    cfg_llm = TeamConfig(
+        summary=SummaryConfig(
+            enabled=True,
+            api_url="https://llm.example.test/v1/chat/completions",
+            model="test-model",
+            api_key_env="TEST_SUMMARY_KEY",
+        )
+    )
+    llm_called = False
+
+    def fail_if_called(request: httpx.Request) -> httpx.Response:
+        nonlocal llm_called
+        llm_called = True
+        return httpx.Response(500, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(fail_if_called)) as client:
+        res_claimed = summarize_fleet(
+            cfg_llm,
+            terminal="local/c_unver",
+            background=True,
+            hc_runner=hc,
+            http_client=client,
+            cache_path=cache_path,
+        )
+    assert res_claimed["count"] == 1
+    it_claimed = res_claimed["items"][0]
+    assert it_claimed["address"] == "core:local-core-1/c_unver"
+    assert it_claimed["session_verified"] is False
+    assert "Secret peer transcript" not in it_claimed["task"]
+    assert llm_called is False
+    assert remote_payloads == [], "local single-terminal summary must not query remote hosts"
+    assert set(load_summary_cache(cache_path).keys()) == {"core:local-core-1/c_unver"}
+
+    # 2. Both local Claude terminals unverified in same cwd -> blocked_cwds prevents transcript binding
+    (sessions_dir / "501.json").unlink()
+    res_ambig = summarize_fleet(
+        TeamConfig(),
+        terminal="local/c_unver",
+        force=True,
+        no_llm=True,
+        hc_runner=hc,
+        cache_path=cache_path,
+    )
+    assert res_ambig["count"] == 1
+    assert res_ambig["items"][0]["session_verified"] is False
+    assert "Secret peer transcript" not in res_ambig["items"][0]["task"]
+
+    # 3. Remote single-terminal summary ships same-host sibling + target_addresses to remote extractor
+    res_rem = summarize_fleet(
+        TeamConfig(),
+        terminal="dev-host-1/r_unver",
+        force=True,
+        no_llm=True,
+        hc_runner=hc,
+        cache_path=cache_path,
+    )
+    assert res_rem["count"] == 1
+    assert len(remote_payloads) == 1
+    sent_addrs = sorted(i["address"] for i in remote_payloads[0]["items"])
+    assert sent_addrs == ["core:dev-host-1-core/r_unver", "core:dev-host-1-core/r_ver"]
+    assert remote_payloads[0]["target_addresses"] == ["core:dev-host-1-core/r_unver"]

@@ -656,6 +656,9 @@ def test_verified_session_lookup_via_summary_extract(tmp_path: Path, monkeypatch
     marker = tmp_path / "runtime" / "herdr-pi" / "hc-t99"
     marker.parent.mkdir(parents=True)
     marker.write_text(json.dumps({"pid": 4321, "sessionFile": str(pi_file)}), encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(marker.parent, 0o700)
+        os.chmod(marker, 0o600)
     res_pi = extract_session_payload({"harness": "pi", "bare_id": "t99", "fg_pid": 4321, "cwd": cwd})
     assert res_pi["ok"] and res_pi["session_verified"] is True
     assert [t["text"] for t in res_pi["turns"]] == ["Pi verified.", "Pi ok."]

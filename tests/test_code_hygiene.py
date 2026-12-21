@@ -121,7 +121,6 @@ FUNCTION_SIZE_ALLOWLIST: dict[tuple[str, str], int] = {
     ("src/herdr_team/hub/store_automations.py", "AutomationsRepo.update_automation"): 177,
     ("src/herdr_team/_copilot_digest_retro.py", "generate_shepherd_digest"): 165,
     ("src/herdr_team/hub/wave.py", "_evaluate_completed_child_merge"): 164,
-    ("src/herdr_team/prompt_parsers/_jsonl_probes.py", "_probe_pi"): 164,
     ("src/herdr_team/delivery.py", "drain_batch._run"): 163,
     ("src/herdr_team/hub/routes/teams.py", "build_router"): 161,
     ("src/herdr_team/hub/routes/chains.py", "build_router"): 160,

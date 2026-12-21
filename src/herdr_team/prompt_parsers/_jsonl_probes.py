@@ -12,8 +12,121 @@ from typing import Any
 
 from herdr_team.prompt_parsers.jsonl import encode_claude_project_dir, pi_dir_candidates
 
-
 # --- BEGIN PROMPT_PROBES ---
+_PI_MAP_MAX_BYTES = 65536
+
+
+def _pi_map_pid_alive(pid: int) -> bool:
+    if pid <= 0 or os.name == "nt":
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_secure_pi_path(st: os.stat_result, *, is_dir: bool) -> bool:
+    import stat
+
+    mode = st.st_mode
+    if stat.S_ISLNK(mode) or (not stat.S_ISDIR(mode) if is_dir else not stat.S_ISREG(mode)):
+        return False
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return False
+    return os.name == "nt" or (stat.S_IMODE(mode) & 0o077) == 0
+
+
+def _is_safe_pi_id(raw: str) -> str:
+    import re
+
+    clean = (raw or "").strip()
+    if not clean or clean in (".", "..") or re.fullmatch(r"[A-Za-z0-9_.:-]+", clean) is None:
+        return ""
+    return clean
+
+
+def _read_secure_pi_map(map_dir: Path, name: str, *, is_pid_file: bool, bare_id: str, pids: list[int]) -> Path | None:
+    import stat
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    dir_fd = -1
+    try:
+        if os.name != "nt" and os.open in os.supports_dir_fd:
+            dflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+            dir_fd = os.open(map_dir, dflags)
+            if not _is_secure_pi_path(os.fstat(dir_fd), is_dir=True):
+                return None
+            fd = os.open(name, flags, dir_fd=dir_fd)
+        else:
+            if not _is_secure_pi_path(os.lstat(map_dir), is_dir=True):
+                return None
+            mf = map_dir / name
+            if os.name == "nt" and not _is_secure_pi_path(os.lstat(mf), is_dir=False):
+                return None
+            fd = os.open(mf, flags)
+    except OSError:
+        return None
+    finally:
+        if dir_fd >= 0:
+            os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not _is_secure_pi_path(st, is_dir=False) or st.st_size > _PI_MAP_MAX_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _PI_MAP_MAX_BYTES:
+            if not (chunk := os.read(fd, _PI_MAP_MAX_BYTES + 1 - total)):
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _PI_MAP_MAX_BYTES:
+            return None
+        raw = b"".join(chunks).decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+    if not raw.startswith("{"):
+        return None
+    try:
+        meta = json.loads(raw)
+    except ValueError:
+        return None
+    mp = meta.get("pid") if isinstance(meta, dict) else None
+    if not isinstance(mp, int) or isinstance(mp, bool) or mp <= 0:
+        return None
+    if is_pid_file:
+        if str(mp) != name:
+            return None
+    else:
+        raw_hc_id = meta.get("hcTerminalId")
+        clean_hc_id = raw_hc_id.strip() if isinstance(raw_hc_id, str) else ""
+        if raw_hc_id is not None and clean_hc_id != bare_id:
+            return None
+        if pids:
+            if mp not in pids:
+                return None
+        elif clean_hc_id != bare_id or not _pi_map_pid_alive(mp):
+            return None
+    raw_sf = meta.get("sessionFile") or meta.get("session_file") or meta.get("path")
+    if not isinstance(raw_sf, str) or not (sf := raw_sf.strip()):
+        return None
+    cand = Path(sf).expanduser()
+    try:
+        cst = os.lstat(cand)
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISREG(cst.st_mode):
+            return None
+        if hasattr(os, "getuid") and cst.st_uid != os.getuid():
+            return None
+    except OSError:
+        return None
+    return cand
+
+
 def _normalize_questions(raw_qs: list[Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for q in raw_qs:
@@ -330,43 +443,23 @@ def _probe_pi(argv: list[str]) -> dict[str, Any] | None:
     if "/tmp" not in rdirs:
         rdirs.append("/tmp")
 
+    safe_tid = _is_safe_pi_id(terminal_id)
     map_names = [(str(pid), True) for pid in pids]
-    if terminal_id:
-        map_names.append((f"hc-{terminal_id}", False))
+    if safe_tid:
+        map_names.append((f"hc-{safe_tid}", False))
 
     for rdir in rdirs:
+        map_dir = Path(rdir) / "herdr-pi"
         for name, is_pid_file in map_names:
-            mf = Path(rdir) / "herdr-pi" / name
-            if not mf.is_file():
+            cand = _read_secure_pi_map(map_dir, name, is_pid_file=is_pid_file, bare_id=safe_tid, pids=pids)
+            if cand is None:
                 continue
-            try:
-                raw = mf.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                continue
-            sf = ""
-            meta_pid = None
-            if raw.startswith("{"):
-                try:
-                    meta = json.loads(raw)
-                    if isinstance(meta, dict):
-                        sf = str(meta.get("sessionFile") or meta.get("session_file") or meta.get("path") or "").strip()
-                        mp = meta.get("pid")
-                        if isinstance(mp, int) and not isinstance(mp, bool) and mp > 0:
-                            meta_pid = mp
-                except ValueError:
-                    sf = ""
-            else:
-                sf = raw
-            if not is_pid_file and pids and meta_pid is not None and meta_pid not in pids:
-                continue
-            if sf:
-                pid_session_resolved = True
-                cand = Path(sf).expanduser()
-                if cand.is_file() and str(cand) not in seen_files:
-                    seen_files.add(str(cand))
-                    jsonl_files.append(cand)
-                    session_verified = True
-            if is_pid_file and sf:
+            pid_session_resolved = True
+            if str(cand) not in seen_files:
+                seen_files.add(str(cand))
+                jsonl_files.append(cand)
+                session_verified = True
+            if is_pid_file:
                 break
 
     if not pid_session_resolved:
