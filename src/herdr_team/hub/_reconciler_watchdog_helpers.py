@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from herdr_team.herdr import HcRunner, hc_read
+from herdr_team.herdr import HcRunner, hc_interrupt, hc_read
 from herdr_team.hub._reconciler_exit_and_lead import resolve_live_lead_target
 from herdr_team.hub.store_core import HubStore
 from herdr_team.identity import (
@@ -737,6 +737,31 @@ def _reset_non_working_activity(
     if reset_idle_turn:
         kwargs["notified_idle_turn"] = -1
     return tick.store.update_run_activity(run_id, **kwargs)
+
+
+def _dispatch_hc_interrupt(
+    tick: ReconcileTick,
+    addr: str,
+    *,
+    error_prefix: str = "breaker_interrupt",
+    run_id: str = "",
+) -> bool:
+    """Dispatch an `hc interrupt` to `addr`; return True iff invoked without error."""
+    target = str(addr or "").strip()
+    if not target:
+        return False
+    try:
+        if tick.hc_interrupter is not None:
+            tick.hc_interrupter(target)
+        elif tick.hc_runner is not None:
+            hc_interrupt(target, runner=tick.hc_runner)
+        else:
+            hc_interrupt(target)
+        return True
+    except Exception as exc:
+        label = f"{error_prefix}:{run_id}:{target}" if run_id else f"{error_prefix}:{target}"
+        tick.errors.append(f"{label}: {exc}")
+        return False
 
 
 def _effective_working_watchdog_sec(

@@ -261,7 +261,27 @@ class RunsWatchdogRepo:
                     stall_auto_interrupted = 0,
                     stall_dismissed = 0,
                     updated_at = ?
-                WHERE id = ? AND status = 'exited_unreported' AND identity_state = 'canonical'
+                WHERE id = ?
+                  AND status = 'exited_unreported'
+                  AND identity_state = 'canonical'
+                  AND (
+                      bead_id = ''
+                      OR (
+                          NOT EXISTS (
+                              SELECT 1 FROM runs r2
+                              WHERE r2.bead_id = runs.bead_id
+                                AND r2.id != runs.id
+                                AND r2.status IN ('starting', 'running')
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM bead_leases l
+                              WHERE l.bead_id = runs.bead_id
+                                AND l.status = 'active'
+                                AND l.run_id != ''
+                                AND l.run_id != runs.id
+                          )
+                      )
+                  )
                 """,
                 (now, now, run_id),
             )

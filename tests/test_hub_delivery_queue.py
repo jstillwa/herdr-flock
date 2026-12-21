@@ -648,3 +648,56 @@ def test_list_pending_dispatch_beads_for_run_unbounded_past_500(tmp_path: Path) 
         assert store.list_pending_dispatch_beads_for_run("") == set()
     finally:
         store.close()
+
+
+def test_lease_cancel_clears_claim_token_and_blocks_resurrection(tmp_path: Path) -> None:
+    store = HubStore(tmp_path / "lease_cancel_ack.db")
+    try:
+        _, run = store.create_run_intent(
+            bead_id="bd-c41",
+            agent="coder",
+            machine="local",
+            terminal="local/t1",
+        )
+        store.update_run(run["id"], {"status": "running"})
+        msg = store.post_message(
+            from_addr="lead",
+            to_addr="local/t1",
+            body="do work",
+            bead_id="bd-c41",
+            run_id=run["id"],
+            kind="dispatch",
+            status="queued",
+        )
+        code, claimed = store.claim_message(msg["id"], owner="hub")
+        assert code == 200
+        old_token = claimed["claim_token"]
+        assert old_token
+
+        rel = store.release_expired_or_breaker_lease(
+            "bd-c41",
+            run_id=run["id"],
+            status="released",
+            reason="breaker:loop",
+        )
+        assert rel is not None
+
+        cancelled = store.get_message(msg["id"])
+        assert cancelled is not None
+        assert cancelled["status"] == "failed"
+        assert cancelled["claim_token"] == ""
+        assert cancelled["delivery_owner"] == ""
+        assert cancelled["lease_expires_at"] is None
+        assert cancelled["next_retry_at"] is None
+        assert cancelled["last_error"] == "breaker:loop"
+
+        ack_code, ack_payload = store.ack_message_delivery(
+            msg["id"],
+            status="queued",
+            claim_token=old_token,
+        )
+        assert ack_code == 409
+        assert ack_payload["detail"] == "message_already_failed"
+        assert store.get_message(msg["id"])["status"] == "failed"
+    finally:
+        store.close()

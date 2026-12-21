@@ -11,6 +11,7 @@ from herdr_team.core.errors import _BadRequest, _clamp_limit
 from herdr_team.core.time import _parse_iso, _utc_iso, _utc_now
 from herdr_team.hub.db import HubDatabase
 from herdr_team.hub.store_messages import MessagesRepo
+from herdr_team.hub.store_messages_delivery import cancel_dispatches_for_lease_conn
 from herdr_team.hub.store_runs import row_to_run
 from herdr_team.identity import validate_run_identity
 
@@ -94,8 +95,6 @@ class LeasesRepo:
             return False
         if str(existing["status"] or "") != "active":
             return False
-        if _is_lease_expired(existing["expires_at"], now_dt):
-            return False
         existing_run_id = str(existing["run_id"] or "").strip()
         if run_id and existing_run_id == run_id:
             return False
@@ -104,9 +103,24 @@ class LeasesRepo:
                 "SELECT status, bead_id FROM runs WHERE id = ?",
                 (existing_run_id,),
             ).fetchone()
-            if run_row is not None and str(run_row["status"] or "") not in ("starting", "running"):
-                return False
-        return True
+            if run_row is not None:
+                return str(run_row["status"] or "") in ("starting", "running")
+        return not _is_lease_expired(existing["expires_at"], now_dt)
+
+    def _lease_held_conflict(
+        self,
+        existing: sqlite3.Row,
+        bead_id: str,
+        now_dt: datetime,
+    ) -> tuple[int, dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "detail": "bead_lease_held",
+            "bead_id": bead_id,
+            "lease": self.row_to_lease(existing),
+        }
+        if _is_lease_expired(existing["expires_at"], now_dt):
+            payload["expired"] = True
+        return 409, payload
 
     def acquire_bead_lease_conn(
         self,
@@ -155,11 +169,7 @@ class LeasesRepo:
         ).fetchone()
         if self._existing_lease_blocks_acquire(conn, existing, run_id=clean_run, now_dt=ref_dt, force=force):
             assert existing is not None
-            return 409, {
-                "detail": "bead_lease_held",
-                "bead_id": clean_bead,
-                "lease": self.row_to_lease(existing),
-            }
+            return self._lease_held_conflict(existing, clean_bead, ref_dt)
 
         prev_run_id = str(existing["run_id"] or "").strip() if existing is not None else ""
         if force and prev_run_id and prev_run_id != clean_run:
@@ -671,7 +681,8 @@ class LeasesRepo:
         if not clean_bead or status not in ("expired", "released"):
             return None
         clean_run = (run_id or "").strip()
-        now_iso = _utc_iso(_normalize_dt(now_ts))
+        ref_dt = _normalize_dt(now_ts)
+        now_iso = _utc_iso(ref_dt)
 
         with self.db.tx(bump_revision=False) as conn:
             existing = conn.execute(
@@ -688,6 +699,9 @@ class LeasesRepo:
             if expected_stage is not None and str(existing["escalation_stage"] or "none") != expected_stage:
                 conn.execute("ROLLBACK")
                 return None
+            if status == "expired" and not _is_lease_expired(existing["expires_at"], ref_dt):
+                conn.execute("ROLLBACK")
+                return None
 
             released = self.release_bead_lease_conn(
                 conn,
@@ -695,7 +709,7 @@ class LeasesRepo:
                 run_id=eff_run_id,
                 status=status,
                 reason=reason,
-                now_dt=now_ts,
+                now_dt=ref_dt,
             )
             if released is None:
                 conn.execute("ROLLBACK")
@@ -757,26 +771,12 @@ class LeasesRepo:
                     if updated_run is not None:
                         freed_run = row_to_run(updated_run)
 
-                conn.execute(
-                    """
-                    UPDATE messages
-                    SET status = 'failed',
-                        last_error = ?
-                    WHERE bead_id = ? AND kind = 'dispatch' AND status IN ('queued', 'delivering')
-                      AND (run_id = ? OR run_id = '')
-                    """,
-                    (str(reason or status), clean_bead, eff_run_id),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE messages
-                    SET status = 'failed',
-                        last_error = ?
-                    WHERE bead_id = ? AND kind = 'dispatch' AND status IN ('queued', 'delivering')
-                    """,
-                    (str(reason or status), clean_bead),
-                )
+            cancel_dispatches_for_lease_conn(
+                conn,
+                bead_id=clean_bead,
+                run_id=eff_run_id,
+                last_error=str(reason or status),
+            )
 
             msg = self._post_notice(conn, notice_message)
 

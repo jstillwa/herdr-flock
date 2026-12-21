@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from herdr_team.beads import BeadsError
 from herdr_team.core.time import _parse_iso
-from herdr_team.herdr import hc_interrupt
 from herdr_team.hub._reconciler_watchdog import (
     ReconcileTick,
     _bead_has_open_children,
@@ -15,6 +15,7 @@ from herdr_team.hub._reconciler_watchdog import (
     _prepare_lead_watchdog_notice,
 )
 from herdr_team.hub._reconciler_watchdog_helpers import (
+    _dispatch_hc_interrupt,
     _effective_loop_watchdog_count,
     _effective_working_watchdog_sec,
 )
@@ -59,10 +60,17 @@ def _free_bead_in_bd(
     clear_reconciler_failed: bool,
     comment: str,
     errors: list[str],
+    store: Any = None,
+    expected_assignee: str | None = None,
 ) -> None:
     if bd_client is None or not bead_id:
         return
+    eff_expected = (agent if expected_assignee is None else expected_assignee).strip()
     try:
+        if store is not None:
+            current_lease = store.get_bead_lease(bead_id)
+            if current_lease is not None and str(current_lease.get("status") or "") == "active":
+                return
         issue: dict[str, Any] | None = None
         if callable(getattr(bd_client, "get_issue", None)):
             try:
@@ -73,12 +81,29 @@ def _free_bead_in_bd(
                 issue = raw_issue
         if issue is not None and str(issue.get("status") or "").strip().lower() == "closed":
             return
+        issue_assignee = str(issue.get("assignee") or "").strip() if issue is not None else ""
+        if eff_expected and issue_assignee and issue_assignee != eff_expected:
+            return
+        if not eff_expected and issue_assignee:
+            return
         if callable(getattr(bd_client, "release_issue", None)):
-            bd_client.release_issue(bead_id, force=True)
+            try:
+                if eff_expected:
+                    bd_client.release_issue(
+                        bead_id,
+                        expected_assignee=eff_expected,
+                        force=False,
+                    )
+                else:
+                    bd_client.release_issue(bead_id, force=False)
+            except BeadsError as exc:
+                if exc.status_code == 409:
+                    return
+                raise
         labels_present = set(issue.get("labels") or ()) if issue is not None else None
         if callable(getattr(bd_client, "remove_label", None)):
-            if agent and (labels_present is None or f"agent:{agent}" in labels_present):
-                bd_client.remove_label(bead_id, f"agent:{agent}")
+            if eff_expected and (labels_present is None or f"agent:{eff_expected}" in labels_present):
+                bd_client.remove_label(bead_id, f"agent:{eff_expected}")
             if clear_reconciler_failed:
                 for lbl in ("stage:failed", "failed"):
                     if labels_present is None or lbl in labels_present:
@@ -171,14 +196,18 @@ def _is_still_in_breaker_condition(
     *,
     term_turn: int = 0,
     prev_turn: int = 0,
+    eff_loop_count: int = 0,
+    can_notify: bool = True,
 ) -> bool:
     reason = (breaker_reason or "").strip()
     if reason == "working":
         return term_status == "working" and term_turn <= prev_turn
     if reason == "loop":
-        return term_status == "working" and (
-            bool(run.get("loop_notified")) or int(run.get("screen_sig_streak") or 0) > 0
-        )
+        if term_status != "working":
+            return False
+        if bool(run.get("loop_notified")):
+            return True
+        return not can_notify and eff_loop_count > 0 and int(run.get("screen_sig_streak") or 0) >= eff_loop_count
     if reason == "idle":
         return term_status in ("done", "idle")
     if reason == "blocked":
@@ -192,7 +221,7 @@ def _send_breaker_interrupt(
     tick: ReconcileTick,
     run: dict[str, Any],
     term_display: str,
-) -> None:
+) -> bool:
     routed_addr = _resolve_interrupt_target(
         run,
         term_display,
@@ -200,16 +229,15 @@ def _send_breaker_interrupt(
         identity_ctx=tick.index.identity_ctx,
     )
     if not routed_addr:
-        return
-    try:
-        if tick.hc_interrupter is not None:
-            tick.hc_interrupter(routed_addr)
-        elif tick.hc_runner is not None:
-            hc_interrupt(routed_addr, runner=tick.hc_runner)
-        else:
-            hc_interrupt(routed_addr)
-    except Exception as exc:
-        tick.errors.append(f"breaker_interrupt:{run.get('id')}:{routed_addr}: {exc}")
+        addr = str(term_display or run.get("terminal") or "").strip() or "unknown"
+        tick.errors.append(f"breaker_interrupt:{run.get('id')}:{addr}: unroutable_terminal")
+        return False
+    return _dispatch_hc_interrupt(
+        tick,
+        routed_addr,
+        error_prefix="breaker_interrupt",
+        run_id=str(run.get("id") or ""),
+    )
 
 
 def _renew_queued_leases_for_run(
@@ -224,12 +252,7 @@ def _renew_queued_leases_for_run(
     active_leases = tick.store.list_bead_leases(status="active", run_id=run_id, limit=100)
     if not active_leases:
         return
-    pending_msgs = tick.store.list_queued_messages(limit=500) + tick.store.list_delivering_messages(limit=500)
-    pending_beads = {
-        str(m.get("bead_id") or "").strip()
-        for m in pending_msgs
-        if str(m.get("run_id") or "").strip() == run_id and str(m.get("kind") or "") == "dispatch"
-    }
+    pending_beads = tick.store.list_pending_dispatch_beads_for_run(run_id)
     for lease in active_leases:
         l_bead = str(lease.get("bead_id") or "").strip()
         if not l_bead or l_bead == primary_bead:
@@ -267,7 +290,8 @@ def _step_breaker_notified(
     breaker_escalations: list[dict[str, Any]],
 ) -> None:
     run_id = str(fresh_run["id"])
-    agent = str(fresh_run.get("agent") or lease.get("agent") or "worker")
+    raw_agent = str(fresh_run.get("agent") or lease.get("agent") or "").strip()
+    agent = raw_agent or "worker"
     addr_str = term_display or str(fresh_run.get("terminal") or "") or "unknown"
     breaker_reason = str(lease.get("breaker_reason") or "")
     tick.store.renew_bead_lease(
@@ -283,7 +307,8 @@ def _step_breaker_notified(
     elapsed = (tick.now_dt - _parse_iso(str(esc_at))).total_seconds()
     if elapsed < tick.breaker_interrupt_sec:
         return
-    _send_breaker_interrupt(tick, fresh_run, term_display)
+    if not _send_breaker_interrupt(tick, fresh_run, term_display):
+        return
     notice_body = (
         f"Breaker escalated to INTERRUPT for {agent} ({addr_str}) on bead {bead_id} "
         f"(reason={breaker_reason}, {int(elapsed)}s after notify)."
@@ -322,7 +347,8 @@ def _step_breaker_interrupted(
     breaker_escalations: list[dict[str, Any]],
 ) -> None:
     run_id = str(fresh_run["id"])
-    agent = str(fresh_run.get("agent") or lease.get("agent") or "worker")
+    raw_agent = str(fresh_run.get("agent") or lease.get("agent") or "").strip()
+    agent = raw_agent or "worker"
     addr_str = term_display or str(fresh_run.get("terminal") or "") or "unknown"
     breaker_reason = str(lease.get("breaker_reason") or "")
     tick.store.renew_bead_lease(
@@ -359,6 +385,8 @@ def _step_breaker_interrupted(
         tick.bd_client,
         bead_id,
         agent=agent,
+        expected_assignee=raw_agent,
+        store=tick.store,
         clear_reconciler_failed=bool(fresh_run.get("reconciler_added_failed")),
         comment=(
             f"Ownership lease released automatically by breaker escalation ({breaker_reason}) from {agent} ({run_id})."
@@ -523,12 +551,26 @@ def _process_live_observation_lease(
         )
         return
 
+    can_notify = True
+    eff_loop_count = 0
+    if breaker_reason == "loop":
+        can_notify = _can_notify_lead(
+            fresh_run,
+            tick.hub_machine,
+            tick.local_machine,
+            index=tick.index,
+            store=tick.store,
+            active_runs=tick.all_active_runs,
+        )
+        eff_loop_count = _effective_loop_watchdog_count(tick, fresh_run, live_term)
     still_stuck = tick.breaker_interrupt_sec > 0 and _is_still_in_breaker_condition(
         fresh_run,
         term_status,
         breaker_reason,
         term_turn=term_turn,
         prev_turn=prev_turn,
+        eff_loop_count=eff_loop_count,
+        can_notify=can_notify,
     )
     if not still_stuck:
         tick.store.escalate_bead_lease(
@@ -580,7 +622,8 @@ def _expire_stale_leases(
     for exp_lease in tick.store.list_expired_bead_leases(now_ts=tick.now_dt):
         bead_id = str(exp_lease.get("bead_id") or "").strip()
         run_id = str(exp_lease.get("run_id") or "").strip()
-        agent = str(exp_lease.get("agent") or "worker").strip()
+        raw_agent = str(exp_lease.get("agent") or "").strip()
+        agent = raw_agent or "worker"
         addr_str = str(exp_lease.get("terminal") or "") or "unknown"
         bound_run = tick.store.get_run(run_id) if run_id else None
         # An unobserved machine (asleep, hc disconnected) cannot renew; do not free live work.
@@ -611,6 +654,8 @@ def _expire_stale_leases(
                 tick.bd_client,
                 bead_id,
                 agent=agent,
+                expected_assignee=raw_agent,
+                store=tick.store,
                 clear_reconciler_failed=bool(bound_run and bound_run.get("reconciler_added_failed")),
                 comment=(f"Ownership lease expired for {agent} ({run_id or 'untracked'}); bead freed automatically."),
                 errors=tick.errors,

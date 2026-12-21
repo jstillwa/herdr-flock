@@ -126,7 +126,6 @@ FUNCTION_SIZE_ALLOWLIST: dict[tuple[str, str], int] = {
     ("src/herdr_team/hub/routes/chains.py", "build_router"): 160,
     ("src/herdr_team/hub/store_webhook_events.py", "WebhookEventsRepo.admit_webhook_event"): 159,
     ("src/herdr_team/hub/wave.py", "run_wave_automation"): 157,
-    ("src/herdr_team/hub/store_leases.py", "LeasesRepo.acquire_bead_lease_conn"): 153,
     ("src/herdr_team/_worktree_removal.py", "verify_worktree_for_removal"): 151,
     # JS / MJS
     ("scripts/screenshots/renderer.mjs", "renderNodeToHtml"): 362,
