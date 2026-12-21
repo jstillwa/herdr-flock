@@ -123,3 +123,25 @@ export async function runHc(args, opts = {}) {
   const label = `hc ${Array.isArray(args) ? args.join(" ") : String(args || "")}`;
   return await withTimeout(hc(args), timeoutMs, label, sleepFn);
 }
+
+export async function captureTerminal(terminal, asyncCx = null, lines = 350) {
+  const cap = await runHc(["read", terminal, "--lines", String(lines)], {
+    timeoutMs: 10000,
+    sleep: makeSleepFn(asyncCx),
+  }).catch(() => null);
+  return cap?.code === 0 ? (cap.stdout ?? "").replace(/\0/g, "") : "";
+}
+
+export async function parseLastReply(py, binDir, rawCapture, timeoutMs = 45000) {
+  const ext = await exec(py, [`${binDir}/read_last.py`, rawCapture.slice(-16000)], { timeout: timeoutMs }).catch(() => null);
+  let parsed = null;
+  try { parsed = JSON.parse(ext?.stdout ?? ""); } catch {}
+  const full = String(parsed?.full ?? "").trim();
+  const summary = String(parsed?.summary ?? "").trim();
+  return { full, summary, fullOrFallback: full || summary };
+}
+
+export function pickSpokenReply(extracted, wantSummary, shortLimit) {
+  const useSummary = Boolean(wantSummary) && Boolean(extracted.summary) && extracted.fullOrFallback.length > shortLimit;
+  return { useSummary, spoken: useSummary ? extracted.summary : extracted.fullOrFallback };
+}

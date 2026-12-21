@@ -1,8 +1,9 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import * as fs from "fs/promises";
-import { agents, checking, focused, panes, window, theme, exec, home, readTextFile, watchFolder, shared, setShared, nextCommand, props, closeOverlay, openOverlay } from "herdr";
-import { findPython, detach, ensureDirs, touchFile, removeFile, chunks, looksSecret, makeSleepFn, runHc } from "./platform.js";
+import { agents, checking, focused, panes, terminals, window, theme, exec, home, readTextFile, watchFolder, shared, setShared, nextCommand, props, closeOverlay, openOverlay } from "herdr";
+import { findPython, detach, ensureDirs, touchFile, removeFile, chunks, looksSecret, makeSleepFn, runHc, captureTerminal, parseLastReply, pickSpokenReply } from "./platform.js";
+import { createTurnWatcher, resolveFocusedAgent } from "./watcher.js";
 
 // Scripts and runtime state live in ~/.local/share/herdr-voice-agent:
 //   spool/<terminal>.json  replies from optional local Claude hooks ({kind: "say" | "stop", id, text})
@@ -20,10 +21,11 @@ const MAX_CHARS = 6000;
 const SHORT = 400; // characters; shorter replies are read as they are
 const AUTO_SETTLE_MS = 800; // let output flush and local hooks land before reading scrollback
 const HOOK_DEDUPE_WINDOW_MS = 3000;
+const READ_LAST_TIMEOUT_MS = 45000;
 
 export default class VoiceAgent extends View {
   init(_props, cx) {
-    this.py = "python3";
+    this.py = window()?.platform === "windows" ? "python" : "python3";
     this.jobs = [];       // { terminal, sentences, summary } waiting
     this.current = null;  // { id, terminal, sentences, index, summary } being read
     this.held = {};       // terminal -> sentences paused by global mute
@@ -40,15 +42,16 @@ export default class VoiceAgent extends View {
     this.lastReply = null;   // { terminal, text, summarized } for Read all
     this.lastReplies = {};   // terminal -> { text, raw, full } from latest hook reply
     this.pending = {};       // terminal -> reply id being summarized
-    this.agentStatuses = {}; // terminal -> last observed status for working -> done/blocked detection
-    this.agentStatusSeeded = false;
-    this.autoReading = {};   // terminal -> active auto-read token
+    this.turnWatcher = createTurnWatcher();
+    this.autoReading = {};   // terminal -> { token, extracting }
     this.lastHookAt = {};    // terminal -> ms timestamp of last local hook spool event
     this.lastAutoSpoken = {}; // terminal -> last extracted reply text to ignore status flicker
+    this.lastAutoCapture = {}; // terminal -> last raw capture to skip redundant LLM calls
     this.hasBifrost = true;
     this.ready = true;
 
     if (checking()) return;
+    this.seedAgentStatuses();
 
     cx.spawn(async (cx) => {
       this.py = await findPython();
@@ -63,7 +66,6 @@ export default class VoiceAgent extends View {
       await this.beat();
       await this.loadPacks();
       await this.scan(cx, false); // what was waiting before Herdr started stays unsaid
-      this.seedAgentStatuses();
       cx.spawn(async (cx) => {
         try {
           for (;;) {
@@ -82,6 +84,7 @@ export default class VoiceAgent extends View {
     cx.timer.every(20000, () => { this.beat(); });
     cx.timer.every(1000, (cx) => {
       this.pollAgentTransitions(cx);
+      if (this.current) cx.spawn(async (asyncCx) => this.progress(asyncCx));
       if (shared("voice-agent.select") && !this.polling) cx.spawn(async (cx) => this.pollSelection(cx));
     });
     cx.spawn(async (cx) => {
@@ -125,20 +128,15 @@ export default class VoiceAgent extends View {
     return s === "focused" || s === "all" ? s : "selected";
   }
 
-  focusedAgent() {
-    const list = agents();
-    const f = focused();
-    const has = (t) => t && list.some((a) => a.address === t);
-    if (has(f?.agent)) return f.agent;
-    if (has(f?.terminal)) return f.terminal;
-    return null;
+  focusedAgent(list = agents(), termList = terminals(), focus = focused()) {
+    return resolveFocusedAgent(list, termList, focus);
   }
 
-  isEnabled(terminal) {
+  isEnabled(terminal, fAddr = undefined) {
     if (terminal === "selection") return true;
     const sc = this.scope();
     if (sc === "all") return true;
-    if (sc === "focused") return terminal === this.focusedAgent();
+    if (sc === "focused") return terminal === (fAddr === undefined ? this.focusedAgent() : fAddr);
     return Boolean((shared("voice-agent.on") ?? {})[terminal]);
   }
 
@@ -180,37 +178,26 @@ export default class VoiceAgent extends View {
     }
   }
 
-  // ---- universal hc agent status watcher (working -> done / blocked) ----
+  // ---- universal hc agent turn-done / blocked watcher ----
 
   seedAgentStatuses() {
-    this.agentStatuses = {};
-    for (const a of agents() || []) {
-      if (a?.address) this.agentStatuses[a.address] = String(a.status || "").toLowerCase();
-    }
-    this.agentStatusSeeded = true;
+    this.turnWatcher.seed(agents(), terminals(), focused(), shared("voice-agent.on"));
   }
 
   pollAgentTransitions(cx) {
-    if (!this.agentStatusSeeded) return this.seedAgentStatuses();
-    const list = agents() || [];
-    const alive = new Set();
-    for (const a of list) {
-      const addr = a?.address;
-      if (!addr) continue;
-      alive.add(addr);
-      const prev = this.agentStatuses[addr];
-      const cur = String(a.status || "").toLowerCase();
-      this.agentStatuses[addr] = cur;
-      if (prev === "working" && (cur === "done" || cur === "blocked")) {
-        if (this.isEnabled(addr) && !this.autoReading[addr]) {
-          this.autoReadAgent(addr, cx);
-        }
-      }
+    const { triggered, removed } = this.turnWatcher.poll(
+      agents(),
+      terminals(),
+      focused(),
+      shared("voice-agent.on"),
+    );
+    for (const addr of removed) {
+      delete this.lastAutoSpoken[addr];
+      delete this.lastAutoCapture[addr];
     }
-    for (const addr of Object.keys(this.agentStatuses)) {
-      if (!alive.has(addr)) {
-        delete this.agentStatuses[addr];
-        delete this.lastAutoSpoken[addr];
+    for (const item of triggered) {
+      if (this.isEnabled(item.address)) {
+        this.autoReadAgent(item.address, cx);
       }
     }
   }
@@ -218,45 +205,43 @@ export default class VoiceAgent extends View {
   autoReadAgent(terminal, cx) {
     const token = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const startedAt = Date.now();
-    this.autoReading[terminal] = token;
+    this.autoReading[terminal] = { token, extracting: false };
     cx.spawn(async (asyncCx) => {
+      let notified = false;
       try {
         if (typeof asyncCx?.sleep === "function") {
           await asyncCx.sleep(AUTO_SETTLE_MS);
         }
-        if (this.autoReading[terminal] !== token) return;
+        if (this.autoReading[terminal]?.token !== token) return;
         if ((this.lastHookAt[terminal] || 0) >= startedAt - HOOK_DEDUPE_WINDOW_MS) return;
         if (!this.isEnabled(terminal) || this.readingLast === terminal) return;
+        if (this.turnWatcher.statusOf(terminal, agents(), terminals()) === "working") return;
 
-        const cap = await runHc(["read", terminal, "--lines", "350"], {
-          timeoutMs: 10000,
-          sleep: makeSleepFn(asyncCx),
-        }).catch(() => null);
-        if (this.autoReading[terminal] !== token) return;
-        const rawCapture = cap?.code === 0 ? (cap.stdout ?? "") : "";
-        if (!rawCapture.trim()) return;
+        this.autoReading[terminal].extracting = true;
+        notified = true;
+        asyncCx.notify();
 
-        const ext = await exec(this.py, [`${BIN}/read_last.py`, rawCapture.slice(-16000)]).catch(() => null);
-        if (this.autoReading[terminal] !== token) return;
+        const rawCapture = await captureTerminal(terminal, asyncCx);
+        if (this.autoReading[terminal]?.token !== token || !rawCapture.trim()) return;
+        if (this.lastAutoCapture[terminal] === rawCapture && this.lastAutoSpoken[terminal]) return;
+
+        const extracted = await parseLastReply(this.py, BIN, rawCapture, READ_LAST_TIMEOUT_MS);
+        if (this.autoReading[terminal]?.token !== token) return;
         if ((this.lastHookAt[terminal] || 0) >= startedAt - HOOK_DEDUPE_WINDOW_MS) return;
-        if (!this.isEnabled(terminal)) return;
-
-        let parsed = null;
-        try { parsed = JSON.parse(ext?.stdout ?? ""); } catch {}
-        const fullText = String(parsed?.full ?? "").trim();
-        const summaryText = String(parsed?.summary ?? "").trim();
-        const fullOrFallback = fullText || summaryText;
-        if (!fullOrFallback) return;
-        if (this.lastAutoSpoken[terminal] === fullOrFallback) return;
-        this.lastAutoSpoken[terminal] = fullOrFallback;
+        if (!this.isEnabled(terminal) || !extracted.fullOrFallback) return;
+        if (this.lastAutoSpoken[terminal] === extracted.fullOrFallback) return;
+        this.lastAutoSpoken[terminal] = extracted.fullOrFallback;
+        this.lastAutoCapture[terminal] = rawCapture;
 
         const wantSummary = (shared("voice-agent.mode") ?? "summary") === "summary";
-        const useSummary = wantSummary && Boolean(summaryText) && fullOrFallback.length > SHORT;
-        const spoken = useSummary ? summaryText : fullOrFallback;
-        this.lastReply = { terminal, text: fullOrFallback, summarized: useSummary };
+        const { useSummary, spoken } = pickSpokenReply(extracted, wantSummary, SHORT);
+        this.lastReply = { terminal, text: extracted.fullOrFallback, summarized: useSummary };
         this.say(terminal, spoken, asyncCx, useSummary, false);
       } finally {
-        if (this.autoReading[terminal] === token) delete this.autoReading[terminal];
+        if (this.autoReading[terminal]?.token === token) {
+          delete this.autoReading[terminal];
+          if (notified) asyncCx.notify();
+        }
       }
     });
   }
@@ -313,6 +298,7 @@ export default class VoiceAgent extends View {
   readTarget() {
     const list = agents();
     const f = focused();
+    if (f?.shown) return f.shown;
     if (f?.agent) return f.agent;
     if (f?.terminal) return f.terminal;
     if (this.lastTerminal && list.some((a) => a.address === this.lastTerminal)) return this.lastTerminal;
@@ -342,9 +328,8 @@ export default class VoiceAgent extends View {
     cx.notify();
 
     cx.spawn(async (cx) => {
-      const cap = await runHc(["read", to, "--lines", "350"], { timeoutMs: 10000, sleep: makeSleepFn(cx) }).catch(() => null);
+      const rawCapture = await captureTerminal(to, cx);
       if (this.readingLast !== to) return;
-      const rawCapture = cap?.code === 0 ? (cap.stdout ?? "") : "";
 
       if (!rawCapture.trim()) {
         const cached = this.lastReplies[to]?.text;
@@ -361,27 +346,20 @@ export default class VoiceAgent extends View {
         return;
       }
 
-      const ext = await exec(this.py, [`${BIN}/read_last.py`, rawCapture.slice(-16000)]).catch(() => null);
+      const extracted = await parseLastReply(this.py, BIN, rawCapture, READ_LAST_TIMEOUT_MS);
       if (this.readingLast !== to) return;
       this.readingLast = null;
 
-      let parsed = null;
-      try { parsed = JSON.parse(ext?.stdout ?? ""); } catch {}
-      const fullText = String(parsed?.full ?? "").trim();
-      const summaryText = String(parsed?.summary ?? "").trim();
-
-      if (!fullText && !summaryText) {
+      if (!extracted.fullOrFallback) {
         this.heard = { text: "Couldn't find an assistant reply on screen", to: null };
         cx.notify();
         cx.timer.after(6000, (cx) => { this.heard = null; cx.notify(); });
         return;
       }
 
-      const fullOrFallback = fullText || summaryText;
       const wantSummary = (shared("voice-agent.mode") ?? "summary") === "summary";
-      const useSummary = wantSummary && Boolean(summaryText) && fullOrFallback.length > SHORT;
-      const spoken = useSummary ? summaryText : fullOrFallback;
-      this.lastReply = { terminal: to, text: fullOrFallback, summarized: useSummary };
+      const { useSummary, spoken } = pickSpokenReply(extracted, wantSummary, SHORT);
+      this.lastReply = { terminal: to, text: extracted.fullOrFallback, summarized: useSummary };
       this.say(to, spoken, cx, useSummary, true);
     });
   }
@@ -449,7 +427,7 @@ export default class VoiceAgent extends View {
     if (now.done) {
       this.current = null;
       this.next(cx);
-    } else {
+    } else if (this.current.index !== now.index) {
       this.current.index = now.index;
       cx.notify();
     }
@@ -520,12 +498,11 @@ export default class VoiceAgent extends View {
   // The agent being looked at, else the one that spoke last, else the first enabled, else the first.
   target() {
     const list = agents();
-    const f = focused();
-    const has = (t) => t && list.some((a) => a.address === t);
-    if (has(f?.agent)) return f.agent;
-    if (has(f?.terminal)) return f.terminal;
-    if (has(this.lastTerminal)) return this.lastTerminal;
-    const firstOn = list.find((a) => this.isEnabled(a.address));
+    const termList = terminals();
+    const fAddr = this.focusedAgent(list, termList, focused());
+    if (fAddr) return fAddr;
+    if (this.lastTerminal && list.some((a) => a.address === this.lastTerminal)) return this.lastTerminal;
+    const firstOn = list.find((a) => this.isEnabled(a.address, fAddr));
     return firstOn?.address ?? list[0]?.address ?? null;
   }
 
@@ -653,9 +630,14 @@ export default class VoiceAgent extends View {
     const select = Boolean(shared("voice-agent.select"));
     const sc = this.scope();
     const list = agents();
-    const fAddr = this.focusedAgent();
-    const enabled = list.filter((a) => this.isEnabled(a.address));
-    const who = (terminal) => terminal === "selection" ? "Selection" : (list.find((a) => a.address === terminal)?.space_name ?? terminal);
+    const termList = terminals();
+    const fAddr = this.focusedAgent(list, termList, focused());
+    const enabled = list.filter((a) => this.isEnabled(a.address, fAddr));
+    const who = (terminal) => terminal === "selection"
+      ? "Selection"
+      : (list.find((a) => a.address === terminal)?.space_name
+        ?? termList.find((x) => x.address === terminal)?.name
+        ?? terminal);
     const waiting = Object.keys(this.held).filter((k) => this.held[k].length);
 
     const chip = (id, on, icon, label, tip, click, color, trailingIcon, maxW) => h_flex().id(id).flex_shrink_0().gap(6).items_center()
@@ -706,6 +688,7 @@ export default class VoiceAgent extends View {
 
     const cur = this.current;
     const pendingFor = Object.keys(this.pending)[0];
+    const autoFor = Object.keys(this.autoReading).find((k) => this.autoReading[k]?.extracting);
     const summaries = (shared("voice-agent.mode") ?? "summary") === "summary";
     const modelLabel = this.hasBifrost ? this.ttsModel() : "system voice";
     let status;
@@ -715,6 +698,7 @@ export default class VoiceAgent extends View {
     else if (this.readingLast) status = line(div().flex_shrink_0().text_color(t.accent).frames(spinFrames, 120), who(this.readingLast), "Reading last response\u2026");
     else if (cur) status = line(bars, `${who(cur.terminal)}${cur.summary ? " \u00b7 summary" : ""}`, cur.sentences[Math.max(0, cur.index)] ?? "");
     else if (pendingFor) status = line(div().flex_shrink_0().text_color(t.accent).frames(spinFrames, 120), who(pendingFor), "Summarizing the reply\u2026");
+    else if (autoFor) status = line(div().flex_shrink_0().text_color(t.accent).frames(spinFrames, 120), who(autoFor), "Reading reply\u2026");
     else if (this.heard) status = line(null, this.heard.to ? `You \u2192 ${who(this.heard.to)}` : null, this.heard.text);
     else {
       let idle;

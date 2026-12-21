@@ -473,3 +473,149 @@ test("Windows platform selects python, Windows system voices, and env-free previ
     true,
   );
 });
+
+test("Focused agent working -> idle and fast turn++ auto-read while done -> idle look does not", async () => {
+  const liveAgents = sampleAgents();
+  liveAgents[0].status = "working";
+  liveAgents[1].status = "done";
+  const liveTerminals = [
+    { address: "t1", state: "live", status: "working", turn: 10, reported: true, program: { agent: true } },
+    { address: "remote-1/t2", state: "live", status: "done", turn: 4, reported: true, program: { agent: true } },
+    { address: "t9", state: "live", status: null, turn: 88, reported: false, program: { agent: false, shell: true } },
+  ];
+  let replyCount = 0;
+
+  const env = resetHerdrTestEnv({
+    agents: liveAgents,
+    terminals: liveTerminals,
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    hcImpl: async (args) => {
+      if (args[0] === "read") {
+        return { code: 0, stdout: `Focused reply #${replyCount} from ${args[1]}`, stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    execImpl: async (cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("read_last.py")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            summary: `Focused summary ${replyCount}.`,
+            full: `Focused full reply ${replyCount}.`,
+          }),
+          stderr: "",
+        };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  env.sharedMap.set("voice-agent.scope", "focused");
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  // Focused agent finishes turn: Herdr transitions agents().status directly working -> idle
+  replyCount = 1;
+  liveAgents[0].status = "idle";
+  liveTerminals[0].status = "idle";
+  liveTerminals[0].turn = 11;
+  // Non-agent shell turn increment must be completely ignored
+  liveTerminals[2].turn = 89;
+  view.pollAgentTransitions(env.createCx());
+  await env.flushSpawns();
+
+  assert.equal(env.hcCalls.filter((c) => c.args[0] === "read").length, 1);
+  assert.equal(env.hcCalls[0].args[1], "t1");
+  assert.ok(view.current);
+  assert.equal(view.current.terminal, "t1");
+  assert.equal(view.current.sentences[0], "Focused full reply 1.");
+
+  // Fast sub-second turn between polls: status remains "idle" on both ticks, but turn advances 11 -> 12
+  view.current = null;
+  replyCount = 2;
+  liveTerminals[0].turn = 12;
+  view.pollAgentTransitions(env.createCx());
+  await env.flushSpawns();
+
+  assert.ok(view.current);
+  assert.equal(view.current.terminal, "t1");
+  assert.equal(view.current.sentences[0], "Focused full reply 2.");
+
+  // Looking at an already-done agent flips its status done -> idle without incrementing turn: must NOT read
+  view.current = null;
+  env.sharedMap.set("voice-agent.scope", "all");
+  liveAgents[1].status = "idle";
+  view.pollAgentTransitions(env.createCx());
+  await env.flushSpawns();
+  assert.equal(view.current, null);
+});
+
+test("Follow focused watches parked Room/Peek agent in terminals() and cancels mid-turn working flicker", async () => {
+  const liveAgents = sampleAgents();
+  const liveTerminals = [
+    { address: "t1", state: "live", status: "idle", turn: 1, reported: true, program: { agent: true } },
+    { address: "remote-1/t99", name: "lead-room", state: "live", status: "working", turn: 7, reported: true, program: { agent: true } },
+  ];
+
+  const env = resetHerdrTestEnv({
+    agents: liveAgents,
+    terminals: liveTerminals,
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: null, terminal: "remote-1/t99", shown: "remote-1/t99", agent: null },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    hcImpl: async (args) => ({ code: 0, stdout: `Room capture for ${args[1]}`, stderr: "" }),
+    execImpl: async (cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("read_last.py")) {
+        return { code: 0, stdout: JSON.stringify({ summary: "Room done.", full: "Room done." }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  env.sharedMap.set("voice-agent.scope", "focused");
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  // Mid-turn flicker: transitions to idle, then back to working before AUTO_SETTLE_MS resolves
+  const cxFlicker = env.createCx();
+  const origSpawn = cxFlicker.spawn;
+  cxFlicker.spawn = (fn) =>
+    origSpawn((asyncCx) => {
+      asyncCx.sleep = async () => {
+        liveTerminals[1].status = "working";
+      };
+      return fn(asyncCx);
+    });
+  liveTerminals[1].status = "idle";
+  liveTerminals[1].turn = 8;
+  view.pollAgentTransitions(cxFlicker);
+  await env.flushSpawns();
+  assert.equal(env.hcCalls.length, 0);
+  assert.equal(view.current, null);
+
+  // Sync watcher with resumed working state, then complete the real turn
+  view.pollAgentTransitions(env.createCx());
+  liveTerminals[1].status = "idle";
+  liveTerminals[1].turn = 9;
+  view.pollAgentTransitions(env.createCx());
+  await env.flushSpawns();
+
+  assert.equal(env.hcCalls.some((c) => c.args[0] === "read" && c.args[1] === "remote-1/t99"), true);
+  assert.ok(view.current);
+  assert.equal(view.current.terminal, "remote-1/t99");
+  assert.equal(view.current.sentences[0], "Room done.");
+});
