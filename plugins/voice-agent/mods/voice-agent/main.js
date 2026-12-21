@@ -126,10 +126,11 @@ export default class VoiceAgent extends View {
   async close() {
     await removeFile(this.py, `${DATA}/spool/.heartbeat`);
     await this.wake.shutdown();
-    const hadCurrent = Boolean(this.current);
+    const activeId = this.current?.id ?? null;
     this.current = null;
     await this.stopGate;
-    if (hadCurrent) await exec(this.py, [`${BIN}/say.py`, "--stop"]).catch(() => {});
+    if (activeId) await exec(this.py, [`${BIN}/say.py`, "--stop", activeId]).catch(() => {});
+    await exec(this.py, [`${BIN}/say.py`, "--stop"]).catch(() => {});
     if (this.mic === "starting" || this.mic === "recording") {
       const session = this.micSession;
       this.micSeq += 1;
@@ -475,7 +476,7 @@ export default class VoiceAgent extends View {
     if (this.current || !this.jobs.length) return cx.notify();
     const job = this.jobs.shift();
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    this.current = { ...job, id, index: 0 };
+    this.current = { ...job, id, index: 0, launched: false, observed: false, preLaunchJob: null, preemptedBy: null };
     cx.notify();
     const gate = this.stopGate;
     cx.spawn(async () => {
@@ -483,6 +484,10 @@ export default class VoiceAgent extends View {
       if (this.current?.id !== id) return;
       await this.loadPacks();
       if (this.current?.id !== id) return;
+      let prev = null;
+      try { prev = JSON.parse(await readTextFile(`${DATA}/state/now.json`))?.job ?? null; } catch {}
+      if (this.current?.id !== id) return;
+      this.current.preLaunchJob = prev;
       const spec = {
         job: id,
         terminal: job.terminal,
@@ -492,19 +497,35 @@ export default class VoiceAgent extends View {
         speed: Number(shared("voice-agent.speed") ?? 1),
       };
       await detach(this.py, [this.py, `${BIN}/say.py`, "--job", JSON.stringify(spec)]).catch(() => {});
+      if (this.current?.id === id) this.current.launched = true;
     });
   }
 
   async progress(cx) {
     let now;
     try { now = JSON.parse(await readTextFile(`${DATA}/state/now.json`)); } catch { return; }
-    if (!this.current || now?.job !== this.current.id) return;
+    const cur = this.current;
+    if (!cur || !now?.job) return;
+    if (now.job === cur.id) {
+      cur.observed = true;
+      if (now.done) {
+        this.current = null;
+        this.next(cx);
+      } else if (cur.index !== now.index) {
+        cur.index = now.index;
+        cx.notify();
+      }
+      return;
+    }
+    const preempted = cur.observed
+      || cur.preemptedBy === now.job
+      || (cur.launched && now.job !== cur.preLaunchJob && (String(now.job).startsWith("preview-") || now.done === false));
+    if (!preempted) return;
     if (now.done) {
       this.current = null;
       this.next(cx);
-    } else if (this.current.index !== now.index) {
-      this.current.index = now.index;
-      cx.notify();
+    } else {
+      cur.preemptedBy = now.job;
     }
   }
 

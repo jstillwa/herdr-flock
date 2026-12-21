@@ -1639,3 +1639,109 @@ test("stop() serializes say.py --stop ahead of next detach(--job) and drops supe
   await env.flushSpawns();
   assert.equal(launchedJobs.length, 0);
 });
+
+test("progress() unwedges queue on external preview preemption and preserves pre-launch job", async () => {
+  let nowJson = JSON.stringify({ job: "old-0", index: -1, pid: null, done: true });
+  const launchedJobs = [];
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    window: { platform: "macos", titlebar: "none", buttons: true, maximized: false, fullscreen: false, active: true, visible: true },
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    readTextFileImpl: async (p) => (String(p).endsWith("now.json") ? nowJson : null),
+    execImpl: async (_cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0] === "-c" && args.includes("--job")) {
+        launchedJobs.push(JSON.parse(args[args.indexOf("--job") + 1]));
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  // Launch job 1 while now.json still holds previous completed job "old-0"
+  view.say("t1", "First job.", env.createCx(), false, true);
+  await env.flushSpawns();
+  assert.equal(launchedJobs.length, 1);
+  const firstId = launchedJobs[0].job;
+  assert.equal(view.current?.id, firstId);
+  assert.equal(view.current?.preLaunchJob, "old-0");
+  assert.equal(view.current?.launched, true);
+
+  // Stale "old-0" in now.json must NOT drop job 1 prematurely
+  await view.progress(env.createCx());
+  assert.equal(view.current?.id, firstId);
+
+  // Queue job 2 behind job 1
+  view.say("t1", "Second job.", env.createCx(), false, true);
+  assert.equal(view.jobs.length, 1);
+
+  // Observe job 1 starting, then external preview preempts while still playing (done: false)
+  nowJson = JSON.stringify({ job: firstId, index: 0, pid: 1001, done: false });
+  await view.progress(env.createCx());
+  assert.equal(view.current?.observed, true);
+
+  nowJson = JSON.stringify({ job: "preview-999-1", index: 0, pid: 2002, done: false });
+  await view.progress(env.createCx());
+  assert.equal(view.current?.id, firstId, "must wait for active preview to finish before launching job 2");
+  assert.equal(view.current?.preemptedBy, "preview-999-1");
+  assert.equal(launchedJobs.length, 1);
+
+  // Once preview finishes (done: true), queue unwedges and launches job 2
+  nowJson = JSON.stringify({ job: "preview-999-1", index: -1, pid: null, done: true });
+  await view.progress(env.createCx());
+  await env.flushSpawns();
+  assert.equal(launchedJobs.length, 2);
+  assert.equal(launchedJobs[1].sentences[0], "Alpha. Second job.");
+  const secondId = launchedJobs[1].job;
+
+  // Pre-observation preemption by a preview right after launch also unwedges cleanly
+  view.say("t1", "Third job.", env.createCx(), false, true);
+  nowJson = JSON.stringify({ job: "preview-1000-2", index: -1, pid: null, done: true });
+  await view.progress(env.createCx());
+  await env.flushSpawns();
+  assert.equal(view.current?.id, launchedJobs[2].job);
+  assert.notEqual(view.current?.id, secondId);
+});
+
+test("close() cancels active current job ID before global --stop and still stops when current is null", async () => {
+  const stopCalls = [];
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    execImpl: async (_cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--stop") {
+        stopCalls.push(args.slice(1));
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  // 1. Active current job: cancels activeId first, then global --stop
+  view.current = { id: "active-close-1", terminal: "t1", sentences: ["Hello."], index: 0 };
+  await view.close();
+  assert.deepEqual(stopCalls, [["--stop", "active-close-1"], ["--stop"]]);
+  assert.equal(view.current, null);
+
+  // 2. current === null: still invokes global --stop to clean up orphaned/mid-spawn say.py
+  stopCalls.length = 0;
+  await view.close();
+  assert.deepEqual(stopCalls, [["--stop"]]);
+});

@@ -406,7 +406,7 @@ def test_say_piper_and_gemini_exceptions_fall_back_and_clear_now_json(
         fallback_jobs: list[dict] = []
 
         class _FakeProc:
-            def wait(self) -> int:
+            def wait(self, timeout=None) -> int:
                 return 0
 
             def poll(self) -> int:
@@ -1648,7 +1648,7 @@ def test_say_claims_now_json_before_synthesis_and_honors_pre_cancel(
         return b"RIFF" + b"\x00" * 64, "wav"
 
     class _FakeProc:
-        def wait(self) -> int:
+        def wait(self, timeout=None) -> int:
             return 0
 
         def poll(self) -> int:
@@ -1826,3 +1826,289 @@ def test_say_stop_waits_for_all_jobs_cleans_player_and_preview_preempts(tmp_path
 
     say._terminate_player(_StubbornPlayer())
     assert calls == ["terminate", "wait:0.5", "kill", "wait:0.5"]
+
+
+def _make_stubborn_system_player(stub_dir: Path, log_path: Path, sleep_secs: float) -> dict[str, str]:
+    import os
+    import stat
+
+    stub_dir.mkdir(parents=True, exist_ok=True)
+    script = (
+        f"#!{sys.executable}\n"
+        "import fcntl, json, os, signal, sys, time\n"
+        "if sys.argv[1:] == ['-C']:\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "log_path = os.environ['STUB_AUDIO_LOG']\n"
+        "dur = float(os.environ.get('STUB_AUDIO_SLEEP', '5.0'))\n"
+        "label = sys.argv[-1]\n"
+        "pid_file = os.environ.get('STUB_AUDIO_PID_FILE')\n"
+        "if pid_file:\n"
+        "    with open(pid_file, 'a', encoding='utf-8') as pf:\n"
+        "        pf.write(f'{label}:{os.getpid()}\\n')\n"
+        "with open(log_path, 'a+', encoding='utf-8') as f:\n"
+        "    fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
+        "    f.write(json.dumps({'id': label, 'pid': os.getpid(), 'start': time.monotonic()}) + '\\n')\n"
+        "    f.flush()\n"
+        "    fcntl.flock(f.fileno(), fcntl.LOCK_UN)\n"
+        "time.sleep(dur)\n"
+    )
+    for name in ("say",) if sys.platform == "darwin" else ("spd-say",):
+        p = stub_dir / name
+        p.write_text(script, encoding="utf-8")
+        os.chmod(p, stat.S_IRWXU)
+    return {
+        **os.environ,
+        "PATH": f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "STUB_AUDIO_LOG": str(log_path),
+        "STUB_AUDIO_SLEEP": str(sleep_secs),
+    }
+
+
+def test_say_stubborn_player_no_orphan_no_overlap_and_sigkill_cleanup(tmp_path: Path) -> None:
+    import os
+    import signal
+    import subprocess
+    import time
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX SIGTERM/SIGKILL stubborn player test")
+
+    vh = tmp_path / "vh"
+    state_dir = vh / "state"
+    log_path = tmp_path / "stubborn.jsonl"
+    pid_log = tmp_path / "stubborn-pids.txt"
+    env = _make_stubborn_system_player(tmp_path / "stubs", log_path, 10.0)
+    env["HERDR_VOICE_HOME"] = str(vh)
+    env["STUB_AUDIO_PID_FILE"] = str(pid_log)
+    say_script = str(BIN_DIR / "say.py")
+
+    def _wait_until(pred, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if pred():
+                return
+            time.sleep(0.02)
+        raise AssertionError("timed out waiting for condition")
+
+    # 1. Cooperative stop against SIGTERM-ignoring player exits cleanly (not SIGKILL) with no orphan
+    j1 = json.dumps({"job": "stubborn-1", "sentences": ["stubborn-1"], "voice": "system:Samantha", "speed": 1.0})
+    p1 = subprocess.Popen([sys.executable, say_script, "--job", j1], env=env)
+    _wait_until(lambda: (state_dir / "job-stubborn-1.player.pid").is_file() and pid_log.is_file())
+    child1 = int(pid_log.read_text(encoding="utf-8").splitlines()[0].split(":")[1])
+    now1 = json.loads((state_dir / "now.json").read_text(encoding="utf-8"))
+    assert now1["pid"] == p1.pid and now1["player_pid"] == child1 and now1["done"] is False
+
+    t0 = time.monotonic()
+    res_stop = subprocess.run([sys.executable, say_script, "--stop"], env=env, check=False, timeout=10.0)
+    assert res_stop.returncode == 0
+    rc1 = p1.wait(timeout=2.0)
+    assert rc1 == 0, f"expected clean exit after _wait_player escalation, got {rc1}"
+    assert time.monotonic() - t0 < 1.8
+    with pytest.raises(ProcessLookupError):
+        os.kill(child1, 0)
+    assert not (state_dir / "job-stubborn-1.player.pid").exists()
+    assert json.loads((state_dir / "now.json").read_text(encoding="utf-8"))["done"] is True
+
+    # Follow-up job runs cleanly with zero live stubborn child
+    j2 = json.dumps({"job": "next-2", "sentences": ["next-2"], "voice": "system:Samantha", "speed": 1.0})
+    res_j2 = subprocess.run(
+        [sys.executable, say_script, "--job", j2],
+        env={**env, "STUB_AUDIO_SLEEP": "0.1"},
+        check=False,
+        timeout=10.0,
+    )
+    assert res_j2.returncode == 0
+
+    # 2. Direct SIGKILL on say.py leaves orphan player + stuck now.json; stop() reaps both
+    j3 = json.dumps({"job": "hardkill-3", "sentences": ["hardkill-3"], "voice": "system:Samantha", "speed": 1.0})
+    p3 = subprocess.Popen([sys.executable, say_script, "--job", j3], env=env)
+    _wait_until(
+        lambda: (
+            (state_dir / "job-hardkill-3.player.pid").is_file()
+            and pid_log.is_file()
+            and "hardkill-3:" in pid_log.read_text(encoding="utf-8")
+        )
+    )
+    child3 = int(
+        next(ln for ln in pid_log.read_text(encoding="utf-8").splitlines() if ln.startswith("hardkill-3:")).split(":")[
+            1
+        ]
+    )
+    os.kill(p3.pid, signal.SIGKILL)
+    assert p3.wait(timeout=2.0) == -signal.SIGKILL
+    assert json.loads((state_dir / "now.json").read_text(encoding="utf-8"))["done"] is False
+    os.kill(child3, 0)  # orphaned before stop()
+
+    res_cleanup = subprocess.run([sys.executable, say_script, "--stop"], env=env, check=False, timeout=10.0)
+    assert res_cleanup.returncode == 0
+    with pytest.raises(ProcessLookupError):
+        os.kill(child3, 0)
+    assert not (state_dir / "job-hardkill-3.pid").exists()
+    assert not (state_dir / "job-hardkill-3.player.pid").exists()
+    now_after = json.loads((state_dir / "now.json").read_text(encoding="utf-8"))
+    assert now_after["done"] is True and now_after["pid"] is None and now_after["player_pid"] is None
+
+
+def test_say_preview_sanitize_empty_stop_signal_safe_zombie_and_windows_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import time
+
+    say = _load_mod("say")
+
+    # 1. on_term() must NOT invoke stop_system_speech() inside signal handler
+    say.stopping.clear()
+    term_calls: list[str] = []
+
+    class _TermPlayer:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            term_calls.append("terminate")
+
+    say.player = _TermPlayer()
+    monkeypatch.setattr(
+        say, "stop_system_speech", lambda: (_ for _ in ()).throw(AssertionError("unsafe call in on_term"))
+    )
+    try:
+        say.on_term()
+        assert say.stopping.is_set() is True
+        assert term_calls == ["terminate"]
+    finally:
+        say.player = None
+        say.stopping.clear()
+
+    # 2. Windows process-tree kill calls taskkill /PID <pid> /T /F
+    monkeypatch.setattr(say.shutil, "which", lambda cmd: "C:\\Windows\\taskkill.exe" if cmd == "taskkill" else None)
+    tk_calls: list[list[str]] = []
+
+    def _fake_tk(cmd, **_kw):
+        tk_calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(say.subprocess, "run", _fake_tk)
+    say._kill_pid_tree_windows(4321)
+    assert tk_calls == [["taskkill", "/PID", "4321", "/T", "/F"]]
+
+    # 3. _pid_alive() returns False on PermissionError and stop() drops stale PID file fast
+    state_dir = tmp_path / "perm-state"
+    state_dir.mkdir()
+    monkeypatch.setattr(say, "STATE", str(state_dir))
+    monkeypatch.setattr(say, "NOW", str(state_dir / "now.json"))
+    monkeypatch.setattr(say, "stop_system_speech", lambda: None)
+    monkeypatch.undo()  # reset only targeted patches via fresh module reload below if needed
+    say = _load_mod("say")
+    monkeypatch.setattr(say, "STATE", str(state_dir))
+    monkeypatch.setattr(say, "NOW", str(state_dir / "now.json"))
+    monkeypatch.setattr(say, "stop_system_speech", lambda: None)
+
+    perm_pid_path = state_dir / "job-perm-job.pid"
+    perm_pid_path.write_text("555555", encoding="utf-8")
+    monkeypatch.setattr(say.os, "kill", lambda _pid, _sig: (_ for _ in ()).throw(PermissionError("denied")))
+    assert say._pid_alive(555555) is False
+    t0 = time.monotonic()
+    say.stop("perm-job")
+    assert time.monotonic() - t0 < 0.5
+    assert not perm_pid_path.exists()
+
+    # Path-traversal / slash job_id is hashed deterministically inside STATE
+    bad_path = Path(say.pid_file("bad/id"))
+    assert bad_path.parent == state_dir and bad_path.name.startswith("job-h-")
+    trav_path = Path(say.pid_file("../etc/passwd"))
+    assert trav_path.parent == state_dir and trav_path.name.startswith("job-h-")
+
+    if sys.platform == "win32":
+        return
+
+    # 4. Unreaped POSIX zombie PID returns False immediately without 2s spin
+    say = _load_mod("say")
+    monkeypatch.setattr(say, "STATE", str(state_dir))
+    monkeypatch.setattr(say, "NOW", str(state_dir / "now.json"))
+    monkeypatch.setattr(say, "stop_system_speech", lambda: None)
+    zombie = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if say._is_zombie_pid(zombie.pid):
+                break
+            time.sleep(0.02)
+        assert say._pid_alive(zombie.pid) is False
+        z_path = state_dir / "job-zombie.pid"
+        z_path.write_text(str(zombie.pid), encoding="utf-8")
+        t1 = time.monotonic()
+        say.stop("zombie")
+        assert time.monotonic() - t1 < 0.5
+        assert not z_path.exists()
+    finally:
+        zombie.wait(timeout=2.0)
+
+    # 5. Live CLI checks: --stop preview does not brick --preview; bad/id succeeds; --stop "" is a no-op
+    vh = tmp_path / "vh"
+    log_path = tmp_path / "cli.jsonl"
+    env = _make_stub_system_player(tmp_path / "stubs", log_path, 0.08)
+    env["HERDR_VOICE_HOME"] = str(vh)
+    say_script = str(BIN_DIR / "say.py")
+
+    assert (
+        subprocess.run(
+            [sys.executable, say_script, "--preview", "system:Samantha", "prev-before"],
+            env=env,
+            check=False,
+            timeout=10.0,
+        ).returncode
+        == 0
+    )
+    assert (
+        subprocess.run([sys.executable, say_script, "--stop", "preview"], env=env, check=False, timeout=10.0).returncode
+        == 0
+    )
+    assert (
+        subprocess.run(
+            [sys.executable, say_script, "--preview", "system:Samantha", "prev-after"],
+            env=env,
+            check=False,
+            timeout=10.0,
+        ).returncode
+        == 0
+    )
+    now_prev = json.loads((vh / "state" / "now.json").read_text(encoding="utf-8"))
+    assert str(now_prev["job"]).startswith("preview-") and now_prev["job"] != "preview"
+
+    bad_job = json.dumps({"job": "bad/id", "sentences": ["bad-id"], "voice": "system:Samantha", "speed": 1.0})
+    assert (
+        subprocess.run([sys.executable, say_script, "--job", bad_job], env=env, check=False, timeout=10.0).returncode
+        == 0
+    )
+
+    played = [json.loads(ln)["id"] for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert played == ["prev-before", "prev-after", "bad-id"]
+
+    # --stop "" must NOT kill an active job
+    long_env = {**env, "STUB_AUDIO_SLEEP": "5.0"}
+    p_live = subprocess.Popen(
+        [
+            sys.executable,
+            say_script,
+            "--job",
+            json.dumps({"job": "keep-alive", "sentences": ["keep-alive"], "voice": "system:Samantha", "speed": 1.0}),
+        ],
+        env=long_env,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not (vh / "state" / "job-keep-alive.pid").is_file():
+            time.sleep(0.02)
+        assert (
+            subprocess.run(
+                [sys.executable, say_script, "--stop", ""], env=long_env, check=False, timeout=10.0
+            ).returncode
+            == 0
+        )
+        time.sleep(0.2)
+        assert p_live.poll() is None, "--stop '' must be a no-op and must not kill active jobs"
+    finally:
+        subprocess.run([sys.executable, say_script, "--stop", "keep-alive"], env=long_env, check=False, timeout=10.0)
+        p_live.wait(timeout=2.0)
