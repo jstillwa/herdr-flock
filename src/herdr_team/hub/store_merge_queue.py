@@ -55,6 +55,7 @@ class MergeQueueRepo:
             "project": str(d.get("project") or ""),
             "branch": str(d["branch"]),
             "base_branch": str(d.get("base_branch") or "main"),
+            "require_checked_out_base": bool(d.get("require_checked_out_base", 0)),
             "worktree": str(d.get("worktree") or ""),
             "verify_cmd": str(d.get("verify_cmd") or ""),
             "allow_unverified": bool(d.get("allow_unverified", 0)),
@@ -86,6 +87,7 @@ class MergeQueueRepo:
         repo: str,
         branch: str,
         base_branch: str = "main",
+        require_checked_out_base: bool = False,
         worktree: str = "",
         machine: str = "",
         run_id: str = "",
@@ -150,10 +152,10 @@ class MergeQueueRepo:
                 """
                 INSERT INTO merge_queue (
                     id, repo, repo_key, machine, run_id, bead_id, agent, terminal,
-                    lead_addr, project, branch, base_branch, worktree, verify_cmd,
+                    lead_addr, project, branch, base_branch, require_checked_out_base, worktree, verify_cmd,
                     allow_unverified, close_on_merge, yes, status, phase, attempt, max_attempts,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?)
                 """,
                 (
                     item_id,
@@ -168,6 +170,7 @@ class MergeQueueRepo:
                     clean_project,
                     clean_branch,
                     clean_base,
+                    1 if require_checked_out_base else 0,
                     clean_wt,
                     clean_verify,
                     1 if allow_unverified else 0,

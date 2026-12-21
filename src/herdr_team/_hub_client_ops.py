@@ -47,6 +47,7 @@ class MergeQueueClient:
         repo: str = "",
         branch: str = "",
         base_branch: str = "",
+        require_checked_out_base: bool = False,
         worktree: str = "",
         machine: str = "",
         run_id: str = "",
@@ -67,6 +68,8 @@ class MergeQueueClient:
             "yes": bool(yes),
             "auto_process": bool(auto_process),
         }
+        if require_checked_out_base:
+            body["require_checked_out_base"] = True
         for key, val in (
             ("target_id", target_id),
             ("repo", repo),

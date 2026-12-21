@@ -8,7 +8,13 @@ import os
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from herdr_team._worktree_probe import WorktreeError, _is_local, _run_cmd, _run_python_script
+from herdr_team._worktree_probe import (
+    GIT_STATUS_PORCELAIN_ALL,
+    WorktreeError,
+    _is_local,
+    _run_cmd,
+    _run_python_script,
+)
 from herdr_team.config import TeamConfig
 from herdr_team.core.atomic_io import atomic_write_text, write_temp_file
 from herdr_team.herdr import HcRunner
@@ -260,6 +266,8 @@ def restore_repo_files(
     runner: HcRunner | None = None,
 ) -> None:
     """Best-effort rollback of written/staged repo-knowledge files on commit error."""
+    if not previous_contents:
+        return
     kw: dict[str, Any] = {"machine": machine, "cwd": repo, "runner": runner}
     try:
         _run_cmd(["git", "reset", "-q", "HEAD", "--", *previous_contents.keys()], **kw)
@@ -352,7 +360,7 @@ def inspect_repo_knowledge_readiness(
             "expected_branch": expected_branch,
         }
 
-    st_proc = _run_cmd(["git", "status", "--porcelain", "--ignore-submodules=none"], **kw)
+    st_proc = _run_cmd(list(GIT_STATUS_PORCELAIN_ALL), **kw)
     if int(getattr(st_proc, "returncode", 1)) != 0:
         err = (getattr(st_proc, "stderr", "") or getattr(st_proc, "stdout", "") or "git status failed").strip()
         return {
@@ -397,8 +405,8 @@ def commit_allowed_files(
             raise WorktreeError(f"Refusing commit outside .agent/project/ and PROJECT_AGENTS.md: {rel}")
 
     kw: dict[str, Any] = {"machine": machine, "cwd": repo, "runner": runner}
-    write_repo_files(repo, files_to_write, machine=machine, runner=runner)
     try:
+        write_repo_files(repo, files_to_write, machine=machine, runner=runner)
         add_proc = _run_cmd(["git", "add", "--", *rel_paths], **kw)
         if int(getattr(add_proc, "returncode", 1)) != 0:
             err = (getattr(add_proc, "stderr", "") or getattr(add_proc, "stdout", "") or "git add failed").strip()

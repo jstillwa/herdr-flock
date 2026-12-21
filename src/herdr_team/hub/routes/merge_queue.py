@@ -100,9 +100,12 @@ def build_router(ctx: HubContext) -> APIRouter:
 
         repo = str(body.get("repo") or (run or {}).get("repo") or "").strip()
         branch = str(body.get("branch") or (run or {}).get("branch") or "").strip()
-        base_branch = (
-            str(body.get("base_branch") or body.get("into") or (run or {}).get("base_branch") or "main").strip()
-            or "main"
+        base_branch = str(
+            body.get("base_branch") or body.get("into") or (run or {}).get("base_branch") or "main"
+        ).strip()
+        base_branch = base_branch or "main"
+        require_checked_out_base = _parse_bool(
+            body.get("require_checked_out_base"), "require_checked_out_base", default=False
         )
         worktree = str(body.get("worktree") if "worktree" in body else ((run or {}).get("worktree") or "")).strip()
         machine = str(body.get("machine") if "machine" in body else ((run or {}).get("machine") or "")).strip()
@@ -117,23 +120,21 @@ def build_router(ctx: HubContext) -> APIRouter:
         close_on_merge = _parse_bool(body.get("close_on_merge"), "close_on_merge", default=False)
         yes = _parse_bool(body.get("yes"), "yes", default=False)
         auto_process = _parse_bool(body.get("auto_process"), "auto_process", default=True)
-
         if not repo:
             raise _BadRequest("repo_required")
         if not branch:
             raise _BadRequest("branch_required")
-
         if ctx.strict_identity:
             if machine:
                 validate_run_identity(machine, terminal, lead_addr)
             else:
                 validate_question_identity(terminal, lead_addr)
-
         code, payload = await asyncio.to_thread(
             ctx.store.enqueue_merge_queue_item,
             repo=repo,
             branch=branch,
             base_branch=base_branch,
+            require_checked_out_base=require_checked_out_base,
             worktree=worktree,
             machine=machine,
             run_id=eff_run_id,

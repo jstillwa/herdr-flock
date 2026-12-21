@@ -419,9 +419,11 @@ def _cmd_merge(args: argparse.Namespace, ctx: CliContext) -> int:
                 payload={"error": "invalid_flags"},
             )
         with open_hub_client(ctx.cfg, ctx.hub_client) as eff_hub:
+            clean_into = (args.into or "").strip()
             item = eff_hub.enqueue_merge_queue(
                 target_id=args.target_id,
-                base_branch=args.into or "",
+                base_branch=clean_into,
+                require_checked_out_base=bool(clean_into),
                 verify_cmd=getattr(args, "verify_cmd", None) or "",
                 allow_unverified=bool(getattr(args, "allow_unverified", False)),
                 close_on_merge=bool(args.close),

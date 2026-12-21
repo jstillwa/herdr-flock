@@ -14,12 +14,14 @@ from typing import Any
 from herdr_team._merge_queue_bounce import bounce_merge_queue_item, finalize_merged_bead
 from herdr_team._worktree_merge import validate_merge_branch
 from herdr_team._worktree_probe import (
+    GIT_STATUS_PORCELAIN_ALL,
     WorktreeError,
     _is_local,
     _run_cmd,
     is_missing_worktree_message,
     normalize_worktree_path,
     parse_worktree_list_porcelain,
+    qualify_local_branch_ref,
 )
 from herdr_team._worktree_removal import _parse_porcelain_path, inspect_branch_status
 from herdr_team.herdr import HcRunner, HerdrError, adapt_hc_runner_for_raw_exec, run_target_shell_command
@@ -103,7 +105,7 @@ def _create_temp_integration_worktree(
             raise WorktreeError("Failed to create integration temp directory: empty path")
 
     add_proc = _run_cmd(
-        ["git", "worktree", "add", "--detach", integ_dir, f"refs/heads/{branch}"],
+        ["git", "worktree", "add", "--detach", integ_dir, qualify_local_branch_ref(branch)],
         machine=machine,
         cwd=repo,
         runner=runner,
@@ -175,7 +177,7 @@ def _is_branch_checked_out_anywhere(
     wt_list = _run_cmd(["git", "worktree", "list", "--porcelain"], machine=machine, cwd=repo, runner=runner)
     if int(getattr(wt_list, "returncode", 1)) != 0:
         return True
-    target_ref = f"refs/heads/{branch}"
+    target_ref = qualify_local_branch_ref(branch)
     for stanza in parse_worktree_list_porcelain(getattr(wt_list, "stdout", "") or ""):
         if stanza.get("branch") == target_ref:
             return True
@@ -196,7 +198,7 @@ def _sync_worker_branch_and_worktree(
     if worktree:
         try:
             st_proc = _run_cmd(
-                ["git", "status", "--porcelain", "--ignore-submodules=none"],
+                list(GIT_STATUS_PORCELAIN_ALL),
                 machine=machine,
                 cwd=worktree,
                 runner=runner,
@@ -221,7 +223,8 @@ def _sync_worker_branch_and_worktree(
                 and (getattr(wt_head_proc, "stdout", "") or "").strip() == branch
             )
             wt_at_merged_tip = (
-                int(getattr(wt_sha_proc, "returncode", 1)) == 0
+                bool(pre_merge_branch_sha)
+                and int(getattr(wt_sha_proc, "returncode", 1)) == 0
                 and (getattr(wt_sha_proc, "stdout", "") or "").strip() == pre_merge_branch_sha
             )
             if wt_clean and wt_on_branch and wt_at_merged_tip:
@@ -235,16 +238,117 @@ def _sync_worker_branch_and_worktree(
         except WorktreeError:
             pass
 
+    if not pre_merge_branch_sha:
+        return True
+
     if not _is_branch_checked_out_anywhere(repo, branch, machine=machine, runner=runner):
+        branch_ref = qualify_local_branch_ref(branch)
         bf_proc = _run_cmd(
-            ["git", "branch", "-f", branch, rebased_sha],
+            ["git", "update-ref", branch_ref, rebased_sha, pre_merge_branch_sha],
             machine=machine,
             cwd=repo,
             runner=runner,
         )
-        return int(getattr(bf_proc, "returncode", 1)) != 0 if worktree else False
+        return int(getattr(bf_proc, "returncode", 1)) != 0
 
     return True
+
+
+def _fast_forward_base_branch(
+    *,
+    repo: str,
+    base_branch: str,
+    base_sha: str,
+    rebased_sha: str,
+    require_checked_out_base: bool,
+    hc_on: str | None,
+    eff_runner: HcRunner | None,
+    bounce_fn: Callable[..., dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Revalidate target base branch and checkout cleanliness before fast-forwarding."""
+    base_ref = qualify_local_branch_ref(base_branch)
+    cur_base_proc = _run_cmd(["git", "rev-parse", base_ref], machine=hc_on, cwd=repo, runner=eff_runner)
+    cur_base_sha = (getattr(cur_base_proc, "stdout", "") or "").strip()
+    if int(getattr(cur_base_proc, "returncode", 1)) != 0 or cur_base_sha != base_sha:
+        return bounce_fn(
+            "merging",
+            "base_branch_moved",
+            f"Base branch '{base_branch}' moved from {base_sha[:12]} to {cur_base_sha[:12]} during verification.",
+        )
+
+    cur_head_proc = _run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], machine=hc_on, cwd=repo, runner=eff_runner)
+    if int(getattr(cur_head_proc, "returncode", 1)) != 0:
+        err = (
+            getattr(cur_head_proc, "stderr", "") or getattr(cur_head_proc, "stdout", "") or "git rev-parse failed"
+        ).strip()
+        return bounce_fn("merging", "repo_inspect_failed", err)
+    cur_into_branch = (getattr(cur_head_proc, "stdout", "") or "").strip() or "HEAD"
+
+    if require_checked_out_base and cur_into_branch != base_branch:
+        return bounce_fn(
+            "merging",
+            "branch_mismatch",
+            f"Repository '{repo}' is on '{cur_into_branch}', expected '{base_branch}' (--into requires checked-out target branch).",
+        )
+
+    if cur_into_branch == base_branch:
+        st_proc = _run_cmd(list(GIT_STATUS_PORCELAIN_ALL), machine=hc_on, cwd=repo, runner=eff_runner)
+        if int(getattr(st_proc, "returncode", 1)) != 0:
+            err = (getattr(st_proc, "stderr", "") or getattr(st_proc, "stdout", "") or "git status failed").strip()
+            return bounce_fn("merging", "repo_inspect_failed", err)
+        dirty_repo_files = [
+            p for line in (getattr(st_proc, "stdout", "") or "").splitlines() if (p := _parse_porcelain_path(line))
+        ]
+        if dirty_repo_files:
+            return bounce_fn(
+                "merging",
+                "dirty_repo",
+                f"Repository '{repo}' has {len(dirty_repo_files)} uncommitted change(s) on '{base_branch}'.",
+            )
+        cur_head_sha_proc = _run_cmd(["git", "rev-parse", "HEAD"], machine=hc_on, cwd=repo, runner=eff_runner)
+        cur_head_sha = (getattr(cur_head_sha_proc, "stdout", "") or "").strip()
+        if int(getattr(cur_head_sha_proc, "returncode", 1)) != 0 or cur_head_sha != base_sha:
+            return bounce_fn(
+                "merging",
+                "checkout_changed",
+                f"Checkout HEAD on '{base_branch}' moved from {base_sha[:12]} to {cur_head_sha[:12]} during verification.",
+            )
+        ff_proc = _run_cmd(["git", "merge", "--ff-only", rebased_sha], machine=hc_on, cwd=repo, runner=eff_runner)
+    else:
+        if _is_branch_checked_out_anywhere(repo, base_branch, machine=hc_on, runner=eff_runner):
+            return bounce_fn(
+                "merging",
+                "base_branch_checked_out_elsewhere",
+                f"Base branch '{base_branch}' is checked out in another worktree; refusing non-checkout update.",
+            )
+        ff_proc = _run_cmd(
+            ["git", "update-ref", base_ref, rebased_sha, base_sha],
+            machine=hc_on,
+            cwd=repo,
+            runner=eff_runner,
+        )
+
+    if int(getattr(ff_proc, "returncode", 1)) != 0:
+        ff_err = _tail_excerpt(
+            str(getattr(ff_proc, "stdout", "") or ""),
+            str(getattr(ff_proc, "stderr", "") or ""),
+        )
+        return bounce_fn(
+            "merging",
+            "fast_forward_failed",
+            f"Fast-forward of '{base_branch}' to {rebased_sha[:12]} failed.",
+            output_excerpt=ff_err,
+        )
+
+    verify_base_proc = _run_cmd(["git", "rev-parse", base_ref], machine=hc_on, cwd=repo, runner=eff_runner)
+    verify_base_sha = (getattr(verify_base_proc, "stdout", "") or "").strip()
+    if int(getattr(verify_base_proc, "returncode", 1)) != 0 or verify_base_sha != rebased_sha:
+        return bounce_fn(
+            "merging",
+            "fast_forward_failed",
+            f"Fast-forward verification failed: '{base_ref}' is {verify_base_sha[:12] or 'unknown'}, expected {rebased_sha[:12]}.",
+        )
+    return None
 
 
 def _fail_safe_bounce_item(
@@ -410,15 +514,25 @@ def process_merge_queue_item(
                 getattr(head_proc, "stderr", "") or getattr(head_proc, "stdout", "") or "git rev-parse failed"
             ).strip()
             return _bounce("rebasing", "repo_inspect_failed", err)
+        require_checked_out_base = bool(item.get("require_checked_out_base"))
         into_branch = (getattr(head_proc, "stdout", "") or "").strip() or "HEAD"
+        if require_checked_out_base and into_branch != base_branch:
+            return _bounce(
+                "rebasing",
+                "branch_mismatch",
+                f"Repository '{repo}' is on '{into_branch}', expected '{base_branch}' (--into requires checked-out target branch).",
+            )
 
         if into_branch == base_branch:
             st_proc = _run_cmd(
-                ["git", "status", "--porcelain", "--ignore-submodules=none"],
+                list(GIT_STATUS_PORCELAIN_ALL),
                 machine=hc_on,
                 cwd=repo,
                 runner=eff_runner,
             )
+            if int(getattr(st_proc, "returncode", 1)) != 0:
+                err = (getattr(st_proc, "stderr", "") or getattr(st_proc, "stdout", "") or "git status failed").strip()
+                return _bounce("rebasing", "repo_inspect_failed", err)
             dirty_repo_files = [
                 p for line in (getattr(st_proc, "stdout", "") or "").splitlines() if (p := _parse_porcelain_path(line))
             ]
@@ -448,18 +562,16 @@ def process_merge_queue_item(
                 if not is_missing_worktree_message(str(exc)):
                     return _bounce("rebasing", "worktree_inspect_failed", str(exc))
 
-        base_rev_proc = _run_cmd(
-            ["git", "rev-parse", f"refs/heads/{base_branch}"], machine=hc_on, cwd=repo, runner=eff_runner
-        )
+        base_ref = qualify_local_branch_ref(base_branch)
+        branch_ref = qualify_local_branch_ref(branch)
+        base_rev_proc = _run_cmd(["git", "rev-parse", base_ref], machine=hc_on, cwd=repo, runner=eff_runner)
         if int(getattr(base_rev_proc, "returncode", 1)) != 0:
-            return _bounce("rebasing", "base_branch_not_found", f"Could not resolve refs/heads/{base_branch}.")
+            return _bounce("rebasing", "base_branch_not_found", f"Could not resolve {base_ref}.")
         base_sha = (getattr(base_rev_proc, "stdout", "") or "").strip()
 
-        branch_rev_proc = _run_cmd(
-            ["git", "rev-parse", f"refs/heads/{branch}"], machine=hc_on, cwd=repo, runner=eff_runner
-        )
+        branch_rev_proc = _run_cmd(["git", "rev-parse", branch_ref], machine=hc_on, cwd=repo, runner=eff_runner)
         if int(getattr(branch_rev_proc, "returncode", 1)) != 0:
-            return _bounce("rebasing", "branch_not_found", f"Could not resolve refs/heads/{branch}.")
+            return _bounce("rebasing", "branch_not_found", f"Could not resolve {branch_ref}.")
         pre_merge_branch_sha = (getattr(branch_rev_proc, "stdout", "") or "").strip()
 
         integ_dir = ""
@@ -470,7 +582,7 @@ def process_merge_queue_item(
 
             # Phase 1: Rebase onto base_branch
             reb_proc = _run_cmd(
-                ["git", "rebase", f"refs/heads/{base_branch}"],
+                ["git", "rebase", base_ref],
                 machine=hc_on,
                 cwd=integ_dir,
                 runner=eff_runner,
@@ -560,39 +672,18 @@ def process_merge_queue_item(
                 phase="merging",
                 rebased_commit=rebased_sha,
             )
-            cur_base_proc = _run_cmd(
-                ["git", "rev-parse", f"refs/heads/{base_branch}"], machine=hc_on, cwd=repo, runner=eff_runner
+            ff_bounce = _fast_forward_base_branch(
+                repo=repo,
+                base_branch=base_branch,
+                base_sha=base_sha,
+                rebased_sha=rebased_sha,
+                require_checked_out_base=require_checked_out_base,
+                hc_on=hc_on,
+                eff_runner=eff_runner,
+                bounce_fn=_bounce,
             )
-            cur_base_sha = (getattr(cur_base_proc, "stdout", "") or "").strip()
-            if cur_base_sha != base_sha:
-                return _bounce(
-                    "merging",
-                    "base_branch_moved",
-                    f"Base branch '{base_branch}' moved from {base_sha[:12]} to {cur_base_sha[:12]} during verification.",
-                )
-
-            if into_branch == base_branch:
-                ff_proc = _run_cmd(
-                    ["git", "merge", "--ff-only", rebased_sha], machine=hc_on, cwd=repo, runner=eff_runner
-                )
-            else:
-                ff_proc = _run_cmd(
-                    ["git", "fetch", ".", f"{rebased_sha}:refs/heads/{base_branch}"],
-                    machine=hc_on,
-                    cwd=repo,
-                    runner=eff_runner,
-                )
-            if int(getattr(ff_proc, "returncode", 1)) != 0:
-                ff_err = _tail_excerpt(
-                    str(getattr(ff_proc, "stdout", "") or ""),
-                    str(getattr(ff_proc, "stderr", "") or ""),
-                )
-                return _bounce(
-                    "merging",
-                    "fast_forward_failed",
-                    f"Fast-forward of '{base_branch}' to {rebased_sha[:12]} failed.",
-                    output_excerpt=ff_err,
-                )
+            if ff_bounce is not None:
+                return ff_bounce
 
             worktree_not_synced = _sync_worker_branch_and_worktree(
                 repo,

@@ -11,6 +11,7 @@ from typing import Any
 
 from herdr_team._repo_knowledge_git import commit_allowed_files
 from herdr_team._repo_knowledge_md import update_project_agents_index
+from herdr_team._worktree_probe import GIT_STATUS_PORCELAIN_ALL
 from herdr_team.agents import validate_agent_slug
 from herdr_team.core.errors import _BadRequest
 from herdr_team.core.time import _utc_iso
@@ -90,7 +91,7 @@ def promote_project_knowledge(
     if inside.returncode != 0 or inside.stdout.strip().lower() != "true":
         return {"status": "held", "reason": "not_a_git_repo", "target_path": rel_path, "repo": str(repo_dir)}
 
-    status_proc = _run_git(repo_dir, ["status", "--porcelain"])
+    status_proc = _run_git(repo_dir, list(GIT_STATUS_PORCELAIN_ALL[1:]))
     if status_proc.returncode != 0 or status_proc.stdout.strip():
         return {"status": "held", "reason": "dirty_working_tree", "target_path": rel_path, "repo": str(repo_dir)}
 
@@ -203,14 +204,9 @@ def _apply_doc_rewrite(entry: Mapping[str, Any], *, integration_branch: str = ""
     if inside.returncode == 0 and inside.stdout.strip().lower() == "true":
         branch_proc = _run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"])
         branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
-        status_proc = _run_git(repo_dir, ["status", "--porcelain"])
-        dirty_lines = (
-            [ln for ln in status_proc.stdout.splitlines() if ln.strip()] if status_proc.returncode == 0 else []
-        )
-        only_this_or_clean = not dirty_lines or (
-            len(dirty_lines) == 1 and rel_path in dirty_lines[0].replace("\\", "/")
-        )
-        if only_this_or_clean and _is_integration_branch(branch, integration_branch):
+        status_proc = _run_git(repo_dir, list(GIT_STATUS_PORCELAIN_ALL[1:]))
+        is_clean = status_proc.returncode == 0 and not status_proc.stdout.strip()
+        if is_clean and _is_integration_branch(branch, integration_branch):
             full_sha = commit_allowed_files(
                 str(repo_dir),
                 {rel_path: proposed_md},

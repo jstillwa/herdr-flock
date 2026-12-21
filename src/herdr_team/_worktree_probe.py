@@ -30,6 +30,17 @@ class WorktreeError(RuntimeError):
         self.kind = kind
 
 
+_DISALLOWED_BRANCH_REFS = frozenset({"HEAD", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD"})
+_INVALID_BRANCH_CHARS = ("~", "^", ":", "?", "*", "[", "\\")
+
+GIT_STATUS_PORCELAIN_ALL: tuple[str, ...] = (
+    "git",
+    "status",
+    "--porcelain",
+    "--untracked-files=all",
+    "--ignore-submodules=none",
+)
+
 _MISSING_DIRECTORY_NEEDLES: tuple[str, ...] = (
     "no such file or directory",
     "does not exist",
@@ -37,6 +48,41 @@ _MISSING_DIRECTORY_NEEDLES: tuple[str, ...] = (
     "winerror 267",
     "cannot find the path specified",
 )
+
+
+def qualify_local_branch_ref(branch: str | None) -> str:
+    """Return canonical ``refs/heads/<name>`` for a validated local branch name."""
+    clean = (branch or "").strip()
+    clean = clean.removeprefix("refs/heads/")
+    if (
+        not clean
+        or clean in _DISALLOWED_BRANCH_REFS
+        or clean.startswith(("-", "/", "refs/"))
+        or clean.endswith(("/", ".", ".lock"))
+        or ".." in clean
+        or "//" in clean
+        or "@{" in clean
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean)
+        or any(ch in clean for ch in _INVALID_BRANCH_CHARS)
+    ):
+        raise WorktreeError(f"Refusing invalid branch name: '{clean or ''}'")
+    return f"refs/heads/{clean}"
+
+
+def run_git_status_porcelain(
+    *,
+    machine: str | None = None,
+    cwd: str | None = None,
+    runner: HcRunner | None = None,
+    include_untracked: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Run config-immune ``git status --porcelain`` returning the CompletedProcess."""
+    argv = (
+        list(GIT_STATUS_PORCELAIN_ALL)
+        if include_untracked
+        else ["git", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"]
+    )
+    return _run_cmd(argv, machine=machine, cwd=cwd, runner=runner)
 
 
 def is_missing_directory_message(msg: str) -> bool:
@@ -246,7 +292,7 @@ def probe_worktree_status(
 ) -> dict[str, Any]:
     """Inspect working tree dirtiness and commit count without rendering full diffs."""
     kw: dict[str, Any] = {"machine": machine, "cwd": worktree, "runner": runner}
-    status_porcelain = run_checked(["git", "status", "--porcelain", "--ignore-submodules=none"], **kw).rstrip("\n")
+    status_porcelain = run_checked(list(GIT_STATUS_PORCELAIN_ALL), **kw).rstrip("\n")
     dirty_file_count = sum(1 for line in status_porcelain.splitlines() if line.strip())
     if base_commit:
         count_raw = run_checked(["git", "rev-list", "--count", f"{base_commit}..HEAD"], **kw).strip()
