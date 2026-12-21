@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Mapping
 from datetime import UTC, timedelta
@@ -26,6 +27,18 @@ _RULE_LINE_RE = re.compile(
     r"(?:^|\b)(?:rule|lesson|standing\s+rule|context\s+rule)\s*[:\-]\s*(.+)",
     re.IGNORECASE,
 )
+
+
+def _normalize_rule_body(text: str) -> str:
+    return " ".join(str(text or "").lower().split())
+
+
+def _retro_rule_title(clean_bead: str, raw_body: str, norm_body: str) -> str:
+    digest = hashlib.sha256(norm_body.encode("utf-8")).hexdigest()[:6]
+    snippet = re.sub(r"\s+", " ", raw_body).strip()
+    if len(snippet) > 40:
+        snippet = snippet[:37].rstrip(" ,.;:") + "..."
+    return f"Retro rule ({clean_bead}): {snippet} [{digest}]"
 
 
 def generate_shepherd_digest(
@@ -108,7 +121,7 @@ def generate_shepherd_digest(
     open_beads = [b for b in all_beads if b.get("status") != "closed"]
 
     recent_msgs = store.list_messages(project=clean_proj or None, limit=80)
-    window_msgs = [m for m in recent_msgs if _in_window(m.get("created_at"))] or recent_msgs[:15]
+    window_msgs = [m for m in recent_msgs if _in_window(m.get("created_at"))]
     failed_msgs = [m for m in window_msgs if m.get("status") == "failed"]
 
     untrusted_sources: list[str] = []
@@ -299,6 +312,7 @@ def run_bead_close_retro(
 
     decisions: list[str] = []
     proposed_rule_specs: list[dict[str, Any]] = []
+    seen_det_rule_bodies: set[str] = set()
     for line in text_lines:
         for sub in line.splitlines():
             clean_sub = sub.strip()
@@ -312,10 +326,12 @@ def run_bead_close_retro(
             m_rule = _RULE_LINE_RE.search(clean_sub)
             if m_rule:
                 r_val = sanitize_untrusted_text(m_rule.group(1), 400)
-                if r_val:
+                norm_body = _normalize_rule_body(r_val)
+                if r_val and norm_body not in seen_det_rule_bodies:
+                    seen_det_rule_bodies.add(norm_body)
                     proposed_rule_specs.append(
                         {
-                            "name": f"Retro rule ({clean_bead})",
+                            "name": _retro_rule_title(clean_bead, r_val, norm_body),
                             "body": r_val,
                             "scope_type": "project" if project else "global",
                             "scope_value": project,
@@ -411,11 +427,15 @@ def run_bead_close_retro(
 
     proposed_rules: list[dict[str, Any]] = []
     seen_names: set[str] = set()
+    seen_bodies: set[str] = set()
     for spec in proposed_rule_specs:
         r_name = str(spec["name"]).strip()
-        if not r_name or r_name in seen_names:
+        norm_body = _normalize_rule_body(str(spec["body"]))
+        if not r_name or r_name in seen_names or (norm_body and norm_body in seen_bodies):
             continue
         seen_names.add(r_name)
+        if norm_body:
+            seen_bodies.add(norm_body)
         prop = store.create_copilot_proposal(
             kind="context_rule",
             title=r_name,

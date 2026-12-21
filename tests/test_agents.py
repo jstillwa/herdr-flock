@@ -385,6 +385,47 @@ role: Coder
         load_agent("coder", search_dirs=[agents_dir])
 
 
+def test_list_agents_rejects_slug_mismatch_and_avoids_shadowing(tmp_path: Path) -> None:
+    high_dir = tmp_path / "high"
+    low_dir = tmp_path / "low"
+    high_dir.mkdir()
+    low_dir.mkdir()
+
+    (high_dir / "coder.md").write_text(
+        """---
+slug: reviewer
+name: Mismatched Reviewer
+harness: claude
+model: sonnet
+role: Reviewer
+---
+""",
+        encoding="utf-8",
+    )
+    (low_dir / "reviewer.md").write_text(
+        """---
+slug: reviewer
+name: Valid Reviewer
+harness: codex
+model: gpt-5.3-codex
+role: Reviewer
+---
+""",
+        encoding="utf-8",
+    )
+
+    diagnostics: list[dict[str, str]] = []
+    listed = list_agents(search_dirs=[high_dir, low_dir], diagnostics=diagnostics)
+    assert [p.slug for p in listed] == ["reviewer"]
+    assert listed[0].display_name == "Valid Reviewer"
+    assert listed[0].source_path == low_dir / "reviewer.md"
+    assert len(diagnostics) == 1
+    assert diagnostics[0]["kind"] == "malformed"
+    assert "does not match filename" in diagnostics[0]["error"]
+    for prof in listed:
+        assert load_agent(prof.slug, search_dirs=[high_dir, low_dir]).display_name == prof.display_name
+
+
 def test_roomodes_export_and_import_roundtrip() -> None:
     originals = list_agents(search_dirs=[STARTER_AGENTS_DIR])
     roomodes_yaml = export_roomodes_yaml(originals)

@@ -17,6 +17,7 @@ import pytest
 
 from herdr_team import __version__, cli
 from herdr_team.config import TeamConfig
+from herdr_team.herdr import _HC_SCRIPT_MARKER
 from herdr_team.hub.context import HUB_API_VERSION
 from herdr_team.hub_client import HubClient
 from herdr_team.hub_server import create_app
@@ -440,10 +441,30 @@ def test_upgrade_check_offline_hub_falls_back_to_direct_github_fetch(
         },
         cached_updates=_sample_cached_updates(tag="v0.3.0"),
     )
+    import herdr_team.herdr as herdr_mod
+
+    def _forbid_real_hc(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("real default_hc_runner must not be invoked in offline test")
+
+    monkeypatch.setattr(herdr_mod, "default_hc_runner", _forbid_real_hc)
+    hc_calls: list[list[str]] = []
+
+    def _fake_offline_hc(
+        argv: list[str], *, input_text: str | None = None, **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        del input_text
+        hc_calls.append(list(argv))
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps({"os": "", "layout": "unsupported", "reason": "offline"}),
+            stderr="",
+        )
+
     offline_hub, _ = _make_mock_hub_client(offline=True)
     cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
     try:
-        rc = cli.main(["upgrade", "check", "--json"], cfg=cfg, hub_client=offline_hub)
+        rc = cli.main(["upgrade", "check", "--json"], cfg=cfg, hub_client=offline_hub, hc_runner=_fake_offline_hc)
         assert rc == 0
         out = json.loads(capsys.readouterr().out)
         assert out["ok"] is True
@@ -451,6 +472,7 @@ def test_upgrade_check_offline_hub_falls_back_to_direct_github_fetch(
         assert out["target_id"] == "v0.3.0"
         assert out["client_behind"] is True
         assert len(recorded["fetch_calls"]) >= 1
+        assert len(hc_calls) >= 1
     finally:
         offline_hub.close()
 
@@ -806,6 +828,7 @@ def _make_systemd_hub_hc_runner(*, healthy_after_restart: bool = True) -> tuple[
     def _exec_handler(argv: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
         inner = argv[argv.index("--") + 1 :] if "--" in argv else list(argv)
         joined = " ".join(inner)
+        script_text, marker_found, _stdin_payload = (input_text or "").partition(_HC_SCRIPT_MARKER)
         payload_text = f"{joined}\n{input_text or ''}"
         remote_ops.append(payload_text)
 
@@ -820,43 +843,37 @@ def _make_systemd_hub_hc_runner(*, healthy_after_restart: bool = True) -> tuple[
                 "FragmentPath=/home/remote/.config/systemd/user/herdr-team-hub.service\n"
             )
             return subprocess.CompletedProcess(argv, 0, stdout=unit_info, stderr="")
-        if "healthz" in payload_text and not healthy_after_restart:
-            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="healthz failed: 503")
-        if (
-            "python" in joined
-            and input_text
-            and ("detect" in payload_text.lower() or "systemd" in payload_text.lower())
-        ):
-            if "rollback" in payload_text.lower() or "swap" in payload_text.lower() or "backup" in payload_text.lower():
-                if not healthy_after_restart:
-                    return subprocess.CompletedProcess(
-                        argv,
-                        1,
-                        stdout=json.dumps(
-                            {
-                                "ok": False,
-                                "error": "healthz_failed",
-                                "rolled_back": True,
-                                "rollback": {"ok": True, "restored": "/srv/herdr-flock.prev"},
-                            }
-                        ),
-                        stderr="post-restart /healthz failed; rolled back",
-                    )
+        if marker_found and "def run_swap_transaction" in script_text:
+            if not healthy_after_restart:
                 return subprocess.CompletedProcess(
                     argv,
-                    0,
+                    1,
                     stdout=json.dumps(
                         {
-                            "ok": True,
-                            "layout": "systemd_src",
-                            "backed_up_db": "/home/remote/.local/state/herdr-team/hub.db.bak",
-                            "cold_import_ok": True,
-                            "restarted": True,
-                            "healthz_ok": True,
+                            "ok": False,
+                            "error": "healthz_failed",
+                            "rolled_back": True,
+                            "rollback": {"ok": True, "restored": "/srv/herdr-flock.prev"},
                         }
                     ),
-                    stderr="",
+                    stderr="post-restart /healthz failed; rolled back",
                 )
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "layout": "systemd_src",
+                        "backed_up_db": "/home/remote/.local/state/herdr-team/hub.db.bak",
+                        "cold_import_ok": True,
+                        "restarted": True,
+                        "healthz_ok": True,
+                    }
+                ),
+                stderr="",
+            )
+        if marker_found and "def detect_systemd_unit" in script_text:
             return subprocess.CompletedProcess(
                 argv,
                 0,
@@ -876,6 +893,82 @@ def _make_systemd_hub_hc_runner(*, healthy_after_restart: bool = True) -> tuple[
 
     hc.exec_handler = _exec_handler
     return hc, remote_ops
+
+
+def _make_real_swap_systemd_hc_runner(
+    tmp_path: Path,
+    *,
+    tarball_bytes: bytes,
+    healthy_after_restart: bool = False,
+) -> tuple[RealisticHcRunner, dict[str, Any]]:
+    """Execute the real REMOTE_SWAP_SCRIPT received on stdin against a local temp hub fixture."""
+    remote_home = tmp_path / "remote-home"
+    live_dir, _staged_dir, db_path, venv_python = _setup_local_hub_swap_fixture(tmp_path / "remote-hub")
+    remote_home.mkdir(parents=True, exist_ok=True)
+    state: dict[str, Any] = {
+        "live_dir": live_dir,
+        "db_path": db_path,
+        "restarts": [],
+        "swap_executed": False,
+        "health_checks": [],
+    }
+    hc = RealisticHcRunner(
+        machines=[{"id": "dev-box-01-core", "name": "dev-box-01", "state": "connected"}],
+        core_id="local-core-1",
+        core_name="laptop",
+    )
+
+    def _fake_run_cmd(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        if argv[:3] == ["systemctl", "--user", "restart"]:
+            state["restarts"].append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+    def _health_check(*, is_rollback: bool = False) -> bool:
+        state["health_checks"].append(is_rollback)
+        return is_rollback or healthy_after_restart
+
+    _health_check._supports_is_rollback = True  # type: ignore[attr-defined]
+
+    def _exec_handler(argv: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        script_text, marker_found, stdin_payload = (input_text or "").partition(_HC_SCRIPT_MARKER)
+        if marker_found and "def detect_systemd_unit" in script_text:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "os": "Linux",
+                        "layout": "systemd_src",
+                        "unit": "herdr-team-hub.service",
+                        "src_dir": str(live_dir),
+                        "venv_dir": str(venv_python.parent.parent),
+                        "db_path": str(db_path),
+                    }
+                ),
+                stderr="",
+            )
+        if marker_found and "def run_swap_transaction" in script_text:
+            state["swap_executed"] = True
+            ns: dict[str, Any] = {"__name__": "test_remote_swap"}
+            exec(compile(script_text, "<REMOTE_SWAP_SCRIPT>", "exec"), ns)  # noqa: S102
+            ns["safe_download"] = lambda _url, _max_bytes, timeout=60: tarball_bytes
+            payload = json.loads(stdin_payload)
+            result = ns["run_swap_transaction"](
+                payload,
+                run_cmd=_fake_run_cmd,
+                health_check=_health_check,
+                home=remote_home,
+            )
+            return subprocess.CompletedProcess(
+                argv,
+                0 if result.get("ok") else 1,
+                stdout=json.dumps(result),
+                stderr="" if result.get("ok") else str(result.get("error") or ""),
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+    hc.exec_handler = _exec_handler
+    return hc, state
 
 
 def test_upgrade_server_linux_systemd_hub_succeeds(
@@ -919,13 +1012,18 @@ def test_upgrade_server_rolls_back_when_healthz_fails(
     home_dir = tmp_path / "home"
     home_dir.mkdir()
     monkeypatch.setenv("HOME", str(home_dir))
+    tarball_bytes = _make_release_tarball_bytes(version="0.3.0")
     _patch_upgrade_symbols(
         monkeypatch,
         cached_updates=_sample_cached_updates(tag="v0.3.0"),
-        tarball_bytes=_make_release_tarball_bytes(version="0.3.0"),
+        tarball_bytes=tarball_bytes,
     )
 
-    hc, _remote_ops = _make_systemd_hub_hc_runner(healthy_after_restart=False)
+    hc, swap_state = _make_real_swap_systemd_hc_runner(
+        tmp_path,
+        tarball_bytes=tarball_bytes,
+        healthy_after_restart=False,
+    )
     hub, _ = _make_mock_hub_client(version="0.2.0", git_sha="aaaa111", health_ok=False)
     cfg = TeamConfig(hub_url="http://198.51.100.10:8421", hub_machine="dev-box-01")
     try:
@@ -936,10 +1034,16 @@ def test_upgrade_server_rolls_back_when_healthz_fails(
             hc_runner=hc,
         )
         assert rc != 0
+        assert swap_state["swap_executed"] is True
         out = json.loads(capsys.readouterr().out)
         assert out.get("ok") is False
-        dumped = json.dumps(out).lower()
-        assert "rollback" in dumped or "rolled_back" in dumped
+        server_out = out["server"]
+        assert server_out["rolled_back"] is True
+        assert isinstance(server_out.get("rollback"), dict)
+        assert server_out["rollback"].get("ok") is True
+        assert (swap_state["live_dir"] / "MARKER").read_text(encoding="utf-8") == "v1-live\n"
+        assert len(swap_state["restarts"]) >= 2
+        assert swap_state["health_checks"] == [False, True]
     finally:
         hub.close()
 
@@ -1024,6 +1128,8 @@ def test_upgrade_all_runs_server_first_and_aborts_before_client_on_server_failur
         assert rc != 0
         out = json.loads(capsys.readouterr().out)
         assert out.get("ok") is False
+        assert out["server"]["rolled_back"] is True
+        assert out["server"]["rollback"]["ok"] is True
         # Client upgrade MUST NOT have executed after server failure!
         assert not any("merge" in argv or "fetch" in argv or (argv and argv[0] == "uv") for argv in client_cmd_calls)
         assert (mod_dir / "main.js").read_text(encoding="utf-8") == "// existing mod 0.2.0\n"

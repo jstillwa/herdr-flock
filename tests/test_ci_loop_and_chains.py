@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import sqlite3
 import time
@@ -22,29 +20,11 @@ from herdr_team.hub_server import create_app
 from herdr_team.identity import discover_identity_context
 from tests._asgi import SyncASGITransport
 from tests._hc_fixtures import RealisticHcRunner
+from tests._hub_fixtures import _auth_headers, _sign_body, _wait_webhook_settled
 
 HUB_TOKEN = "ci-chains-test-token-123"
 CORE_ID = "11111111111111111111111111111111"
 CORE_LOCAL = f"core:{CORE_ID}"
-
-
-def _auth_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {HUB_TOKEN}"}
-
-
-def _sign_body(secret: str, raw_body: bytes) -> str:
-    digest = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    return f"sha256={digest}"
-
-
-def _wait_webhook_settled(store: HubStore, event_id: str, timeout: float = 5.0) -> dict[str, Any]:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        ev = store.get_webhook_event(event_id)
-        if ev is not None and ev["status"] not in ("approved", "dispatching"):
-            return ev
-        time.sleep(0.01)
-    raise AssertionError(f"Timed out waiting for webhook event {event_id}")
 
 
 class _FakeBdClient:
@@ -166,7 +146,7 @@ def test_ci_webhook_payload_filter_retries_escalation_and_reset(tmp_path: Path) 
                     "check_run.conclusion": ["failure", "timed_out"],
                 },
             },
-            headers=_auth_headers(),
+            headers=_auth_headers(HUB_TOKEN),
         )
         assert create_resp.status_code == 201
         wh = create_resp.json()["webhook"]
@@ -256,7 +236,7 @@ def test_ci_webhook_payload_filter_retries_escalation_and_reset(tmp_path: Path) 
         assert "retry limit exceeded" in lead_msgs[0]["body"].lower()
 
         # Operator Approve & Run on escalated event dispatches fallback target
-        r_app = raw.post(f"/webhook-events/{ev3['id']}/approve", headers=_auth_headers())
+        r_app = raw.post(f"/webhook-events/{ev3['id']}/approve", headers=_auth_headers(HUB_TOKEN))
         assert r_app.status_code == 200
         assert r_app.json()["status"] == "dispatched"
         assert len(dispatched_fallback) == 1
@@ -321,7 +301,7 @@ def test_conditional_chain_review_lint_verifier_and_limits(tmp_path: Path) -> No
                     "name": "Bad edge",
                     "steps": [{"id": "s1", "agent": "reviewer", "on_pass": "missing"}],
                 },
-                headers=_auth_headers(),
+                headers=_auth_headers(HUB_TOKEN),
             ).status_code
             == 400
         )
@@ -333,7 +313,7 @@ def test_conditional_chain_review_lint_verifier_and_limits(tmp_path: Path) -> No
                     "trigger_event": "bogus",
                     "steps": [{"id": "s1", "agent": "reviewer"}],
                 },
-                headers=_auth_headers(),
+                headers=_auth_headers(HUB_TOKEN),
             ).status_code
             == 400
         )
@@ -353,7 +333,7 @@ def test_conditional_chain_review_lint_verifier_and_limits(tmp_path: Path) -> No
                     {"id": "verifier", "agent": "verifier", "on_pass": "complete", "on_fail": "escalate"},
                 ],
             },
-            headers=_auth_headers(),
+            headers=_auth_headers(HUB_TOKEN),
         )
         assert c_resp.status_code == 201
         chain = c_resp.json()
@@ -368,7 +348,7 @@ def test_conditional_chain_review_lint_verifier_and_limits(tmp_path: Path) -> No
                 "project": "proj-x",
                 "outcome": "review",
             },
-            headers=_auth_headers(),
+            headers=_auth_headers(HUB_TOKEN),
         )
         assert h0.status_code == 201
         cr0_list = h0.json().get("chain_runs") or []
@@ -399,7 +379,7 @@ def test_conditional_chain_review_lint_verifier_and_limits(tmp_path: Path) -> No
                 "project": "proj-x",
                 "outcome": "review",
             },
-            headers=_auth_headers(),
+            headers=_auth_headers(HUB_TOKEN),
         )
         assert h1.status_code == 201
         deadline = time.monotonic() + 3.0
@@ -423,7 +403,7 @@ def test_conditional_chain_review_lint_verifier_and_limits(tmp_path: Path) -> No
                 "project": "proj-x",
                 "outcome": "review",
             },
-            headers=_auth_headers(),
+            headers=_auth_headers(HUB_TOKEN),
         )
         assert h2.status_code == 201
         deadline = time.monotonic() + 3.0
@@ -447,7 +427,7 @@ def test_conditional_chain_review_lint_verifier_and_limits(tmp_path: Path) -> No
                 "outcome": "done",
                 "verification": {"cmd": "pytest -q", "exit_code": 0},
             },
-            headers=_auth_headers(),
+            headers=_auth_headers(HUB_TOKEN),
         )
         assert h3.status_code == 201
         cr_done = store.get_chain_run(cr_id)
@@ -456,7 +436,7 @@ def test_conditional_chain_review_lint_verifier_and_limits(tmp_path: Path) -> No
         assert cr_done["hops"] == 2
 
         # Disable original chain so manual cycle/hop tests are isolated
-        raw.patch(f"/chains/{chain['id']}", json={"enabled": False}, headers=_auth_headers())
+        raw.patch(f"/chains/{chain['id']}", json={"enabled": False}, headers=_auth_headers(HUB_TOKEN))
 
         # 3. Cycle limit enforcement: review <-> fix with max_cycles=2, max_hops=10
         c_cyc = raw.post(
@@ -471,27 +451,27 @@ def test_conditional_chain_review_lint_verifier_and_limits(tmp_path: Path) -> No
                     {"id": "fix", "agent": "coder", "on_pass": "review", "on_fail": "escalate"},
                 ],
             },
-            headers=_auth_headers(),
+            headers=_auth_headers(HUB_TOKEN),
         ).json()
         cr_cyc = raw.post(
             f"/chains/{c_cyc['id']}/trigger",
             json={"bead_id": "herdr-cyc"},
-            headers=_auth_headers(),
+            headers=_auth_headers(HUB_TOKEN),
         ).json()
         # visit 1: review -> fail -> fix (visits: review=1, fix=1, hops=1)
-        a1 = raw.post(f"/chain-runs/{cr_cyc['id']}/advance", json={"verdict": "fail"}, headers=_auth_headers())
+        a1 = raw.post(f"/chain-runs/{cr_cyc['id']}/advance", json={"verdict": "fail"}, headers=_auth_headers(HUB_TOKEN))
         assert a1.status_code == 200
         assert a1.json()["current_step_id"] == "fix"
         # visit 2: fix -> pass -> review (visits: review=2, fix=1, hops=2)
-        a2 = raw.post(f"/chain-runs/{cr_cyc['id']}/advance", json={"verdict": "pass"}, headers=_auth_headers())
+        a2 = raw.post(f"/chain-runs/{cr_cyc['id']}/advance", json={"verdict": "pass"}, headers=_auth_headers(HUB_TOKEN))
         assert a2.status_code == 200
         assert a2.json()["current_step_id"] == "review"
         # visit 2: review -> fail -> fix (visits: review=2, fix=2, hops=3)
-        a3 = raw.post(f"/chain-runs/{cr_cyc['id']}/advance", json={"verdict": "fail"}, headers=_auth_headers())
+        a3 = raw.post(f"/chain-runs/{cr_cyc['id']}/advance", json={"verdict": "fail"}, headers=_auth_headers(HUB_TOKEN))
         assert a3.status_code == 200
         assert a3.json()["current_step_id"] == "fix"
         # visit 3 to review exceeds max_cycles=2 -> halted + escalated!
-        a4 = raw.post(f"/chain-runs/{cr_cyc['id']}/advance", json={"verdict": "pass"}, headers=_auth_headers())
+        a4 = raw.post(f"/chain-runs/{cr_cyc['id']}/advance", json={"verdict": "pass"}, headers=_auth_headers(HUB_TOKEN))
         assert a4.status_code == 200
         assert a4.json()["status"] == "halted"
         assert "max_cycles_exceeded" in a4.json()["error"]
@@ -511,27 +491,31 @@ def test_conditional_chain_review_lint_verifier_and_limits(tmp_path: Path) -> No
                     {"id": "s3", "agent": "verifier", "on_pass": "complete"},
                 ],
             },
-            headers=_auth_headers(),
+            headers=_auth_headers(HUB_TOKEN),
         ).json()
         cr_hop = raw.post(
             f"/chains/{c_hop['id']}/trigger",
             json={"bead_id": "herdr-hop"},
-            headers=_auth_headers(),
+            headers=_auth_headers(HUB_TOKEN),
         ).json()
-        h_ok = raw.post(f"/chain-runs/{cr_hop['id']}/advance", json={"verdict": "pass"}, headers=_auth_headers())
+        h_ok = raw.post(
+            f"/chain-runs/{cr_hop['id']}/advance", json={"verdict": "pass"}, headers=_auth_headers(HUB_TOKEN)
+        )
         assert h_ok.json()["current_step_id"] == "s2"
         assert h_ok.json()["hops"] == 1
-        h_halt = raw.post(f"/chain-runs/{cr_hop['id']}/advance", json={"verdict": "pass"}, headers=_auth_headers())
+        h_halt = raw.post(
+            f"/chain-runs/{cr_hop['id']}/advance", json={"verdict": "pass"}, headers=_auth_headers(HUB_TOKEN)
+        )
         assert h_halt.json()["status"] == "halted"
         assert "max_hops_exceeded" in h_halt.json()["error"]
         assert ("herdr-hop", "stage:needs-human") in bd.labels_added
 
         # 5. Snapshot includes chains and chain_runs and feature "chains"
-        snap = raw.get("/snapshot", headers=_auth_headers()).json()
+        snap = raw.get("/snapshot", headers=_auth_headers(HUB_TOKEN)).json()
         assert "chains" in snap
         assert "chain_runs" in snap
         assert any(c["id"] == c_hop["id"] for c in snap["chains"])
-        health = raw.get("/healthz", headers=_auth_headers()).json()
+        health = raw.get("/healthz", headers=_auth_headers(HUB_TOKEN)).json()
         assert "chains" in health["features"]
 
 
@@ -726,3 +710,94 @@ def test_cli_webhooks_ci_loop_and_chains_commands(tmp_path: Path, capsys: Any) -
     finally:
         hub.close()
         app.state.store.close()
+
+
+def test_ci_webhook_large_payload_preserves_ci_info_json(tmp_path: Path) -> None:
+    """Large >8KB check_run payloads must keep structured ci_info even when payload_preview is truncated."""
+    bd = _FakeBdClient()
+    sent_msgs: list[tuple[str, str]] = []
+    hc_fx = RealisticHcRunner(
+        terminals=[{"address": "t1", "name": "coder-herdr-99", "state": "live", "status": "idle"}],
+        core_id=CORE_ID,
+    )
+
+    def _hc_sender(addr: str, body: str) -> tuple[bool, str]:
+        sent_msgs.append((addr, body))
+        return True, ""
+
+    app = create_app(
+        db_path=tmp_path / "ci_large.db",
+        hub_token=HUB_TOKEN,
+        bd_client=bd,
+        hc_runner=hc_fx.hub_runner,
+        hc_sender=_hc_sender,
+        hub_machine=CORE_LOCAL,
+        identity_context=discover_identity_context(hc_runner=hc_fx),
+        start_scheduler=False,
+    )
+    store: HubStore = app.state.store
+    try:
+        _, owning_run = store.create_run_intent(
+            bead_id="herdr-99",
+            agent="coder",
+            machine=CORE_LOCAL,
+            terminal=f"{CORE_LOCAL}/t1",
+            branch="bead/herdr-99--abc123",
+            project="demo",
+            is_temp=True,
+        )
+        store.update_run(owning_run["id"], {"status": "running"})
+        with TestClient(app) as raw:
+            created = raw.post(
+                "/webhooks",
+                headers=_auth_headers(HUB_TOKEN),
+                json={
+                    "slug": "large-gh-ci",
+                    "name": "Large GH CI",
+                    "target_mode": "temp",
+                    "agent": "coder",
+                    "require_approval": False,
+                    "ci_loop": True,
+                    "ci_max_retries": 2,
+                    "project": "demo",
+                },
+            )
+            assert created.status_code == 201, created.text
+            wh_slug = created.json()["webhook"]["slug"]
+            secret = created.json()["secret"]
+
+            huge_padding = "padding line for github check_run output\n" * 200
+            payload = _check_run_payload(
+                check_name="integration-suite",
+                conclusion="timed_out",
+                text=f"FAILED test_big::test_timeout\n{huge_padding}",
+                sha="feedface12345678",
+            )
+            raw_body = json.dumps(payload).encode("utf-8")
+            assert len(raw_body) > 8000
+
+            resp = raw.post(
+                f"/hooks/{wh_slug}",
+                content=raw_body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-GitHub-Event": "check_run",
+                    "X-Hub-Signature-256": _sign_body(secret, raw_body),
+                },
+            )
+            assert resp.status_code in (200, 202), resp.text
+            ev = _wait_webhook_settled(store, resp.json()["event"]["id"])
+            assert ev["status"] == "dispatched"
+            # Preview is truncated to 4000 chars and is not valid JSON on its own.
+            assert len(ev["payload_preview"]) <= 4000
+            parsed_ci = json.loads(ev["ci_info_json"])
+            assert parsed_ci["check_name"] == "integration-suite"
+            assert parsed_ci["conclusion"] == "timed_out"
+            assert parsed_ci["html_url"] == "https://github.com/org/repo/actions/runs/4242"
+            assert parsed_ci["bead_id"] == "herdr-99"
+            assert len(sent_msgs) == 1
+            assert "integration-suite (timed_out)" in sent_msgs[0][1]
+            assert "https://github.com/org/repo/actions/runs/4242" in sent_msgs[0][1]
+            assert "check_run (failure)" not in sent_msgs[0][1]
+    finally:
+        store.close()

@@ -160,18 +160,18 @@ def create_excl(root: Path | str, path: Path | str, data: bytes) -> tuple[int, i
 
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(str(target_p), flags, 0o600)
+    succeeded = False
     try:
         _write_all_and_sync(fd, data)
         st = os.fstat(fd)
+        succeeded = True
         return int(st.st_dev), int(st.st_ino)
-    except BaseException:
+    finally:
         try:
             os.close(fd)
         finally:
-            target_p.unlink(missing_ok=True)
-        raise
-    else:
-        os.close(fd)
+            if not succeeded:
+                target_p.unlink(missing_ok=True)
 
 
 def _append_owned_file(

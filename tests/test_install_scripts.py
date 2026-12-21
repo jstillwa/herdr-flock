@@ -223,10 +223,10 @@ def _stage_real_repo_subset_for_windows(dst_root: Path) -> Path:
 
 
 def test_install_real_repo_copies_mod_json_first_main_last_and_atomically(tmp_path: Path) -> None:
-    herdr_home = tmp_path / "herdr[real]"
-    shim_bin = tmp_path / "bin"
+    herdr_home = tmp_path / "herdr home [real]"
+    shim_bin = tmp_path / "bin dir"
     shim_bin.mkdir()
-    mv_log = tmp_path / "mv_calls.log"
+    mv_log = tmp_path / "mv calls.log"
     bash_bin = _resolve_bash_bin()
     if bash_bin is None:
         pytest.skip("Git Bash not found")
@@ -243,7 +243,10 @@ def test_install_real_repo_copies_mod_json_first_main_last_and_atomically(tmp_pa
     _write_executable(
         shim_bin / "mv",
         f"""#!/bin/sh
-printf '%s\\n' "$*" >> "{mv_log.as_posix()}"
+for arg in "$@"; do
+  printf '%s\\0' "$arg" >> "{mv_log.as_posix()}"
+done
+printf '\\0' >> "{mv_log.as_posix()}"
 exec "{real_mv}" "$@"
 """,
     )
@@ -259,11 +262,13 @@ exec "{real_mv}" "$@"
     dest_rf = herdr_home / "mods" / "remote-files"
     dest_layouts = herdr_home / "layouts"
 
-    # Parse logged mv invocations (mv -f -- <tmp> <dst>).
+    # Parse NUL-delimited mv invocations (mv -f -- <tmp> <dst>) so paths with spaces stay intact.
     mv_pairs: list[tuple[Path, Path]] = []
-    for line in mv_log.read_text(encoding="utf-8").splitlines():
-        parts = line.split()
-        # Last two tokens are src and dst.
+    for rec in mv_log.read_bytes().split(b"\x00\x00"):
+        if not rec:
+            continue
+        parts = [part.decode("utf-8", errors="surrogateescape") for part in rec.split(b"\x00")]
+        assert len(parts) >= 4, f"Unexpected mv argv record: {parts!r}"
         src_p = Path(parts[-2])
         dst_p = Path(parts[-1])
         mv_pairs.append((src_p, dst_p))

@@ -1105,3 +1105,35 @@ def test_remote_hc_script_blocks_execute_cleanly(tmp_path: Path) -> None:
     assert write_res["ok"] is True and write_res["mode"] == "native"
     got, _, _ = read_turns_for_session("claude", write_res["session_id"], cwd=cwd, env=env)
     assert [t.text for t in got] == ["Remote read", "Remote ok"]
+
+
+def test_create_excl_closes_file_descriptors_on_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "sessions"
+    real_open = os.open
+    real_close = os.close
+    opened_fds: set[int] = set()
+    closed_fds: set[int] = set()
+
+    def _tracking_open(path: Any, flags: int, mode: int = 0o777, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, flags, mode, *args, **kwargs)
+        opened_fds.add(fd)
+        return fd
+
+    def _tracking_close(fd: int) -> None:
+        closed_fds.add(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", _tracking_open)
+    monkeypatch.setattr(os, "close", _tracking_close)
+
+    for idx in range(20):
+        target = root / f"file-{idx}.jsonl"
+        dev, ino = create_excl(root, target, b'{"ok":true}\n')
+        assert dev >= 0 and ino >= 0
+        assert target.read_bytes() == b'{"ok":true}\n'
+
+    assert opened_fds
+    assert opened_fds.issubset(closed_fds)

@@ -414,3 +414,22 @@ def test_install_mods_copies_layouts_merges_link_handlers_and_preserves_keys_jso
 
     # keys.json MUST NEVER be modified
     assert keys_path.read_bytes() == keys_original
+
+
+def test_validate_tar_members_streams_and_aborts_at_member_limit(tmp_path: Path) -> None:
+    from herdr_team._mod_installer import _MAX_TAR_MEMBERS, _validate_tar_members
+
+    consumed = 0
+
+    def _member_stream():
+        nonlocal consumed
+        for idx in range(_MAX_TAR_MEMBERS + 50):
+            consumed += 1
+            info = tarfile.TarInfo(name=f"pkg/file_{idx}.txt")
+            info.type = tarfile.REGTYPE
+            info.size = 1
+            yield info
+
+    with pytest.raises(ValueError, match="exceeds member limit"):
+        _validate_tar_members(_member_stream(), tmp_path.resolve())
+    assert consumed == _MAX_TAR_MEMBERS + 1

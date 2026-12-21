@@ -10,7 +10,7 @@ import re
 import shutil
 import subprocess
 import tarfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -51,12 +51,15 @@ def _validate_archive_relpath(raw: str, label: str) -> PurePosixPath:
     return PurePosixPath(*parts)
 
 
-def _validate_tar_members(members: list[tarfile.TarInfo], dest_resolved: Path) -> list[tuple[tarfile.TarInfo, Path]]:
-    if len(members) > _MAX_TAR_MEMBERS:
-        raise ValueError(f"Tarball exceeds member limit ({len(members)} > {_MAX_TAR_MEMBERS})")
+def _validate_tar_members(
+    members: Iterable[tarfile.TarInfo],
+    dest_resolved: Path,
+) -> list[tuple[tarfile.TarInfo, Path]]:
     validated: list[tuple[tarfile.TarInfo, Path]] = []
     total_bytes = 0
-    for member in members:
+    for count, member in enumerate(members, 1):
+        if count > _MAX_TAR_MEMBERS:
+            raise ValueError(f"Tarball exceeds member limit (> {_MAX_TAR_MEMBERS})")
         # Reject symlinks, hardlinks, FIFOs, and device nodes outright to prevent symlink-chain zip-slip.
         if not (member.isreg() or member.isdir()):
             raise ValueError(f"Unsupported tarball entry type for {member.name!r}: {member.type!r}")
@@ -100,7 +103,7 @@ def safe_extract_tarball(
 
     dest_resolved = dest.resolve()
     with tarfile.open(archive, "r:*") as tf:
-        validated = _validate_tar_members(tf.getmembers(), dest_resolved)
+        validated = _validate_tar_members(tf, dest_resolved)
         dest.mkdir(parents=True, exist_ok=True)
         written_bytes = 0
         for member, rel_path in validated:

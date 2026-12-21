@@ -71,8 +71,90 @@ def test_single_atomic_writer_definition() -> None:
     assert mkstemp_sites == ["src/herdr_team/core/atomic_io.py"]
 
 
+def _discover_known_modules(pkg_root: Path) -> set[str]:
+    known: set[str] = {"herdr_team"}
+    for path in pkg_root.rglob("*.py"):
+        rel_parts = path.relative_to(pkg_root).with_suffix("").parts
+        if rel_parts[-1] == "__init__":
+            rel_parts = rel_parts[:-1]
+        for end in range(1, len(rel_parts) + 1):
+            known.add(".".join(["herdr_team", *rel_parts[:end]]))
+    return known
+
+
+def _find_import_layer_violations(
+    rel: str,
+    source: str,
+    *,
+    known_modules: set[str],
+    allowed_domain_deferred: set[tuple[str, str]],
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    core_violations: list[str] = []
+    hub_violations: list[str] = []
+    cmd_violations: list[str] = []
+    domain_violations: list[str] = []
+
+    tree = ast.parse(source, filename=rel)
+    is_core = rel.startswith("core/")
+    is_hub = rel.startswith("hub/") or rel == "hub_server.py"
+    is_cmd = rel.startswith("commands/") or rel == "cli.py"
+    is_domain = not is_core and not is_hub and not is_cmd and rel not in ("__init__.py", "hub_client.py")
+
+    for node in ast.walk(tree):
+        mods: list[str] = []
+        if isinstance(node, ast.ImportFrom):
+            base_mod = ""
+            if node.level > 0:
+                parts = rel.split("/")[:-1]
+                up = node.level - 1
+                base = parts[: len(parts) - up] if up <= len(parts) else []
+                prefix = ".".join(["herdr_team", *base])
+                base_mod = f"{prefix}.{node.module}" if node.module else prefix
+            elif node.module:
+                base_mod = node.module
+            if base_mod:
+                mods.append(base_mod)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                candidate = f"{base_mod}.{alias.name}" if base_mod else alias.name
+                if candidate in known_modules:
+                    mods.append(candidate)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                mods.append(alias.name)
+        else:
+            continue
+
+        for mod in mods:
+            if not mod.startswith("herdr_team"):
+                continue
+            loc = f"{rel}:{node.lineno} -> {mod}"
+            if is_core:
+                if mod != "herdr_team.core" and not mod.startswith("herdr_team.core."):
+                    core_violations.append(loc)
+            elif is_hub:
+                if mod == "herdr_team.commands" or mod.startswith("herdr_team.commands.") or mod == "herdr_team.cli":
+                    hub_violations.append(loc)
+            elif is_cmd:
+                if mod == "herdr_team.hub" or mod.startswith("herdr_team.hub.") or mod == "herdr_team.hub_server":
+                    cmd_violations.append(loc)
+            elif (
+                is_domain
+                and (
+                    mod in ("herdr_team.hub", "herdr_team.hub_server", "herdr_team.commands", "herdr_team.cli")
+                    or mod.startswith(("herdr_team.hub.", "herdr_team.commands."))
+                )
+                and (rel, mod) not in allowed_domain_deferred
+            ):
+                domain_violations.append(loc)
+
+    return core_violations, hub_violations, cmd_violations, domain_violations
+
+
 def test_import_direction_layering() -> None:
     pkg_root = REPO_ROOT / "src" / "herdr_team"
+    known_modules = _discover_known_modules(pkg_root)
     core_violations: list[str] = []
     hub_violations: list[str] = []
     cmd_violations: list[str] = []
@@ -85,60 +167,61 @@ def test_import_direction_layering() -> None:
 
     for path in sorted(pkg_root.rglob("*.py")):
         rel = path.relative_to(pkg_root).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-        is_core = rel.startswith("core/")
-        is_hub = rel.startswith("hub/") or rel == "hub_server.py"
-        is_cmd = rel.startswith("commands/") or rel == "cli.py"
-        is_domain = not is_core and not is_hub and not is_cmd and rel not in ("__init__.py", "hub_client.py")
-
-        for node in ast.walk(tree):
-            mods: list[str] = []
-            if isinstance(node, ast.ImportFrom):
-                if node.level > 0:
-                    parts = rel.split("/")[:-1]
-                    up = node.level - 1
-                    base = parts[: len(parts) - up] if up <= len(parts) else []
-                    prefix = ".".join(["herdr_team", *base])
-                    mods.append(f"{prefix}.{node.module}" if node.module else prefix)
-                elif node.module:
-                    mods.append(node.module)
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    mods.append(alias.name)
-            else:
-                continue
-
-            for mod in mods:
-                if not mod.startswith("herdr_team"):
-                    continue
-                loc = f"{rel}:{node.lineno} -> {mod}"
-                if is_core:
-                    if mod != "herdr_team.core" and not mod.startswith("herdr_team.core."):
-                        core_violations.append(loc)
-                elif is_hub:
-                    if (
-                        mod == "herdr_team.commands"
-                        or mod.startswith("herdr_team.commands.")
-                        or mod == "herdr_team.cli"
-                    ):
-                        hub_violations.append(loc)
-                elif is_cmd:
-                    if mod == "herdr_team.hub" or mod.startswith("herdr_team.hub.") or mod == "herdr_team.hub_server":
-                        cmd_violations.append(loc)
-                elif (
-                    is_domain
-                    and (
-                        mod in ("herdr_team.hub", "herdr_team.hub_server", "herdr_team.commands", "herdr_team.cli")
-                        or mod.startswith(("herdr_team.hub.", "herdr_team.commands."))
-                    )
-                    and (rel, mod) not in allowed_domain_deferred
-                ):
-                    domain_violations.append(loc)
+        c_v, h_v, cmd_v, d_v = _find_import_layer_violations(
+            rel,
+            path.read_text(encoding="utf-8"),
+            known_modules=known_modules,
+            allowed_domain_deferred=allowed_domain_deferred,
+        )
+        core_violations.extend(c_v)
+        hub_violations.extend(h_v)
+        cmd_violations.extend(cmd_v)
+        domain_violations.extend(d_v)
 
     assert not core_violations, "core imports non-core modules:\n" + "\n".join(core_violations)
     assert not hub_violations, "hub imports commands/cli modules:\n" + "\n".join(hub_violations)
     assert not cmd_violations, "commands import hub modules:\n" + "\n".join(cmd_violations)
     assert not domain_violations, "domain imports hub/commands modules:\n" + "\n".join(domain_violations)
+
+
+def test_import_direction_layering_catches_package_level_submodule_imports() -> None:
+    pkg_root = REPO_ROOT / "src" / "herdr_team"
+    known_modules = _discover_known_modules(pkg_root)
+
+    _, hub_v1, _, _ = _find_import_layer_violations(
+        "hub/sample.py",
+        "from herdr_team import commands\n",
+        known_modules=known_modules,
+        allowed_domain_deferred=set(),
+    )
+    assert hub_v1 == ["hub/sample.py:1 -> herdr_team.commands"]
+
+    _, hub_v2, _, _ = _find_import_layer_violations(
+        "hub/sample.py",
+        "from .. import commands as cmds\n",
+        known_modules=known_modules,
+        allowed_domain_deferred=set(),
+    )
+    assert hub_v2 == ["hub/sample.py:1 -> herdr_team.commands"]
+
+    _, _, cmd_v, _ = _find_import_layer_violations(
+        "commands/sample.py",
+        "from herdr_team import hub\n",
+        known_modules=known_modules,
+        allowed_domain_deferred=set(),
+    )
+    assert cmd_v == ["commands/sample.py:1 -> herdr_team.hub"]
+
+    _, _, _, dom_v = _find_import_layer_violations(
+        "sample_domain.py",
+        "from . import hub, commands\n",
+        known_modules=known_modules,
+        allowed_domain_deferred=set(),
+    )
+    assert dom_v == [
+        "sample_domain.py:1 -> herdr_team.hub",
+        "sample_domain.py:1 -> herdr_team.commands",
+    ]
 
 
 def test_codex_trust_snippet_reuses_config_toml_str() -> None:
