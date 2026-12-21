@@ -12,13 +12,13 @@ const BIN = `${DATA}/bin`;
 const ICON = (name) => `mods/voice-agent/${name}.svg`;
 const DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 const SPEEDS = [0.8, 0.9, 1, 1.15, 1.3];
-const WAKE_PRESETS = ["hey herdr", "hey flock", "computer", "hey jarvis"];
+const WAKE_PRESETS = ["hey herdr", "ok herdr", "hey flock", "computer", "hey jarvis"];
 const DEFAULT_WAKE_PHRASE = WAKE_PRESETS[0];
-const DEFAULT_WAKE_THRESHOLD = 0.25;
+const DEFAULT_WAKE_THRESHOLD = 0.15;
 const WAKE_THRESHOLDS = [
-  { id: "strict", val: 0.35, label: "Strict", tip: "Fewer false triggers; speak clearly" },
+  { id: "strict", val: 0.25, label: "Strict", tip: "Fewer false triggers; speak clearly" },
   { id: "balanced", val: DEFAULT_WAKE_THRESHOLD, label: "Balanced", tip: "Recommended default sensitivity" },
-  { id: "sensitive", val: 0.15, label: "Sensitive", tip: "Easier to trigger from farther away" },
+  { id: "sensitive", val: 0.10, label: "Sensitive", tip: "Easier to trigger from farther away" },
 ];
 const savedWakePhrase = () => String(shared("voice-agent.wake_phrase") ?? DEFAULT_WAKE_PHRASE).trim() || DEFAULT_WAKE_PHRASE;
 
@@ -161,6 +161,7 @@ export default class VoiceAgentVoices extends View {
     const wakePhrase = savedWakePhrase();
     const wakeThresh = Number(shared("voice-agent.wake_threshold") ?? DEFAULT_WAKE_THRESHOLD);
     const bargeIn = Boolean(shared("voice-agent.wake_barge_in"));
+    const announceCode = shared("voice-agent.announce_code") !== false;
     const dirty = this.wakeDraft.trim() !== "" && this.wakeDraft.trim() !== wakePhrase;
     return v_flex().gap(6)
       .child(heading("Hands-free wake word (on-device)"))
@@ -175,14 +176,20 @@ export default class VoiceAgentVoices extends View {
         .child(button("wake-save", dirty ? "Apply" : "Saved", null, (cx) => this.saveWakePhrase(this.wakeDraft, cx), dirty)))
       .child(h_flex().gap(6).items_center().flex_wrap()
         .children(WAKE_THRESHOLDS.map((s) =>
-          pill(`wake-thresh-${s.id}`, Math.abs(wakeThresh - s.val) < 0.03, s.label,
+          pill(`wake-thresh-${s.id}`, Math.abs(wakeThresh - s.val) < 0.025, s.label,
             () => setShared("voice-agent.wake_threshold", s.val), s.tip)))
         .child(pill("wake-echo-pause", !bargeIn, "Pause while speaking",
           () => setShared("voice-agent.wake_barge_in", false),
           "Pause wake listening while TTS is speaking to prevent speaker self-triggers"))
         .child(pill("wake-echo-barge", bargeIn, "Allow barge-in",
           () => setShared("voice-agent.wake_barge_in", true),
-          "Keep listening while speaking so the wake word interrupts playback (best with headphones)")));
+          "Keep listening while speaking so the wake word interrupts playback (best with headphones)")))
+      .child(h_flex().gap(6).items_center().flex_wrap()
+        .child(pill("announce-code", announceCode, announceCode ? "Announce callsign: On" : "Announce callsign: Off",
+          () => setShared("voice-agent.announce_code", !announceCode),
+          "Prefix spoken replies with the agent's short callsign (e.g. Alpha, TLC)"))
+        .child(div().text_size(11).text_color(t.dim).child(
+          "Prefix spoken replies with the agent's short callsign (e.g. Alpha, TLC)")));
   }
 
   preview(id, cx) {
@@ -207,9 +214,14 @@ export default class VoiceAgentVoices extends View {
 
   renderTargetDropdown(t, list, voices) {
     const spaceMap = new Map(spaces().map((s) => [s.id, s]));
+    const customTags = shared("voice-agent.tags") ?? {};
+    const resolvedTags = shared("voice-agent.resolved_tags") ?? {};
+    const autoTags = shared("voice-agent.auto_tags") ?? {};
+    const codeOf = (addr) => resolvedTags[addr] || customTags[addr] || autoTags[addr] || "";
     const selectedAgent = this.target === "default" ? null : list.find((a) => a.address === this.target);
+    const selCode = selectedAgent ? codeOf(selectedAgent.address) : "";
     const triggerLabel = selectedAgent
-      ? `${selectedAgent.space_name} (${selectedAgent.address})`
+      ? `${selCode ? `[${selCode}] ` : ""}${selectedAgent.space_name} (${selectedAgent.address})`
       : "Everyone (default)";
     const customCount = Object.keys(voices).filter((k) => k !== "default" && list.some((a) => a.address === k)).length;
 
@@ -243,9 +255,10 @@ export default class VoiceAgentVoices extends View {
         const sp = spaceMap.get(a.space);
         const machine = sp?.machine ?? "This computer";
         const ownVoice = voices[a.address]?.split(":").pop() ?? "";
+        const code = codeOf(a.address);
         return {
           id: a.address,
-          title: a.space_name,
+          title: code ? `[${code}] ${a.space_name}` : a.space_name,
           sub: `${a.program?.name ?? a.app ?? "agent"} \u00b7 ${machine} \u00b7 ${a.address}`,
           badge: ownVoice,
         };

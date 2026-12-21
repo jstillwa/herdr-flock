@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Microphone input for the Herdr voice-agent mod.
 
-listen.py start     start recording (prints {"mic": <source>})
-listen.py stop      stop recording and transcribe via Bifrost/Gemini (prints {"text": ...})
-listen.py cancel    stop recording and throw it away
-listen.py warmup    check mic and API readiness
+listen.py start [--session ID]     start recording (prints {"mic": <source>})
+listen.py stop [--phrase TEXT]    stop recording and transcribe via Bifrost/Gemini (prints {"text": ...})
+listen.py cancel [--session ID]   stop recording and throw it away
+listen.py warmup                  check mic and API readiness
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bifrost_common
+import voice_routing
 
 DATA = bifrost_common.data_dir()
 STATE = os.path.join(DATA, "state")
@@ -28,6 +29,8 @@ MODELS = os.path.join(DATA, "models")
 WAV = os.path.join(STATE, "recording.wav")
 PID = os.path.join(STATE, "recording.pid")
 SESSION = os.path.join(STATE, "recording.session")
+ROSTER = os.path.join(STATE, "roster.json")
+WAKE_JSON = os.path.join(STATE, "wake.json")
 CANCELED_SESSIONS = os.path.join(STATE, "canceled-sessions.json")
 LOCK = os.path.join(STATE, "listen.lock")
 _MAX_CANCELED_SESSIONS = 32
@@ -333,6 +336,69 @@ def _transcribe_bifrost(wav_bytes: bytes, lang: str | None) -> str:
     return bifrost_common.gemini_transcribe(wav_bytes, language=lang)
 
 
+def _transcribe_bifrost_routed(
+    wav_bytes: bytes,
+    lang: str | None,
+    roster: dict | None,
+    wake_phrases: tuple[str, ...] | list[str] = (),
+) -> dict:
+    if len(wav_bytes) < 5000:
+        return voice_routing.default_route_result("", wake_phrases)
+    if voice_routing.has_active_roster(roster):
+        return bifrost_common.gemini_transcribe_routed(
+            wav_bytes,
+            roster,
+            wake_phrases=wake_phrases,
+            language=lang,
+        )
+    raw = bifrost_common.gemini_transcribe(wav_bytes, language=lang)
+    return voice_routing.default_route_result(raw, wake_phrases)
+
+
+def transcribe_wav_bytes_routed(
+    wav_bytes: bytes,
+    roster: dict | None = None,
+    wake_phrases: tuple[str, ...] | list[str] = (),
+) -> dict:
+    """Transcribe WAV bytes with optional roster-aware callsign routing."""
+    engine = os.environ.get("HERDR_VOICE_STT_ENGINE", "bifrost").lower()
+    lang = os.environ.get("HERDR_VOICE_LANGUAGE") or None
+    if roster is None:
+        roster = voice_routing.load_roster(ROSTER)
+    if engine == "whisper":
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tf.write(wav_bytes)
+            tmp_path = tf.name
+        try:
+            raw_text = transcribe_audio(tmp_path)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return voice_routing.parse_transcript_route(raw_text, roster, wake_phrases)
+    return _transcribe_bifrost_routed(wav_bytes, lang, roster, wake_phrases)
+
+
+def transcribe_audio_routed(
+    wav_path: str,
+    roster: dict | None = None,
+    wake_phrases: tuple[str, ...] | list[str] = (),
+) -> dict:
+    """Transcribe a WAV file on disk with optional roster-aware callsign routing."""
+    engine = os.environ.get("HERDR_VOICE_STT_ENGINE", "bifrost").lower()
+    lang = os.environ.get("HERDR_VOICE_LANGUAGE") or None
+    if roster is None:
+        roster = voice_routing.load_roster(ROSTER)
+    if engine == "whisper":
+        raw_text = transcribe_audio(wav_path)
+        return voice_routing.parse_transcript_route(raw_text, roster, wake_phrases)
+    with open(wav_path, "rb") as f:
+        return _transcribe_bifrost_routed(f.read(), lang, roster, wake_phrases)
+
+
 def transcribe_wav_bytes(wav_bytes: bytes) -> str:
     engine = os.environ.get("HERDR_VOICE_STT_ENGINE", "bifrost").lower()
     lang = os.environ.get("HERDR_VOICE_LANGUAGE") or None
@@ -367,15 +433,32 @@ def transcribe_audio(wav_path: str) -> str:
         return _transcribe_bifrost(f.read(), lang)
 
 
-def stop() -> None:
+def _load_configured_wake_phrases(cli_phrase: str | None = None) -> list[str]:
+    if cli_phrase and cli_phrase.strip():
+        return voice_routing.expand_wake_phrases(cli_phrase)
+    wake_state = bifrost_common.read_json(WAKE_JSON)
+    if isinstance(wake_state, dict):
+        phrases = wake_state.get("phrases")
+        if isinstance(phrases, list):
+            cleaned = [str(p).strip() for p in phrases if str(p).strip()]
+            if cleaned:
+                return voice_routing.expand_wake_phrases(", ".join(cleaned))
+        phrase = wake_state.get("phrase")
+        if isinstance(phrase, str) and phrase.strip():
+            return voice_routing.expand_wake_phrases(phrase)
+    return voice_routing.expand_wake_phrases(voice_routing.DEFAULT_WAKE_PHRASE)
+
+
+def stop(phrase: str | None = None) -> None:
     with _listen_lock():
         stopped = end_recording(signal.SIGINT)
     if not stopped or not os.path.exists(WAV):
         print(json.dumps({"text": "", "error": "not recording"}))
         return
+    wake_phrases = _load_configured_wake_phrases(phrase)
     try:
-        text = transcribe_audio(WAV)
-        print(json.dumps({"text": text}))
+        result = transcribe_audio_routed(WAV, wake_phrases=wake_phrases)
+        print(json.dumps(result))
     except Exception as e:
         print(json.dumps({"text": "", "error": str(e)}), file=sys.stderr)
         print(json.dumps({"text": ""}))
@@ -414,8 +497,8 @@ def warmup() -> None:
     print(f"transcription ready via API ({os.environ.get('HERDR_VOICE_STT_MODEL', bifrost_common.DEFAULT_STT_MODEL)})")
 
 
-def _parse_session_arg(rest: list[str]) -> str | None:
-    if rest[:1] == ["--session"] and len(rest) == 2 and rest[1].strip():
+def _parse_flag_arg(rest: list[str], flag: str) -> str | None:
+    if rest[:1] == [flag] and len(rest) == 2 and rest[1].strip():
         return rest[1].strip()
     if rest:
         print(__doc__, file=sys.stderr)
@@ -427,11 +510,11 @@ def main() -> None:
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     rest = sys.argv[2:]
     if cmd == "start":
-        start(_parse_session_arg(rest))
+        start(_parse_flag_arg(rest, "--session"))
     elif cmd == "stop":
-        stop()
+        stop(_parse_flag_arg(rest, "--phrase"))
     elif cmd == "cancel":
-        cancel(_parse_session_arg(rest))
+        cancel(_parse_flag_arg(rest, "--session"))
     elif cmd == "warmup":
         warmup()
     else:

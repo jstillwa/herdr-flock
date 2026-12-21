@@ -7,6 +7,24 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-21
+
+### Added
+
+- Add on-device `sherpa-onnx` hands-free wake-word listening for `plugins/voice-agent/` (`wake.py`, `wake_setup.py`, `wake.js`, `voice-agent-voices/main.js`, PR #13) with echo pausing, barge-in mode, `ok herdr` preset support, and bounded `0600` diagnostics (`state/wake.log`, `state/wake-stderr.log`).
+- Add stable per-agent spoken callsigns (`Alpha`, `Bravo`, `Delta`, ..., editable to custom codes such as `TLC`), outbound callsign speech prefixes (`Announce callsign` toggle), clickable banner `To: <CODE>` target indicator/highlight, wake-hit target locking, and single-call Gemini roster-aware speech routing (`voice_routing.py`, `callsigns.js`, `bifrost_common.py`, `listen.py`, `banner.js`, `voice-agent-agents/main.js`) with safe low-confidence refusal (`"I couldn't find the window you wanted"`).
+- Add `docs/PLAN-Review-Swarm-Remediation.md` and `.project/Reports/REPORT-2026-12-21-Voice-Agent-Wake-AGC-Callsigns-And-Playback-Lock.md`.
+
+### Changed
+
+- Remediate 260 verified `review-swarm` findings across 70 system invariants across CLI, Hub, mods, ops, and voice-agent (Waves 0-3, PR #14), including gating ancestor `.env` credential walks in `plugins/voice-agent/bin/bifrost_common.py` behind `HERDR_VOICE_ALLOW_DOTENV`.
+- Update `.agent/project/REF/REF-Herdr-Flock-Architecture-Invariants.md` with Voice Agent AGC/KWS, OS playback lock, roster routing, and `.env` isolation lessons learned.
+
+### Fixed
+
+- Fix missed live macOS wake-word detections by adding noise-gated `StreamingAGC` with windowed stationary-floor adaptation (`estimate_stationary_floor` in `wake_setup.py`), synchronizing JS and Python default KWS thresholds to `0.15` (`Strict 0.25`, `Balanced 0.15`, `Sensitive 0.10`), pruning high-FP aliases (`"header"`, `"harder"`, `"herd her"`), and isolating `--test-wav` from live `state/wake-keywords.txt`.
+- Fix simultaneous overlapping voice playback by enforcing an OS-level exclusive playback mutex (`state/say.lock`) in `plugins/voice-agent/bin/say.py`, claiming `now.json` before TTS synthesis, adding `state/say-canceled.json`, unique `--preview` job IDs, tracked `player_pid` / Windows tree cleanup, and `stopGate` + external preemption recovery in `plugins/voice-agent/mods/voice-agent/main.js`.
+
 ## [0.5.0] - 2026-12-18
 
 ### Added
