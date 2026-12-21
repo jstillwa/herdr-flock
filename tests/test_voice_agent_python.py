@@ -520,12 +520,14 @@ def test_read_last_input_file_and_symlink_rejection(tmp_path: Path, monkeypatch:
     in_file = tmp_path / "scrollback.txt"
     in_file.write_text("Assistant reply: build succeeded and all checks pass.\n", encoding="utf-8")
 
+    iso_env = {"PATH": "", "HOME": str(tmp_path), "HERDR_VOICE_HOME": str(tmp_path / "vh")}
     ok = subprocess.run(
         [sys.executable, str(script), "--input-file", str(in_file)],
         capture_output=True,
         text=True,
         check=False,
-        env={"PATH": "", "HOME": str(tmp_path), "HERDR_VOICE_HOME": str(tmp_path / "vh")},
+        cwd=tmp_path,
+        env=iso_env,
         timeout=15,
     )
     assert ok.returncode == 0, ok.stderr
@@ -540,6 +542,8 @@ def test_read_last_input_file_and_symlink_rejection(tmp_path: Path, monkeypatch:
             capture_output=True,
             text=True,
             check=False,
+            cwd=tmp_path,
+            env=iso_env,
             timeout=15,
         )
         assert bad_link.returncode == 2
@@ -550,6 +554,8 @@ def test_read_last_input_file_and_symlink_rejection(tmp_path: Path, monkeypatch:
         capture_output=True,
         text=True,
         check=False,
+        cwd=tmp_path,
+        env=iso_env,
         timeout=15,
     )
     assert bad_dir.returncode == 2
