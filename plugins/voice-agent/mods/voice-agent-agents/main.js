@@ -3,6 +3,34 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { agents, checking, focused, spaces, theme, run, shared, setShared, props, closeOverlay } from "herdr";
 
 const ICON = (name) => `mods/voice-agent/${name}.svg`;
+const MAX_TAG_LEN = 16;
+
+function normalizeTag(raw) {
+  const cleaned = String(raw ?? "")
+    .replace(/[^A-Za-z0-9 -]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_TAG_LEN)
+    .trim();
+  if (!cleaned) return "";
+  if (/[a-z]/.test(cleaned) && cleaned === cleaned.toLowerCase()) {
+    return cleaned.replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+  }
+  return cleaned;
+}
+
+function validateTag(raw, address, resolvedTags) {
+  const tag = normalizeTag(raw);
+  if (!tag) return { ok: false, tag: "", error: "Callsign cannot be empty" };
+  const needle = tag.toLowerCase();
+  for (const [otherAddr, otherCode] of Object.entries(resolvedTags ?? {})) {
+    if (otherAddr === address) continue;
+    if (String(otherCode ?? "").trim().toLowerCase() === needle) {
+      return { ok: false, tag, error: `"${tag}" is already used by ${otherAddr}` };
+    }
+  }
+  return { ok: true, tag, error: null };
+}
 
 const SCOPES = [
   { id: "selected", label: "Selected", tip: "Only checked agents speak (new agents start off)" },
@@ -14,7 +42,10 @@ export default class VoiceAgentAgents extends View {
   init(_props, cx) {
     this.filter = "";
     this.cursor = 0;
-    this.input = InputState.new({ placeholder: "Filter by space, tab, program, machine, or id\u2026" });
+    this.editingTagAddr = null;
+    this.tagError = "";
+    this.input = InputState.new({ placeholder: "Filter by callsign, space, tab, program, machine, or id\u2026" });
+    this.tagInput = InputState.new({ placeholder: "Custom callsign (e.g. TLC)" });
     this.handle = cx.focus_handle();
 
     if (checking()) return;
@@ -28,6 +59,13 @@ export default class VoiceAgentAgents extends View {
       const items = this.filteredAgents();
       const target = items[this.cursor];
       if (target) this.toggleAgent(target.address, cx);
+    });
+    this.tagInput.on("change", (_e, cx) => {
+      if (this.tagError) this.tagError = "";
+      cx.notify();
+    });
+    this.tagInput.on("submit", (_e, cx) => {
+      if (this.editingTagAddr) this.saveTag(this.editingTagAddr, this.tagInput.value(), cx);
     });
     this.input.focus();
     cx.timer.after(150, () => this.input.focus());
@@ -44,6 +82,77 @@ export default class VoiceAgentAgents extends View {
 
   onMap() {
     return shared("voice-agent.on") ?? {};
+  }
+
+  resolvedTagMap() {
+    const custom = shared("voice-agent.tags") ?? {};
+    const resolved = shared("voice-agent.resolved_tags") ?? {};
+    const auto = shared("voice-agent.auto_tags") ?? {};
+    const merged = {};
+    for (const a of agents()) {
+      const code = custom[a.address] || resolved[a.address] || auto[a.address] || "";
+      if (code) merged[a.address] = code;
+    }
+    return merged;
+  }
+
+  startEditTag(addr, cx) {
+    const custom = shared("voice-agent.tags") ?? {};
+    this.editingTagAddr = addr;
+    this.tagError = "";
+    this.tagInput.set_value(custom[addr] ?? "");
+    this.tagInput.focus();
+    cx.notify();
+  }
+
+  cancelEditTag(cx) {
+    this.editingTagAddr = null;
+    this.tagError = "";
+    this.input.focus();
+    cx.notify();
+  }
+
+  saveTag(addr, raw, cx) {
+    if (!addr) return;
+    const trimmed = String(raw ?? "").trim();
+    const nextTags = { ...(shared("voice-agent.tags") ?? {}) };
+    const nextResolved = { ...(shared("voice-agent.resolved_tags") ?? {}) };
+    const auto = shared("voice-agent.auto_tags") ?? {};
+    if (!trimmed) {
+      delete nextTags[addr];
+      if (auto[addr]) nextResolved[addr] = auto[addr];
+      else delete nextResolved[addr];
+      setShared("voice-agent.tags", nextTags);
+      setShared("voice-agent.resolved_tags", nextResolved);
+      this.editingTagAddr = null;
+      this.tagError = "";
+      cx.notify();
+      return;
+    }
+    const res = validateTag(trimmed, addr, this.resolvedTagMap());
+    if (!res.ok) {
+      this.tagError = res.error;
+      cx.notify();
+      return;
+    }
+    nextTags[addr] = res.tag;
+    nextResolved[addr] = res.tag;
+    setShared("voice-agent.tags", nextTags);
+    setShared("voice-agent.resolved_tags", nextResolved);
+    this.editingTagAddr = null;
+    this.tagError = "";
+    cx.notify();
+  }
+
+  togglePinTarget(addr, cx) {
+    const cur = shared("voice-agent.command_target");
+    setShared("voice-agent.command_target", cur === addr ? null : addr);
+    cx.notify();
+  }
+
+  clearPinnedTarget(cx) {
+    setShared("voice-agent.command_target", null);
+    cx.notify();
   }
 
   focusedAddress() {
@@ -115,12 +224,14 @@ export default class VoiceAgentAgents extends View {
 
   enrichedAgents() {
     const spaceMap = new Map(spaces().map((s) => [s.id, s]));
+    const tagMap = this.resolvedTagMap();
     const fAddr = this.focusedAddress();
     return agents().map((a) => {
       const sp = spaceMap.get(a.space);
       const machine = sp?.machine ?? null;
       return {
         ...a,
+        code: tagMap[a.address] ?? "",
         machine,
         machineLabel: machine ?? "This computer",
         branch: sp?.branch ?? null,
@@ -135,6 +246,7 @@ export default class VoiceAgentAgents extends View {
     if (!q) return items;
     return items.filter((a) => {
       const hay = [
+        a.code,
         a.space_name,
         a.tab_name,
         a.pane_name ?? "",
@@ -163,12 +275,130 @@ export default class VoiceAgentAgents extends View {
       .child(status === "idle" ? "\u25cb" : "\u25cf");
   }
 
+  renderAgentRow(a, { t, active, highlighted, pinnedTarget, voices }) {
+    const isPinned = pinnedTarget === a.address;
+    const isEditing = this.editingTagAddr === a.address;
+    const customVoice = voices[a.address]?.split(":").pop() ?? "";
+    const progName = a.program?.name ?? a.app ?? "agent";
+    const rawTitle = (a.title ?? "").trim();
+    const tabPart = a.pane_name || (a.tab_name && a.tab_name.toLowerCase() !== progName.toLowerCase() && a.tab_name !== String(a.tab_index) ? a.tab_name : "");
+    const titlePart = rawTitle && rawTitle.toLowerCase() !== progName.toLowerCase() && rawTitle.toLowerCase() !== a.space_name.toLowerCase() ? rawTitle : "";
+    const meta = [progName, tabPart, titlePart, a.address, customVoice].filter(Boolean).join(" \u00b7 ");
+
+    const rowMain = h_flex()
+      .id(`ag-${a.address}`)
+      .flex_shrink_0()
+      .px(8)
+      .py(6)
+      .gap(6)
+      .items_center()
+      .rounded(7)
+      .border(1)
+      .cursor_pointer()
+      .border_color(active ? t.accent : highlighted ? t.input : t.border)
+      .bg(active ? t.selected : highlighted ? t.hover : t.surface)
+      .hover((s) => s.bg(active ? t.selected : t.hover))
+      .on_click((_e, cx) => this.toggleAgent(a.address, cx))
+      .child(
+        h_flex().flex_shrink_0().size(16).rounded(4).border(1).items_center().justify_center()
+          .border_color(active ? t.accent : t.input).bg(active ? t.accent : t.background)
+          .when(active, (el) => el.child(svg(ICON("check")).size(10).text_color(t.accent_foreground))),
+      )
+      .child(this.renderStatusGlyph(t, a.status))
+      .when(Boolean(a.program?.icon), (el) =>
+        el.child(a.program.tint ? svg(a.program.icon).size(13).flex_shrink_0().text_color(t.muted) : image(a.program.icon).size(13).flex_shrink_0()),
+      )
+      .child(
+        v_flex().flex_1().min_w(0).gap(1)
+          .child(
+            h_flex().gap(5).items_center()
+              .child(
+                div().id(`tag-${a.address}`).flex_shrink_0().px(5).py(1).rounded(4).border(1).cursor_pointer()
+                  .border_color(isEditing ? t.accent : t.border)
+                  .bg(isEditing ? t.accent : t.raised)
+                  .text_size(10).font_semibold()
+                  .text_color(isEditing ? t.accent_foreground : t.foreground)
+                  .tooltip("Edit voice callsign (leave blank to revert to auto)")
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.startEditTag(a.address, cx);
+                  })
+                  .child(a.code ? `[${a.code}]` : "Tag"),
+              )
+              .child(
+                div().truncate().text_size(12.5).when(active || a.isFocused, (d) => d.font_semibold()).text_color(t.foreground).child(a.space_name),
+              )
+              .when(a.isFocused, (el) =>
+                el.child(
+                  div().flex_shrink_0().px(5).py(1).rounded(4).bg(t.accent).text_size(9.5).font_semibold().text_color(t.accent_foreground).child("Focused"),
+                ),
+              ),
+          )
+          .child(div().truncate().text_size(11).text_color(t.muted).child(meta)),
+      )
+      .child(
+        div().id(`target-${a.address}`).flex_shrink_0().px(6).py(2).rounded(5).border(1).cursor_pointer()
+          .text_size(10.5).font_semibold()
+          .border_color(isPinned ? t.accent : t.border)
+          .bg(isPinned ? t.accent : t.raised)
+          .text_color(isPinned ? t.accent_foreground : t.muted)
+          .tooltip(isPinned ? "Pinned voice target. Click to unpin (return to Auto)" : `Pin ${a.space_name} as voice command target`)
+          .hover((s) => s.bg(isPinned ? t.accent : t.hover))
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            this.togglePinTarget(a.address, cx);
+          })
+          .child("Target"),
+      )
+      .child(
+        div().id(`jump-${a.address}`).flex_shrink_0().px(5).py(2).rounded(5).cursor_pointer()
+          .text_size(10.5).text_color(t.dim)
+          .tooltip(`Jump to ${a.space_name} (${a.address})`)
+          .hover((s) => s.bg(t.raised).text_color(t.foreground))
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            this.close();
+            run("agent.focus", { terminal: a.address });
+          })
+          .child("Focus"),
+      );
+
+    if (!isEditing) return rowMain;
+    return v_flex().id(`ag-wrap-${a.address}`).flex_shrink_0().gap(4)
+      .child(rowMain)
+      .child(
+        v_flex().px(8).py(5).gap(4).rounded(6).border(1).border_color(t.accent).bg(t.background)
+          .child(
+            h_flex().gap(6).items_center()
+              .child(h_flex().flex_1().h(26).px(6).items_center().rounded(5).border(1).border_color(t.input).bg(t.surface)
+                .child(Input.new(this.tagInput).w_full().h_full().text_size(11.5).text_color(t.foreground)))
+              .child(div().id(`tag-save-${a.address}`).px(8).py(3).rounded(5).cursor_pointer().bg(t.solid).text_size(11).font_semibold().text_color(t.solid_foreground)
+                .tooltip("Save callsign (empty reverts to auto)")
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  this.saveTag(a.address, this.tagInput.value(), cx);
+                })
+                .child("Save"))
+              .child(div().id(`tag-cancel-${a.address}`).px(7).py(3).rounded(5).cursor_pointer().border(1).border_color(t.border).bg(t.surface).text_size(11).text_color(t.muted)
+                .tooltip("Cancel editing callsign")
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  this.cancelEditTag(cx);
+                })
+                .child("Cancel")),
+          )
+          .when(Boolean(this.tagError), (el) => el.child(div().text_size(10.5).text_color(t.blocked).child(this.tagError))),
+      );
+  }
+
   render() {
     const t = theme();
     const sc = this.scope();
     const all = this.enrichedAgents();
     const filtered = this.filteredAgents();
     const voices = shared("voice-agent.voices") ?? {};
+    const rawPinned = shared("voice-agent.command_target");
+    const pinnedTarget = rawPinned && all.some((a) => a.address === rawPinned) ? rawPinned : null;
     const fAddr = this.focusedAddress();
     const activeCount = all.filter((a) => this.isAgentActive(a.address)).length;
     if (this.cursor >= filtered.length) this.cursor = Math.max(0, filtered.length - 1);
@@ -240,107 +470,7 @@ export default class VoiceAgentAgents extends View {
         const idx = flatIdx++;
         const active = this.isAgentActive(a.address);
         const highlighted = this.filter.trim().length > 0 && idx === this.cursor;
-        const customVoice = voices[a.address]?.split(":").pop() ?? "";
-        const progName = a.program?.name ?? a.app ?? "agent";
-        const rawTitle = (a.title ?? "").trim();
-        const tabPart = a.pane_name || (a.tab_name && a.tab_name.toLowerCase() !== progName.toLowerCase() && a.tab_name !== String(a.tab_index) ? a.tab_name : "");
-        const titlePart = rawTitle && rawTitle.toLowerCase() !== progName.toLowerCase() && rawTitle.toLowerCase() !== a.space_name.toLowerCase() ? rawTitle : "";
-        const meta = [progName, tabPart, titlePart, a.address, customVoice].filter(Boolean).join(" \u00b7 ");
-
-        rows.push(
-          h_flex()
-            .id(`ag-${a.address}`)
-            .flex_shrink_0()
-            .px(8)
-            .py(6)
-            .gap(8)
-            .items_center()
-            .rounded(7)
-            .border(1)
-            .cursor_pointer()
-            .border_color(active ? t.accent : highlighted ? t.input : t.border)
-            .bg(active ? t.selected : highlighted ? t.hover : t.surface)
-            .hover((s) => s.bg(active ? t.selected : t.hover))
-            .on_click((_e, cx) => this.toggleAgent(a.address, cx))
-            .child(
-              h_flex()
-                .flex_shrink_0()
-                .size(16)
-                .rounded(4)
-                .border(1)
-                .items_center()
-                .justify_center()
-                .border_color(active ? t.accent : t.input)
-                .bg(active ? t.accent : t.background)
-                .when(active, (el) => el.child(svg(ICON("check")).size(10).text_color(t.accent_foreground))),
-            )
-            .child(this.renderStatusGlyph(t, a.status))
-            .when(Boolean(a.program?.icon), (el) =>
-              el.child(
-                a.program.tint
-                  ? svg(a.program.icon).size(13).flex_shrink_0().text_color(t.muted)
-                  : image(a.program.icon).size(13).flex_shrink_0(),
-              ),
-            )
-            .child(
-              v_flex()
-                .flex_1()
-                .min_w(0)
-                .gap(1)
-                .child(
-                  h_flex()
-                    .gap(6)
-                    .items_center()
-                    .child(
-                      div()
-                        .truncate()
-                        .text_size(12.5)
-                        .when(active || a.isFocused, (d) => d.font_semibold())
-                        .text_color(t.foreground)
-                        .child(a.space_name),
-                    )
-                    .when(a.isFocused, (el) =>
-                      el.child(
-                        div()
-                          .flex_shrink_0()
-                          .px(5)
-                          .py(1)
-                          .rounded(4)
-                          .bg(t.accent)
-                          .text_size(9.5)
-                          .font_semibold()
-                          .text_color(t.accent_foreground)
-                          .child("Focused"),
-                      ),
-                    ),
-                )
-                .child(
-                  div()
-                    .truncate()
-                    .text_size(11)
-                    .text_color(t.muted)
-                    .child(meta),
-                ),
-            )
-            .child(
-              div()
-                .id(`jump-${a.address}`)
-                .flex_shrink_0()
-                .px(6)
-                .py(2)
-                .rounded(5)
-                .text_size(10.5)
-                .text_color(t.dim)
-                .tooltip(`Jump to ${a.space_name} (${a.address})`)
-                .hover((s) => s.bg(t.raised).text_color(t.foreground))
-                .on_click((_e, cx) => {
-                  cx.stop_propagation();
-                  this.close();
-                  run("agent.focus", { terminal: a.address });
-                })
-                .child("Focus"),
-            ),
-        );
+        rows.push(this.renderAgentRow(a, { t, active, highlighted, pinnedTarget, voices }));
       }
     }
 
@@ -350,7 +480,8 @@ export default class VoiceAgentAgents extends View {
         ? `All ${all.length} agents on`
         : `${activeCount} of ${all.length} on`;
 
-    const listHeight = Math.min(340, Math.max(96, groups.length * 26 + filtered.length * 48 + 12));
+    const extraEditH = this.editingTagAddr ? (this.tagError ? 58 : 42) : 0;
+    const listHeight = Math.min(360, Math.max(96, groups.length * 26 + filtered.length * 48 + extraEditH + 12));
 
     return v_flex()
       .id("agents-picker")
@@ -363,11 +494,12 @@ export default class VoiceAgentAgents extends View {
       .text_color(t.foreground)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
-          this.close();
+          if (this.editingTagAddr) this.cancelEditTag(cx);
+          else this.close();
           cx.stop_propagation();
           return;
         }
-        if (!filtered.length) return;
+        if (this.editingTagAddr || !filtered.length) return;
         if (e.key === "down") {
           this.cursor = (this.cursor + 1) % filtered.length;
           cx.stop_propagation();
@@ -445,7 +577,10 @@ export default class VoiceAgentAgents extends View {
           .items_center()
           .child(actionBtn("act-focused", "Only focused", "Enable only the currently focused agent", (cx) => this.onlyFocused(cx), !fAddr))
           .child(actionBtn("act-shown", this.filter.trim() ? `Enable shown (${filtered.length})` : "Enable all", "Turn on all listed agents", (cx) => this.selectShown(cx), filtered.length === 0))
-          .child(actionBtn("act-clear", "Clear all", "Turn all agents off", (cx) => this.clearAll(cx), sc === "selected" && activeCount === 0)),
+          .child(actionBtn("act-clear", "Clear all", "Turn all agents off", (cx) => this.clearAll(cx), sc === "selected" && activeCount === 0))
+          .when(Boolean(pinnedTarget), (el) =>
+            el.child(actionBtn("act-auto-target", "Auto target", "Unpin voice command target and follow focused agent", (cx) => this.clearPinnedTarget(cx))),
+          ),
       )
       .child(
         v_flex()

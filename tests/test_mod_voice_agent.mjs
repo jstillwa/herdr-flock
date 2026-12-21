@@ -6,11 +6,22 @@ import { resetHerdrTestEnv, findById, collectText } from "./_mod_test_helpers.mj
 
 const voiceAgentMod = await import("../plugins/voice-agent/mods/voice-agent/main.js");
 const voiceBannerMod = await import("../plugins/voice-agent/mods/voice-agent/banner.js");
+const voiceCallsignsMod = await import("../plugins/voice-agent/mods/voice-agent/callsigns.js");
+const voicePlatformMod = await import("../plugins/voice-agent/mods/voice-agent/platform.js");
 const voiceAgentsMod = await import("../plugins/voice-agent/mods/voice-agent-agents/main.js");
 const voiceVoicesMod = await import("../plugins/voice-agent/mods/voice-agent-voices/main.js");
 
 const VoiceAgent = voiceAgentMod.default;
-const { describeAgentsChip } = voiceBannerMod;
+const { describeAgentsChip, describeTargetChip } = voiceBannerMod;
+const {
+  CALLSIGN_POOL,
+  normalizeTag,
+  validateTag,
+  syncCallsigns,
+  formatSpokenCallsign,
+  formatSpokenSentences,
+  buildRosterPayload,
+} = voiceCallsignsMod;
 const VoiceAgentAgents = voiceAgentsMod.default;
 const VoiceAgentVoices = voiceVoicesMod.default;
 
@@ -182,7 +193,7 @@ test("Read last extracts terminal output and triggers speech even when agent is 
   assert.equal(env.hcCalls.some((c) => c.args[0] === "read" && c.args[1] === "t1"), true);
   assert.equal(env.execCalls.some((c) => c.args?.[0]?.endsWith("read_last.py")), true);
   assert.ok(view.current);
-  assert.equal(view.current.sentences[0], "Finished cleanly.");
+  assert.equal(view.current.sentences[0], "Alpha. Finished cleanly.");
   assert.equal(view.lastReply?.summarized, true);
 
   // Read all replays the full extracted reply without needing agent enabled
@@ -367,7 +378,7 @@ test("Universal hc watcher auto-reads enabled agent on working -> done and worki
   assert.equal(env.hcCalls.some((c) => c.args[0] === "read" && c.args[1] === "remote-1/t2"), true);
   assert.ok(view.current);
   assert.equal(view.current.terminal, "remote-1/t2");
-  assert.equal(view.current.sentences[0], "Summary 1.");
+  assert.equal(view.current.sentences[0], "Bravo. Summary 1.");
   assert.equal(view.lastReply?.summarized, true);
 
   // Status flicker with identical reply text must NOT re-read
@@ -387,7 +398,7 @@ test("Universal hc watcher auto-reads enabled agent on working -> done and worki
   view.pollAgentTransitions(env.createCx());
   await env.flushSpawns();
   assert.ok(view.current);
-  assert.equal(view.current.sentences[0], "Summary 2.");
+  assert.equal(view.current.sentences[0], "Bravo. Summary 2.");
 });
 
 test("Universal hc watcher skips disabled agents and deduplicates against local Claude spool hooks", async () => {
@@ -538,7 +549,7 @@ test("Focused agent working -> idle and fast turn++ auto-read while done -> idle
   assert.equal(env.hcCalls[0].args[1], "t1");
   assert.ok(view.current);
   assert.equal(view.current.terminal, "t1");
-  assert.equal(view.current.sentences[0], "Focused full reply 1.");
+  assert.equal(view.current.sentences[0], "Alpha. Focused full reply 1.");
 
   // Fast sub-second turn between polls: status remains "idle" on both ticks, but turn advances 11 -> 12
   view.current = null;
@@ -549,7 +560,7 @@ test("Focused agent working -> idle and fast turn++ auto-read while done -> idle
 
   assert.ok(view.current);
   assert.equal(view.current.terminal, "t1");
-  assert.equal(view.current.sentences[0], "Focused full reply 2.");
+  assert.equal(view.current.sentences[0], "Alpha. Focused full reply 2.");
 
   // Looking at an already-done agent flips its status done -> idle without incrementing turn: must NOT read
   view.current = null;
@@ -969,4 +980,451 @@ test("describeAgentsChip handles all routing combinations (F-095)", () => {
     label: "Agents: 2 on",
     tip: "Speaking: work (t1), api-service (remote-1/t2). Click to change",
   });
+});
+
+test("callsigns normalize, validate uniqueness, avoid collisions, stay stable, and format for TTS", () => {
+  assert.equal(normalizeTag("  alpha  "), "Alpha");
+  assert.equal(normalizeTag("TLC"), "TLC");
+  assert.equal(normalizeTag("t!l@c__9"), "Tlc9");
+  assert.equal(normalizeTag("   my   app-name-is-way-too-long  "), "My App-Name-Is-W");
+  assert.equal(normalizeTag("!!!"), "");
+
+  assert.deepEqual(validateTag("tlc", "t2", { t1: "TLC", t2: "Bravo" }), {
+    ok: false,
+    tag: "Tlc",
+    error: '"Tlc" is already used by t1',
+  });
+  assert.deepEqual(validateTag("TLC", "t1", { t1: "TLC", t2: "Bravo" }), {
+    ok: true,
+    tag: "TLC",
+    error: null,
+  });
+  assert.equal(validateTag("   ", "t1", {}).ok, false);
+
+  assert.equal(formatSpokenCallsign("TLC"), "T L C.");
+  assert.equal(formatSpokenCallsign("PWF"), "P W F.");
+  assert.equal(formatSpokenCallsign("BPD"), "B P D.");
+  assert.equal(formatSpokenCallsign("Alpha"), "Alpha.");
+  assert.equal(formatSpokenCallsign("Nova"), "Nova.");
+  assert.equal(formatSpokenCallsign("T25"), "T 25.");
+
+  const manyAgents = Array.from({ length: CALLSIGN_POOL.length + 2 }, (_, idx) => ({ address: `a${idx + 1}` }));
+  const first = syncCallsigns(manyAgents, { a2: "TLC" }, {});
+  assert.equal(first.resolved.a2, "TLC");
+  assert.equal(first.resolved.a1, "Alpha");
+  assert.equal(first.resolved.a3, "Bravo");
+  assert.equal(first.resolved[`a${CALLSIGN_POOL.length + 2}`], "Alpha 2");
+  assert.equal(first.changed, true);
+
+  // Removing a1 keeps a3 as Bravo (no shifting) and prunes a1 from nextAuto
+  const pruned = syncCallsigns([{ address: "a2" }, { address: "a3" }], { a2: "TLC" }, first.nextAuto);
+  assert.equal(pruned.resolved.a2, "TLC");
+  assert.equal(pruned.resolved.a3, "Bravo");
+  assert.equal("a1" in pruned.nextAuto, false);
+  assert.equal(pruned.changed, true);
+
+  // Custom override colliding with another agent's auto tag forces re-assignment without collision
+  const forced = syncCallsigns([{ address: "a1" }, { address: "a2" }], { a2: "Alpha" }, { a1: "Alpha", a2: "Bravo" });
+  assert.equal(forced.resolved.a2, "Alpha");
+  assert.equal(forced.resolved.a1, "Bravo");
+
+  // formatSpokenSentences preserves MAX_CHARS budget and merges short callsign cleanly
+  const { chunks } = voicePlatformMod;
+  const merged = formatSpokenSentences("The download has finished.", "TLC", chunks, 6000);
+  assert.deepEqual(merged, ["T L C. The download has finished."]);
+  const capped = formatSpokenSentences("a".repeat(200), "TLC", chunks, 50);
+  assert.ok(capped.join(" ").length <= 50);
+  assert.ok(capped[0].startsWith("T L C. "));
+});
+
+test("buildRosterPayload signature ignores updated_at and VoiceAgent skips rewriting unchanged roster.json", async () => {
+  const list = sampleAgents();
+  const tags = { t1: "Alpha", "remote-1/t2": "TLC" };
+  const r1 = buildRosterPayload(list, tags, "t1", 1000);
+  const r2 = buildRosterPayload(list, tags, "t1", 9999);
+  assert.equal(r1.signature, r2.signature);
+  assert.deepEqual(r1.payload.agents[1], {
+    address: "remote-1/t2",
+    code: "TLC",
+    space_name: "api-service",
+    tab_name: "1",
+    program: "Claude Code",
+  });
+  const r3 = buildRosterPayload(list, tags, "remote-1/t2", 10000);
+  assert.notEqual(r1.signature, r3.signature);
+
+  const env = resetHerdrTestEnv({
+    agents: list,
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    execImpl: async (_cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  env.sharedMap.set("voice-agent.tags", { "remote-1/t2": "TLC" });
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  const rosterWrites = () => env.writeTextFileCalls.filter((w) => String(w.path).endsWith("state/roster.json"));
+  assert.equal(rosterWrites().length, 1);
+  const parsed = JSON.parse(rosterWrites()[0].text);
+  assert.equal(parsed.default_target, "t1");
+  assert.equal(parsed.agents[0].code, "Alpha");
+  assert.equal(parsed.agents[1].code, "TLC");
+
+  // Unchanged 1s poll must NOT rewrite roster.json
+  view.syncCallsignsAndRoster(env.createCx());
+  await env.flushSpawns();
+  assert.equal(rosterWrites().length, 1);
+
+  // Pinning a target changes signature and triggers a single atomic rewrite
+  view.selectVoiceTarget(env.createCx(), "remote-1/t2");
+  await env.flushSpawns();
+  assert.equal(rosterWrites().length, 2);
+  assert.equal(JSON.parse(rosterWrites()[1].text).default_target, "remote-1/t2");
+});
+
+test("announce_code prefixes replies when enabled, skips when disabled, and system notice preserves lastTerminal", async () => {
+  const saySpecs = [];
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    execImpl: async (_cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      const jobIdx = args?.indexOf("--job") ?? -1;
+      if (jobIdx >= 0) saySpecs.push(JSON.parse(args[jobIdx + 1]));
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  env.sharedMap.set("voice-agent.tags", { "remote-1/t2": "TLC" });
+  env.sharedMap.set("voice-agent.voices", { default: "gemini:Aoede", "remote-1/t2": "gemini:Puck" });
+  env.sharedMap.set("voice-agent.scope", "all");
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  // Default (announce_code undefined -> true) prefixes spoken reply with formatted callsign
+  view.say("remote-1/t2", "The download has finished.", env.createCx());
+  await env.flushSpawns();
+  assert.equal(view.lastTerminal, "remote-1/t2");
+  assert.equal(saySpecs[0].sentences[0], "T L C. The download has finished.");
+  assert.equal(saySpecs[0].voice, "gemini:Puck");
+
+  // System notice bypasses routing, does not overwrite lastTerminal, uses default voice, and adds no prefix
+  view.current = null;
+  env.sharedMap.set("voice-agent.scope", "selected");
+  view.speakNotice(env.createCx(), "I couldn't find the window you wanted.");
+  await env.flushSpawns();
+  assert.equal(view.lastTerminal, "remote-1/t2");
+  assert.equal(saySpecs[1].sentences[0], "I couldn't find the window you wanted.");
+  assert.equal(saySpecs[1].voice, "gemini:Aoede");
+
+  // System notice still respects global mute
+  view.current = null;
+  env.sharedMap.set("voice-agent.muted", true);
+  view.speakNotice(env.createCx(), "Should stay silent.");
+  await env.flushSpawns();
+  assert.equal(saySpecs.length, 2);
+
+  // Turning announce_code off omits prefix
+  env.sharedMap.set("voice-agent.muted", false);
+  env.sharedMap.set("voice-agent.announce_code", false);
+  view.say("remote-1/t2", "No prefix now.", env.createCx(), false, true);
+  await env.flushSpawns();
+  assert.equal(saySpecs[2].sentences[0], "No prefix now.");
+});
+
+test("target() precedence honors pinned command_target and clears exited pins", () => {
+  const list = sampleAgents();
+  const env = resetHerdrTestEnv({
+    agents: list,
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    checking: true,
+  });
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+
+  // Focused wins when unpinned
+  assert.equal(view.target(), "t1");
+
+  // Pinned command_target beats focused
+  env.sharedMap.set("voice-agent.command_target", "remote-1/t2");
+  assert.equal(view.target(), "remote-1/t2");
+
+  // Exited pinned agent is cleared back to null and falls back to focused
+  env.sharedMap.set("voice-agent.command_target", "gone/t99");
+  assert.equal(view.target(), "t1");
+  assert.equal(env.sharedMap.get("voice-agent.command_target"), null);
+
+  // Without focus, falls back to lastTerminal -> first enabled -> first
+  env.focused = null;
+  view.lastTerminal = "remote-1/t2";
+  assert.equal(view.target(), "remote-1/t2");
+  view.lastTerminal = null;
+  env.sharedMap.set("voice-agent.on", { "remote-1/t2": true });
+  assert.equal(view.target(), "remote-1/t2");
+  env.sharedMap.set("voice-agent.on", {});
+  assert.equal(view.target(), "t1");
+});
+
+test("wake target lock and handleRoutedSpeech cover matched send/select/focus, unmatched refusal, and default", async () => {
+  let wakeJson = null;
+  const saySpecs = [];
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+    nextCommandImpl: () => Promise.reject(new Error("stop")),
+    readTextFileImpl: async (p) => (String(p).endsWith("wake.json") ? wakeJson : null),
+    hcImpl: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+    execImpl: async (_cmd, args) => {
+      if (args?.[0]?.endsWith("say.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true, bifrost_key: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("wake.py") && args?.[1] === "--check") {
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+      if (args?.[0]?.endsWith("wake.py") && args?.[1] === "--start") {
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+      const jobIdx = args?.indexOf("--job") ?? -1;
+      if (jobIdx >= 0) saySpecs.push(JSON.parse(args[jobIdx + 1]));
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  env.sharedMap.set("voice-agent.tags", { "remote-1/t2": "TLC" });
+  env.sharedMap.set("voice-agent.wake", true);
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+  await env.flushSpawns();
+
+  // 1. Wake hit locks t1; even if focus moves before transcript, default routes to locked t1
+  wakeJson = JSON.stringify({ state: "capturing", event_id: "w1", kind: "wake" });
+  await view.wake.sync(env.createCx());
+  assert.equal(view.wake.lockedTarget, "t1");
+  const capturingTree = view.render(env.createCx());
+  assert.ok(collectText(capturingTree).join(" ").includes("To [Alpha] work"));
+  env.focused = { space: "remote-1/sp2", tab: "remote-1/tb2", pane: "remote-1/p2", terminal: "remote-1/t2", agent: "remote-1/t2" };
+  wakeJson = JSON.stringify({
+    state: "listening",
+    event_id: "w2",
+    kind: "transcript",
+    route_status: "default",
+    action: "send",
+    text: "run status",
+  });
+  await view.wake.sync(env.createCx());
+  assert.equal(view.wake.lockedTarget, null);
+  assert.deepEqual(env.hcCalls.at(-1).args, ["send", "--json", "t1", "run status"]);
+
+  // 2. matched + send highlights/selects target without focusing pane and delivers stripped text
+  await view.handleRoutedSpeech(env.createCx(), {
+    route_status: "matched",
+    action: "send",
+    target_address: "remote-1/t2",
+    target_code: "TLC",
+    text: "deploy now",
+    raw_text: "TLC deploy now",
+    confidence: 0.95,
+  });
+  assert.equal(env.sharedMap.get("voice-agent.command_target"), "remote-1/t2");
+  assert.equal(env.runCalls.length, 0);
+  assert.deepEqual(env.hcCalls.at(-1).args, ["send", "--json", "remote-1/t2", "deploy now"]);
+
+  // 3. matched + select switches target without calling hc send
+  const sendsBeforeSelect = env.hcCalls.filter((c) => c.args[0] === "send").length;
+  await view.handleRoutedSpeech(env.createCx(), {
+    route_status: "matched",
+    action: "select",
+    target_address: "t1",
+    target_code: "Alpha",
+    text: "",
+  });
+  await env.flushSpawns();
+  assert.equal(env.sharedMap.get("voice-agent.command_target"), "t1");
+  assert.equal(env.runCalls.length, 0);
+  assert.equal(env.hcCalls.filter((c) => c.args[0] === "send").length, sendsBeforeSelect);
+  assert.match(view.heard?.text || "", /Selected \[Alpha\] work/);
+
+  // 4. matched + focus calls run("agent.focus", ...) without hc send when text is empty
+  view.current = null;
+  await view.handleRoutedSpeech(env.createCx(), {
+    route_status: "matched",
+    action: "focus",
+    target_address: "remote-1/t2",
+    target_code: "TLC",
+    text: "",
+  });
+  await env.flushSpawns();
+  assert.deepEqual(
+    env.runCalls.map(({ cmd, args }) => ({ cmd, args })),
+    [{ cmd: "agent.focus", args: { terminal: "remote-1/t2" } }],
+  );
+  assert.equal(env.hcCalls.filter((c) => c.args[0] === "send").length, sendsBeforeSelect);
+
+  // 5. unmatched refuses hc send, flashes error kind, and speaks refusal notice
+  view.current = null;
+  await view.handleRoutedSpeech(env.createCx(), {
+    route_status: "unmatched",
+    action: "send",
+    target_address: null,
+    target_heard: "banana",
+    text: "delete everything",
+    confidence: 0.2,
+  });
+  await env.flushSpawns();
+  assert.equal(env.hcCalls.filter((c) => c.args[0] === "send").length, sendsBeforeSelect);
+  assert.equal(view.heard?.kind, "error");
+  assert.match(view.heard?.text || "", /banana/);
+  assert.match(saySpecs.at(-1)?.sentences?.[0] || "", /couldn't find a window called banana/i);
+});
+
+test("banner renders target chip, [CODE] speaker label, and error flash in blocked color", () => {
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+    checking: true,
+  });
+  env.sharedMap.set("voice-agent.tags", { "remote-1/t2": "TLC" });
+  env.sharedMap.set("voice-agent.command_target", "remote-1/t2");
+  env.sharedMap.set("voice-agent.wake", true);
+
+  const view = new VoiceAgent();
+  view.init({}, env.createCx());
+
+  // Target chip descriptor reflects pinned highlight
+  assert.equal(describeTargetChip({
+    targetAddr: "remote-1/t2",
+    pinnedTarget: "remote-1/t2",
+    code: "TLC",
+    who: () => "api-service",
+    flashActive: false,
+  }).on, true);
+  assert.equal(describeTargetChip({
+    targetAddr: "t1",
+    pinnedTarget: null,
+    code: "Alpha",
+    who: () => "work",
+    flashActive: false,
+  }).on, false);
+
+  // Speaking banner shows [CODE] <space_name>
+  view.current = { id: "j1", terminal: "remote-1/t2", sentences: ["T L C. Done."], index: 0, summary: false };
+  const speakingTree = view.render(env.createCx());
+  const targetBtn = findById(speakingTree, "target-btn");
+  assert.ok(targetBtn);
+  assert.ok(collectText(targetBtn).join(" ").includes("To: TLC"));
+  assert.ok(collectText(speakingTree).join(" ").includes("[TLC] api-service"));
+
+  // Opening target popup shows Auto + live agents with callsigns
+  targetBtn._handlers.click({}, env.createCx());
+  const popupTree = view.render(env.createCx());
+  assert.ok(findById(popupTree, "target-auto"));
+  assert.ok(findById(popupTree, "target-opt-remote-1/t2"));
+  assert.ok(collectText(findById(popupTree, "target-opt-remote-1/t2")).join(" ").includes("TLC"));
+
+  // Error flash uses t.blocked color
+  view.current = null;
+  view.heard = { text: "Couldn't find window \"foo\" \u2014 command not sent", to: null, kind: "error" };
+  const errTree = view.render(env.createCx());
+  assert.ok(collectText(errTree).join(" ").includes("Couldn't find window \"foo\""));
+  const usesBlockedColor = (node) => {
+    if (!node || typeof node !== "object") return false;
+    if ((node._calls || []).some(([m, a]) => m === "text_color" && a?.[0] === env.theme.blocked)) return true;
+    return (node._children || []).some(usesBlockedColor);
+  };
+  assert.equal(usesBlockedColor(errTree), true);
+
+  // Idle wake tag shows arrow to target callsign
+  view.heard = null;
+  const idleTree = view.render(env.createCx());
+  assert.ok(collectText(idleTree).join(" ").includes("Wake: \"hey herdr\" \u2192 TLC"));
+});
+
+test("voice-agent-agents searches callsigns, edits custom tags inline with uniqueness check, and pins target", () => {
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    focused: { space: "sp1", tab: "tb1", pane: "p1", terminal: "t1", agent: "t1" },
+  });
+  env.sharedMap.set("voice-agent.resolved_tags", { t1: "Alpha", "remote-1/t2": "Bravo" });
+  env.sharedMap.set("voice-agent.auto_tags", { t1: "Alpha", "remote-1/t2": "Bravo" });
+
+  const picker = new VoiceAgentAgents();
+  picker.init({}, env.createCx());
+
+  // Callsign badge renders and participates in search filter
+  picker.input.set_value("Bravo");
+  picker.input._emit("change", {}, env.createCx());
+  const filteredTree = picker.render(env.createCx());
+  assert.equal(findById(filteredTree, "ag-t1"), null);
+  assert.ok(findById(filteredTree, "tag-remote-1/t2"));
+
+  // Inline tag edit rejects collision with Alpha, then accepts TLC
+  findById(filteredTree, "tag-remote-1/t2")._handlers.click({}, env.createCx());
+  picker.tagInput.set_value("alpha");
+  picker.tagInput._emit("submit", {}, env.createCx());
+  assert.match(picker.tagError, /already used/i);
+
+  picker.tagInput.set_value("TLC");
+  picker.tagInput._emit("submit", {}, env.createCx());
+  assert.equal(picker.editingTagAddr, null);
+  assert.deepEqual(env.sharedMap.get("voice-agent.tags"), { "remote-1/t2": "TLC" });
+  assert.equal(env.sharedMap.get("voice-agent.resolved_tags")["remote-1/t2"], "TLC");
+
+  // Pin target and clear with Auto target
+  picker.input.set_value("");
+  picker.input._emit("change", {}, env.createCx());
+  const tree2 = picker.render(env.createCx());
+  findById(tree2, "target-remote-1/t2")._handlers.click({}, env.createCx());
+  assert.equal(env.sharedMap.get("voice-agent.command_target"), "remote-1/t2");
+  const tree3 = picker.render(env.createCx());
+  findById(tree3, "act-auto-target")._handlers.click({}, env.createCx());
+  assert.equal(env.sharedMap.get("voice-agent.command_target"), null);
+});
+
+test("voice-agent-voices exposes ok herdr preset, announce callsign toggle, and [CODE] labels", async () => {
+  const env = resetHerdrTestEnv({
+    agents: sampleAgents(),
+    spaces: sampleSpaces(),
+    watchFolderImpl: () => Promise.reject(new Error("stop")),
+  });
+  env.sharedMap.set("voice-agent.resolved_tags", { t1: "Alpha", "remote-1/t2": "TLC" });
+
+  const voicesView = new VoiceAgentVoices();
+  voicesView.init({}, env.createCx());
+  await env.flushSpawns();
+
+  const tree1 = voicesView.render(env.createCx());
+  const okHerdr = findById(tree1, "wake-preset-ok-herdr");
+  assert.ok(okHerdr);
+  okHerdr._handlers.click({}, env.createCx());
+  assert.equal(env.sharedMap.get("voice-agent.wake_phrase"), "ok herdr");
+
+  const announceBtn = findById(tree1, "announce-code");
+  assert.ok(announceBtn);
+  assert.ok(collectText(announceBtn).join(" ").includes("On"));
+  announceBtn._handlers.click({}, env.createCx());
+  assert.equal(env.sharedMap.get("voice-agent.announce_code"), false);
+
+  findById(tree1, "voice-target-trigger")._handlers.click({}, env.createCx());
+  const tree2 = voicesView.render(env.createCx());
+  assert.ok(collectText(findById(tree2, "vt-remote-1/t2")).join(" ").includes("[TLC] api-service"));
 });
