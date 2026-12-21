@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import math
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 from fastapi import Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 
 from herdr_team.core.errors import _BadRequest, _parse_int
 from herdr_team.delivery import DEFAULT_MESSAGE_LEASE_SEC
+from herdr_team.identity import validate_snapshot_envelope
 
 
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes | None:
@@ -185,6 +188,64 @@ def merge_vary_header(headers: dict[str, str], token: str = "Accept-Encoding") -
     return out
 
 
+async def resolve_request_snapshot(
+    ctx: Any,
+    request: Request,
+) -> tuple[dict[str, Any] | None, Any, bool, JSONResponse | None]:
+    """Acquire, validate, and optionally enrich a terminal snapshot from request body or `hc ls`.
+
+    Returns `(snapshot, identity_ctx, has_body, error_response)`.
+    """
+    raw = await request.body()
+    has_body = bool(raw and raw.strip())
+    if has_body:
+        snapshot = await _parse_json_object(request)
+        if ctx.strict_identity:
+            validate_snapshot_envelope(snapshot)
+            id_ctx = await asyncio.to_thread(ctx.resolve_identity_context)
+        else:
+            id_ctx = ctx.identity_context
+        return snapshot, id_ctx, True, None
+
+    snapshot = await asyncio.to_thread(ctx.hc_runner, ["ls", "--all", "--json"])
+    if not isinstance(snapshot, dict):
+        return None, None, False, JSONResponse(status_code=500, content={"detail": "invalid_hc_snapshot"})
+    id_ctx = await asyncio.to_thread(ctx.resolve_identity_context) if ctx.strict_identity else ctx.identity_context
+    if ctx.strict_identity and id_ctx is not None and "identity_version" not in snapshot:
+        snapshot = id_ctx.enrich_snapshot(snapshot)
+    return snapshot, id_ctx, False, None
+
+
+def save_file_then_upsert(
+    ctx: Any,
+    dest_path: Path | None,
+    write_file: Callable[[], Any],
+    upsert: Callable[[], dict[str, Any]],
+) -> dict[str, Any]:
+    """Write a YAML file under `snapshot_lock`, upsert to DB, roll back file on failure, and refresh cache."""
+    with ctx.snapshot_lock:
+        backup: tuple[Path, bytes | None] | None = None
+        if dest_path is not None:
+            prior_bytes = dest_path.read_bytes() if dest_path.is_file() else None
+            backup = (dest_path, prior_bytes)
+            write_file()
+        try:
+            saved = upsert()
+        except BaseException:
+            if backup is not None:
+                saved_path, prior_bytes = backup
+                try:
+                    if prior_bytes is None:
+                        saved_path.unlink(missing_ok=True)
+                    else:
+                        saved_path.write_bytes(prior_bytes)
+                except OSError:
+                    pass
+            raise
+        ctx.refresh_roster_cache_locked()
+    return saved
+
+
 def json_response_maybe_gzip(
     request: Request,
     content: Any,
@@ -197,6 +258,8 @@ def json_response_maybe_gzip(
     cache_key: Any = None,
 ) -> Response:
     """Serialize JSON and gzip it when negotiated via Accept-Encoding and >= min_size."""
+    if gz_cache is not None and gz_cache_lock is None:
+        raise ValueError("gz_cache_lock is required when gz_cache is provided")
     body = json.dumps(
         content,
         ensure_ascii=False,
@@ -207,22 +270,17 @@ def json_response_maybe_gzip(
     accept_vals = request.headers.getlist("accept-encoding")
     if len(body) >= min_size and _accepts_gzip(accept_vals):
         gz_body: bytes | None = None
-        if gz_cache is not None and cache_key is not None:
-            if gz_cache_lock is not None:
-                with gz_cache_lock:
-                    if gz_cache.get("key") == cache_key and gz_cache.get("raw") == body:
-                        gz_body = gz_cache.get("gz")
-            elif gz_cache.get("key") == cache_key and gz_cache.get("raw") == body:
-                gz_body = gz_cache.get("gz")
+        use_cache = gz_cache is not None and cache_key is not None
+        if use_cache:
+            assert gz_cache_lock is not None
+            with gz_cache_lock:
+                if gz_cache.get("key") == cache_key and gz_cache.get("raw") == body:
+                    gz_body = gz_cache.get("gz")
         if gz_body is None:
             gz_body = gzip.compress(body, compresslevel=compresslevel, mtime=0)
-            if gz_cache is not None and cache_key is not None:
-                if gz_cache_lock is not None:
-                    with gz_cache_lock:
-                        gz_cache["key"] = cache_key
-                        gz_cache["raw"] = body
-                        gz_cache["gz"] = gz_body
-                else:
+            if use_cache:
+                assert gz_cache_lock is not None
+                with gz_cache_lock:
                     gz_cache["key"] = cache_key
                     gz_cache["raw"] = body
                     gz_cache["gz"] = gz_body
@@ -252,5 +310,7 @@ __all__ = [
     "format_weak_etag",
     "json_response_maybe_gzip",
     "merge_vary_header",
+    "resolve_request_snapshot",
+    "save_file_then_upsert",
     "validate_chosen_json",
 ]

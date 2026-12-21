@@ -19,7 +19,7 @@ from herdr_team.beads import BeadsError
 from herdr_team.config import TeamConfig
 from herdr_team.core.errors import _BadRequest, _clamp_limit, _parse_bool, _parse_int
 from herdr_team.hub.context import HubContext
-from herdr_team.hub.http import _parse_json_object
+from herdr_team.hub.http import _parse_json_object, save_file_then_upsert
 from herdr_team.runbooks import (
     RUNBOOK_SLUG_RE,
     builtin_runbooks_dir,
@@ -84,27 +84,14 @@ def _persist_runbook(ctx: HubContext, body: dict[str, Any]) -> dict[str, Any]:
         rb = runbook_from_dict(body)
     except ValueError as exc:
         raise _BadRequest(str(exc)) from exc
-    with ctx.snapshot_lock:
-        backup: tuple[Path, bytes | None] | None = None
-        if ctx.runbooks_dir is not None:
-            dest_path = Path(ctx.runbooks_dir).expanduser() / f"{rb.slug}.yaml"
-            prior_bytes = dest_path.read_bytes() if dest_path.is_file() else None
-            backup = (dest_path, prior_bytes)
-            save_runbook(rb, ctx.runbooks_dir)
-        try:
-            saved = ctx.store.upsert_runbook(dict(body))
-        except BaseException:
-            if backup is not None:
-                dest_path, prior_bytes = backup
-                try:
-                    if prior_bytes is None:
-                        dest_path.unlink(missing_ok=True)
-                    else:
-                        dest_path.write_bytes(prior_bytes)
-                except OSError:
-                    pass
-            raise
-        ctx.refresh_roster_cache_locked()
+    runbooks_dir = ctx.runbooks_dir
+    dest_path = Path(runbooks_dir).expanduser() / f"{rb.slug}.yaml" if runbooks_dir is not None else None
+    saved = save_file_then_upsert(
+        ctx,
+        dest_path,
+        lambda: save_runbook(rb, runbooks_dir) if runbooks_dir is not None else None,
+        lambda: ctx.store.upsert_runbook(dict(body)),
+    )
     payload = dict(saved)
     payload["yaml"] = runbook_to_yaml(runbook_from_dict(saved))
     return payload

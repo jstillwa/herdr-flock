@@ -347,6 +347,51 @@ def _can_notify_lead(
     )
 
 
+def _qualify_watchdog_sender(
+    run: dict[str, Any],
+    *,
+    index: TerminalIndex | None = None,
+) -> str:
+    raw_from_term = str(run.get("terminal") or "").strip()
+    if not raw_from_term:
+        return "watchdog"
+    try:
+        return (
+            qualify_run_terminal(
+                run.get("machine") or "",
+                raw_from_term,
+                identity_ctx=index.identity_ctx if index is not None else None,
+            )
+            or "watchdog"
+        )
+    except InvalidIdentityError:
+        return "watchdog"
+
+
+def _build_watchdog_report_message(
+    run: dict[str, Any],
+    body_text: str,
+    *,
+    to_addr: str,
+    to_agent: str,
+    status: str,
+    index: TerminalIndex | None = None,
+) -> dict[str, Any]:
+    return {
+        "from_addr": _qualify_watchdog_sender(run, index=index),
+        "to_addr": to_addr,
+        "from_agent": str(run.get("agent") or ""),
+        "to_agent": to_agent,
+        "project": str(run.get("project") or ""),
+        "bead_id": str(run.get("bead_id") or ""),
+        "run_id": str(run.get("id") or ""),
+        "kind": "report",
+        "mode": "send",
+        "status": status,
+        "body": f"[kind=report: terminal, do not reply with ack] {body_text}",
+    }
+
+
 def _prepare_lead_watchdog_notice(
     store: HubStore,
     run: dict[str, Any],
@@ -369,36 +414,14 @@ def _prepare_lead_watchdog_notice(
         return None
     normalized_to_addr, lead_run = resolved
     to_agent = str(lead_run.get("agent") or "").strip() if lead_run is not None else ""
-
-    raw_from_term = str(run.get("terminal") or "").strip()
-    if raw_from_term:
-        try:
-            from_addr = (
-                qualify_run_terminal(
-                    run.get("machine") or "",
-                    raw_from_term,
-                    identity_ctx=index.identity_ctx if index is not None else None,
-                )
-                or "watchdog"
-            )
-        except InvalidIdentityError:
-            from_addr = "watchdog"
-    else:
-        from_addr = "watchdog"
-
-    return {
-        "from_addr": from_addr,
-        "to_addr": normalized_to_addr,
-        "from_agent": str(run.get("agent") or ""),
-        "to_agent": to_agent,
-        "project": str(run.get("project") or ""),
-        "bead_id": str(run.get("bead_id") or ""),
-        "run_id": str(run.get("id") or ""),
-        "kind": "report",
-        "mode": "send",
-        "status": "queued",
-        "body": f"[kind=report: terminal, do not reply with ack] {body_text}",
-    }
+    return _build_watchdog_report_message(
+        run,
+        body_text,
+        to_addr=normalized_to_addr,
+        to_agent=to_agent,
+        status="queued",
+        index=index,
+    )
 
 
 def _prepare_human_watchdog_notice(
@@ -407,34 +430,14 @@ def _prepare_human_watchdog_notice(
     *,
     index: TerminalIndex | None = None,
 ) -> dict[str, Any]:
-    raw_from_term = str(run.get("terminal") or "").strip()
-    if raw_from_term:
-        try:
-            from_addr = (
-                qualify_run_terminal(
-                    run.get("machine") or "",
-                    raw_from_term,
-                    identity_ctx=index.identity_ctx if index is not None else None,
-                )
-                or "watchdog"
-            )
-        except InvalidIdentityError:
-            from_addr = "watchdog"
-    else:
-        from_addr = "watchdog"
-    return {
-        "from_addr": from_addr,
-        "to_addr": HUMAN_SENTINEL,
-        "from_agent": str(run.get("agent") or ""),
-        "to_agent": HUMAN_SENTINEL,
-        "project": str(run.get("project") or ""),
-        "bead_id": str(run.get("bead_id") or ""),
-        "run_id": str(run.get("id") or ""),
-        "kind": "report",
-        "mode": "send",
-        "status": "delivered",
-        "body": f"[kind=report: terminal, do not reply with ack] {body_text}",
-    }
+    return _build_watchdog_report_message(
+        run,
+        body_text,
+        to_addr=HUMAN_SENTINEL,
+        to_agent=HUMAN_SENTINEL,
+        status="delivered",
+        index=index,
+    )
 
 
 def _lookup_terminal_activity(

@@ -18,12 +18,11 @@ from herdr_team.delivery import (
 from herdr_team.dispatch import classify_send_error
 from herdr_team.hub.context import HubContext
 from herdr_team.hub.delivery import deliver_queued_messages_once
-from herdr_team.hub.http import _parse_json_object, _parse_lease_sec
+from herdr_team.hub.http import _parse_json_object, _parse_lease_sec, resolve_request_snapshot
 from herdr_team.hub.store_messages_delivery import _MESSAGE_STATUSES
 from herdr_team.identity import (
     HUMAN_SENTINEL,
     validate_message_identity,
-    validate_snapshot_envelope,
 )
 
 
@@ -263,23 +262,10 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/messages/deliver")
     async def deliver_messages_endpoint(request: Request) -> JSONResponse:
-        raw = await request.body()
-        if raw and raw.strip():
-            snapshot = await _parse_json_object(request)
-            if ctx.strict_identity:
-                validate_snapshot_envelope(snapshot)
-                id_ctx = await asyncio.to_thread(ctx.resolve_identity_context)
-            else:
-                id_ctx = ctx.identity_context
-        else:
-            snapshot = await asyncio.to_thread(ctx.hc_runner, ["ls", "--all", "--json"])
-            if not isinstance(snapshot, dict):
-                return JSONResponse(status_code=500, content={"detail": "invalid_hc_snapshot"})
-            id_ctx = (
-                await asyncio.to_thread(ctx.resolve_identity_context) if ctx.strict_identity else ctx.identity_context
-            )
-            if ctx.strict_identity and id_ctx is not None and "identity_version" not in snapshot:
-                snapshot = id_ctx.enrich_snapshot(snapshot)
+        snapshot, id_ctx, _has_body, err = await resolve_request_snapshot(ctx, request)
+        if err is not None:
+            return err
+        assert snapshot is not None
         result = await asyncio.to_thread(
             deliver_queued_messages_once,
             ctx.store,
@@ -332,23 +318,10 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/messages/{msg_id}/deliver")
     async def deliver_single_message_endpoint(msg_id: str, request: Request) -> JSONResponse:
-        raw = await request.body()
-        if raw and raw.strip():
-            snapshot = await _parse_json_object(request)
-            if ctx.strict_identity:
-                validate_snapshot_envelope(snapshot)
-                id_ctx = await asyncio.to_thread(ctx.resolve_identity_context)
-            else:
-                id_ctx = ctx.identity_context
-        else:
-            snapshot = await asyncio.to_thread(ctx.hc_runner, ["ls", "--all", "--json"])
-            if not isinstance(snapshot, dict):
-                return JSONResponse(status_code=500, content={"detail": "invalid_hc_snapshot"})
-            id_ctx = (
-                await asyncio.to_thread(ctx.resolve_identity_context) if ctx.strict_identity else ctx.identity_context
-            )
-            if ctx.strict_identity and id_ctx is not None and "identity_version" not in snapshot:
-                snapshot = id_ctx.enrich_snapshot(snapshot)
+        snapshot, id_ctx, _has_body, err = await resolve_request_snapshot(ctx, request)
+        if err is not None:
+            return err
+        assert snapshot is not None
 
         status_code, payload = await asyncio.to_thread(
             deliver_one,

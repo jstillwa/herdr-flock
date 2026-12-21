@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from herdr_team.hub._reconciler_watchdog_helpers import LEAD_ROLE_LABEL_VALUES, LEAD_ROLES
@@ -104,19 +104,18 @@ def try_adopt_starting_run(
     return True, adopted
 
 
-def enrich_starting_run_labels(
-    store: HubStore,
+def _enrich_labels_by_queries(
     snapshot: dict[str, Any],
     hc_runner: Callable[[list[str]], Any],
     *,
+    queries: Sequence[tuple[str, str]],
+    match_value: Callable[[str, str, Any], bool],
+    merge_existing: bool,
+    log_label: str,
     identity_ctx: IdentityContext | None = None,
 ) -> dict[str, Any]:
-    """Attach `labels` for `starting` runs when `hc ls --all --json` omits terminal labels."""
     terminals = snapshot.get("terminals")
-    if not isinstance(terminals, list) or not terminals:
-        return snapshot
-    starting_runs = [r for r in store.list_active_runs() if r.get("status") == "starting"]
-    if not starting_runs:
+    if not isinstance(terminals, list) or not terminals or not queries:
         return snapshot
     if all(isinstance(t, dict) and isinstance(t.get("labels"), dict) for t in terminals):
         return snapshot
@@ -129,14 +128,11 @@ def enrich_starting_run_labels(
             by_addr[str(term["address"]).strip()] = term
 
     changed = False
-    for run in starting_runs:
-        run_id = str(run.get("id") or "").strip()
-        if not run_id:
-            continue
+    for label_key, label_val in queries:
         try:
-            label_snap = hc_runner(["ls", "--all", "--label", f"team.run={run_id}", "--json"])
+            label_snap = hc_runner(["ls", "--all", "--label", f"{label_key}={label_val}", "--json"])
         except Exception as exc:
-            logger.debug("Starting-run label query failed for %s: %s", run_id, exc)
+            logger.debug("%s label query (%s=%s) failed: %s", log_label, label_key, label_val, exc)
             continue
         if not isinstance(label_snap, dict) or not isinstance(label_snap.get("terminals"), list):
             continue
@@ -148,7 +144,7 @@ def enrich_starting_run_labels(
                 continue
             cand_labels = cand.get("labels")
             if isinstance(cand_labels, dict):
-                if str(cand_labels.get("team.run") or "").strip() != run_id:
+                if not match_value(label_key, label_val, cand_labels.get(label_key)):
                     continue
                 verified_labels = dict(cand_labels)
             else:
@@ -157,10 +153,10 @@ def enrich_starting_run_labels(
                     route_addr = idx.local_send_addr(canon)
                     detail = hc_runner(["get", route_addr, "--json"])
                 except Exception as exc:
-                    logger.debug("Starting-run terminal detail lookup failed for %s: %s", raw_addr, exc)
+                    logger.debug("%s terminal detail lookup failed for %s: %s", log_label, raw_addr, exc)
                     continue
                 d_labels = detail.get("labels") if isinstance(detail, dict) else None
-                if not isinstance(d_labels, dict) or str(d_labels.get("team.run") or "").strip() != run_id:
+                if not isinstance(d_labels, dict) or not match_value(label_key, label_val, d_labels.get(label_key)):
                     continue
                 verified_labels = dict(d_labels)
             match_key = raw_addr
@@ -170,13 +166,47 @@ def enrich_starting_run_labels(
                 except InvalidIdentityError:
                     pass
             target = by_addr.get(match_key) or by_addr.get(raw_addr)
-            if target is not None and not isinstance(target.get("labels"), dict):
-                target["labels"] = verified_labels
-                changed = True
+            if target is not None:
+                existing_labels = target.get("labels")
+                if not isinstance(existing_labels, dict):
+                    target["labels"] = verified_labels
+                    changed = True
+                elif merge_existing and label_key not in existing_labels:
+                    target["labels"] = {**existing_labels, **verified_labels}
+                    changed = True
 
     if not changed:
         return snapshot
     return {**snapshot, "terminals": copied_terms}
+
+
+def enrich_starting_run_labels(
+    store: HubStore,
+    snapshot: dict[str, Any],
+    hc_runner: Callable[[list[str]], Any],
+    *,
+    identity_ctx: IdentityContext | None = None,
+) -> dict[str, Any]:
+    """Attach `labels` for `starting` runs when `hc ls --all --json` omits terminal labels."""
+    terminals = snapshot.get("terminals")
+    if not isinstance(terminals, list) or not terminals:
+        return snapshot
+    queries = [
+        ("team.run", run_id)
+        for r in store.list_active_runs()
+        if r.get("status") == "starting" and (run_id := str(r.get("id") or "").strip())
+    ]
+    if not queries:
+        return snapshot
+    return _enrich_labels_by_queries(
+        snapshot,
+        hc_runner,
+        queries=queries,
+        match_value=lambda _k, expected, raw_val: str(raw_val or "").strip() == expected,
+        merge_existing=False,
+        log_label="Starting-run",
+        identity_ctx=identity_ctx,
+    )
 
 
 _LEAD_LABEL_QUERIES: tuple[tuple[str, str], ...] = (
@@ -207,69 +237,15 @@ def enrich_lead_run_labels(
         return snapshot
     if not store.list_active_runs():
         return snapshot
-    if all(isinstance(t, dict) and isinstance(t.get("labels"), dict) for t in terminals):
-        return snapshot
-
-    idx = TerminalIndex.from_snapshot(snapshot, identity_ctx=identity_ctx)
-    copied_terms = [dict(t) if isinstance(t, dict) else t for t in terminals]
-    by_addr: dict[str, dict[str, Any]] = {}
-    for term in copied_terms:
-        if isinstance(term, dict) and term.get("address"):
-            by_addr[str(term["address"]).strip()] = term
-
-    changed = False
-    for label_key, label_val in _LEAD_LABEL_QUERIES:
-        try:
-            label_snap = hc_runner(["ls", "--all", "--label", f"{label_key}={label_val}", "--json"])
-        except Exception as exc:
-            logger.debug("Lead-run label query (%s=%s) failed: %s", label_key, label_val, exc)
-            continue
-        if not isinstance(label_snap, dict) or not isinstance(label_snap.get("terminals"), list):
-            continue
-        for cand in label_snap["terminals"]:
-            if not isinstance(cand, dict) or not is_live_terminal(cand):
-                continue
-            raw_addr = str(cand.get("address") or "").strip()
-            if not raw_addr:
-                continue
-            cand_labels = cand.get("labels")
-            if isinstance(cand_labels, dict):
-                if not _lead_label_matches(label_key, label_val, cand_labels.get(label_key)):
-                    continue
-                verified_labels = dict(cand_labels)
-            else:
-                try:
-                    canon = identity_ctx.normalize_terminal(raw_addr) if identity_ctx is not None else raw_addr
-                    route_addr = idx.local_send_addr(canon)
-                    detail = hc_runner(["get", route_addr, "--json"])
-                except Exception as exc:
-                    logger.debug("Lead-run terminal detail lookup failed for %s: %s", raw_addr, exc)
-                    continue
-                d_labels = detail.get("labels") if isinstance(detail, dict) else None
-                if not isinstance(d_labels, dict) or not _lead_label_matches(
-                    label_key, label_val, d_labels.get(label_key)
-                ):
-                    continue
-                verified_labels = dict(d_labels)
-            match_key = raw_addr
-            if identity_ctx is not None:
-                try:
-                    match_key = identity_ctx.normalize_terminal(raw_addr)
-                except InvalidIdentityError:
-                    pass
-            target = by_addr.get(match_key) or by_addr.get(raw_addr)
-            if target is not None:
-                existing_labels = target.get("labels")
-                if not isinstance(existing_labels, dict):
-                    target["labels"] = verified_labels
-                    changed = True
-                elif label_key not in existing_labels:
-                    target["labels"] = {**existing_labels, **verified_labels}
-                    changed = True
-
-    if not changed:
-        return snapshot
-    return {**snapshot, "terminals": copied_terms}
+    return _enrich_labels_by_queries(
+        snapshot,
+        hc_runner,
+        queries=_LEAD_LABEL_QUERIES,
+        match_value=_lead_label_matches,
+        merge_existing=True,
+        log_label="Lead-run",
+        identity_ctx=identity_ctx,
+    )
 
 
 def enrich_reconcile_labels(

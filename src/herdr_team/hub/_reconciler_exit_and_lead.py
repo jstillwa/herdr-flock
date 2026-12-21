@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from herdr_team.core.time import _parse_iso
 from herdr_team.hub.db import row_identity_state
@@ -256,14 +256,19 @@ def _is_lead_machine_reconcilable(
     return bool(candidates & reconcilable)
 
 
-def _has_only_terminal_lead_runs(
+class LeadRunStatusFlags(NamedTuple):
+    has_active: bool
+    has_terminal: bool
+
+
+def _lead_run_status_flags(
     store: HubStore,
     addr: str,
     *,
     local_machine: str | None,
     index: TerminalIndex | None,
-) -> tuple[bool, bool]:
-    """Return `(has_active_run, has_terminal_run)` on `addr` in `store`."""
+) -> LeadRunStatusFlags:
+    """Return `LeadRunStatusFlags(has_active, has_terminal)` on `addr` in `store`."""
     bare_id = addr.split("/", 1)[1] if "/" in addr else addr
     match_idx = index or TerminalIndex.from_snapshot(
         {"local_machine": str(local_machine or "local").strip() or "local"},
@@ -291,7 +296,7 @@ def _has_only_terminal_lead_runs(
             break
         if status in _TERMINAL_LEAD_RUN_STATUSES:
             has_terminal = True
-    return has_active, has_terminal
+    return LeadRunStatusFlags(has_active=has_active, has_terminal=has_terminal)
 
 
 def is_lead_target_live(
@@ -322,15 +327,15 @@ def is_lead_target_live(
     if lead_run is not None and str(lead_run.get("status") or "").strip() in _ACTIVE_RUN_STATUSES:
         return True
     if store is not None:
-        has_active, has_terminal = _has_only_terminal_lead_runs(
+        flags = _lead_run_status_flags(
             store,
             addr,
             local_machine=local_machine,
             index=index,
         )
-        if has_active:
+        if flags.has_active:
             return True
-        if has_terminal:
+        if flags.has_terminal:
             return False
     return True
 
@@ -428,6 +433,7 @@ def resolve_live_lead_target(
 
 
 __all__ = [
+    "LeadRunStatusFlags",
     "_is_terminal_shell_or_dead",
     "is_lead_target_live",
     "is_live_worker_terminal",

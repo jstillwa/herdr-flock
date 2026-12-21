@@ -14,12 +14,12 @@ from herdr_team.hub._reconciler_starting import enrich_reconcile_labels
 from herdr_team.hub.context import HUB_API_VERSION, HubContext
 from herdr_team.hub.http import (
     _etag_matches,
-    _parse_json_object,
     format_weak_etag,
+    resolve_request_snapshot,
 )
 from herdr_team.hub.reconciler import reconcile_once
 from herdr_team.hub.roster_loader import _agent_payload
-from herdr_team.identity import IDENTITY_VERSION, validate_snapshot_envelope
+from herdr_team.identity import IDENTITY_VERSION
 
 
 def _execute_reconcile(
@@ -234,24 +234,10 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/reconcile")
     async def reconcile_endpoint(request: Request) -> JSONResponse:
-        raw = await request.body()
-        has_body = bool(raw and raw.strip())
-        if has_body:
-            snapshot = await _parse_json_object(request)
-            if ctx.strict_identity:
-                validate_snapshot_envelope(snapshot)
-                id_ctx = await asyncio.to_thread(ctx.resolve_identity_context)
-            else:
-                id_ctx = ctx.identity_context
-        else:
-            snapshot = await asyncio.to_thread(ctx.hc_runner, ["ls", "--all", "--json"])
-            if not isinstance(snapshot, dict):
-                return JSONResponse(status_code=500, content={"detail": "invalid_hc_snapshot"})
-            id_ctx = (
-                await asyncio.to_thread(ctx.resolve_identity_context) if ctx.strict_identity else ctx.identity_context
-            )
-            if ctx.strict_identity and id_ctx is not None and "identity_version" not in snapshot:
-                snapshot = id_ctx.enrich_snapshot(snapshot)
+        snapshot, id_ctx, has_body, err = await resolve_request_snapshot(ctx, request)
+        if err is not None:
+            return err
+        assert snapshot is not None
         if not isinstance(snapshot.get("terminals"), list):
             return JSONResponse(status_code=400, content={"detail": "terminals_must_be_list"})
 
