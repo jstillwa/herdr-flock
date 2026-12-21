@@ -554,3 +554,84 @@ def test_status_js_has_no_harness_flag_reimplementation() -> None:
         "--no-mcp",
     ):
         assert forbidden not in status_js, f"status.js should not re-implement harness flag {forbidden}"
+
+
+def _attr_chain(node: ast.AST) -> tuple[str, ...] | None:
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return tuple(parts)
+    return None
+
+
+def _scan_async_route_blocking_calls(
+    stmts: list[ast.stmt],
+    rel: str,
+    fn_name: str,
+    violations: list[str],
+) -> None:
+    forbidden_call_prefixes = {
+        ("ctx", "store"),
+        ("ctx", "bd_client"),
+        ("ctx", "hc_runner"),
+        ("ctx", "refresh_identity_bindings"),
+    }
+    forbidden_names = {"_load_hub_runbook", "_hub_team_cfg"}
+    in_memory_store_methods = {
+        ("events.py", "register_revision_listener"),
+        ("events.py", "unregister_revision_listener"),
+    }
+    filename = Path(rel).name
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        # Skip nested sync closures (passed to asyncio.to_thread); nested async defs are scanned separately.
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(node, ast.Call):
+            fn_chain = _attr_chain(node.func)
+            if fn_chain == ("asyncio", "to_thread"):
+                # Inspect evaluated argument expressions while allowing the callback reference itself.
+                if node.args and isinstance(node.args[0], ast.Call):
+                    stack.append(node.args[0])
+                stack.extend(node.args[1:])
+                stack.extend(kw.value for kw in node.keywords)
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id in forbidden_names:
+                violations.append(f"{rel}:{node.lineno} {fn_name}: direct blocking call {node.func.id}()")
+            elif fn_chain is not None and len(fn_chain) >= 2 and fn_chain[:2] in forbidden_call_prefixes:
+                if (
+                    fn_chain[:2] == ("ctx", "store")
+                    and len(fn_chain) == 3
+                    and (filename, fn_chain[2]) in in_memory_store_methods
+                ):
+                    pass
+                else:
+                    violations.append(f"{rel}:{node.lineno} {fn_name}: direct blocking call {'.'.join(fn_chain)}()")
+        elif isinstance(node, ast.Attribute):
+            chain = _attr_chain(node)
+            if chain in {("ctx", "store", "db", "lock"), ("ctx", "store", "db", "conn")}:
+                violations.append(f"{rel}:{node.lineno} {fn_name}: direct blocking access {'.'.join(chain)}")
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def test_async_hub_routes_do_not_call_blocking_helpers_directly() -> None:
+    """Guardrail for INV-HUB-14 (C-017/C-018): async def routes must offload sync I/O via asyncio.to_thread."""
+    routes_dir = REPO_ROOT / "src" / "herdr_team" / "hub" / "routes"
+    route_files = sorted(routes_dir.glob("*.py"))
+    assert route_files, "Expected hub route modules to scan"
+    violations: list[str] = []
+    for path in route_files:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AsyncFunctionDef):
+                _scan_async_route_blocking_calls(node.body, rel, node.name, violations)
+    assert not violations, (
+        "Direct blocking calls inside async def hub route handlers (use asyncio.to_thread):\n" + "\n".join(violations)
+    )

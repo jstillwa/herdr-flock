@@ -663,6 +663,200 @@ def test_held_store_lock_does_not_block_healthz(tmp_path: Path) -> None:
         store.close()
 
 
+def test_runbooks_and_copilot_reject_do_not_block_healthz(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Regression tests for C-017 and C-018: runbook and copilot reject routes keep /healthz < 200ms."""
+    import asyncio
+    import logging
+    import time
+
+    runbooks_dir = tmp_path / "runbooks"
+    teams_dir = tmp_path / "teams"
+    agents_dir = tmp_path / "agents"
+    runbooks_dir.mkdir()
+    teams_dir.mkdir()
+    agents_dir.mkdir()
+
+    comment_entered = threading.Event()
+    comment_release = threading.Event()
+    comment_calls: list[tuple[str, str]] = []
+    comment_error: list[BaseException] = []
+
+    class _SlowBdClient:
+        def add_comment(self, bead_id: str, text: str) -> None:
+            comment_calls.append((bead_id, text))
+            comment_entered.set()
+            comment_release.wait(timeout=1.5)
+            if comment_error:
+                raise comment_error[0]
+
+    from herdr_team.identity import IdentityContext
+
+    id_ctx = IdentityContext(
+        own_core_id="11111111111111111111111111111111",
+        own_machine="core:11111111111111111111111111111111",
+        own_name="dev-host-1",
+        machines_by_id={},
+        alias_to_machine={},
+        machine_to_alias={},
+        discovered_at="2026-12-04T00:00:00Z",
+    )
+    app = create_app(
+        db_path=tmp_path / "runbook_copilot_nonblock.db",
+        hub_token=HUB_TOKEN,
+        bd_client=_SlowBdClient(),
+        agents_dir=agents_dir,
+        teams_dir=teams_dir,
+        runbooks_dir=runbooks_dir,
+        hub_machine="core:11111111111111111111111111111111",
+        strict_identity=True,
+        start_scheduler=False,
+    )
+    app.state.ctx.discover_identity = False
+    app.state.ctx.identity_context = id_ctx
+    store = app.state.store
+    rb_payload = {
+        "slug": "rb-lock-test",
+        "name": "RB Lock Test",
+        "description": "Lock responsiveness test",
+        "team": "coding",
+        "beads": [{"id": "step-1", "title": "Step 1"}],
+    }
+    store.upsert_runbook(rb_payload)
+    prop_slow = store.create_copilot_proposal(
+        kind="repo_knowledge",
+        title="Update guide",
+        summary="summary",
+        recommended_action="create_doc",
+        payload={"path": "docs/guide.md"},
+        bead_id="bd-rk-1",
+    )
+    prop_err = store.create_copilot_proposal(
+        kind="repo_knowledge",
+        title="Update guide 2",
+        summary="summary",
+        recommended_action="create_doc",
+        payload={"path": "docs/guide2.md"},
+        bead_id="bd-rk-2",
+    )
+
+    id_entered = threading.Event()
+    id_release = threading.Event()
+    orig_refresh = app.state.ctx.refresh_identity_bindings
+
+    def _slow_refresh() -> Any:
+        id_entered.set()
+        id_release.wait(timeout=1.5)
+        return id_ctx
+
+    async def _run_cases() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(base_url="http://testserver", transport=transport) as client:
+            for method, path, payload, expected_status in (
+                ("PUT", "/runbooks/rb-lock-test", rb_payload, 200),
+                ("POST", "/runbooks/rb-lock-test/preview", {"title": "Dry run"}, 200),
+                ("POST", "/runbooks/rb-lock-test/launch", {"title": "Dry run", "dry_run": True}, 200),
+            ):
+                lock_acquired = threading.Event()
+                release_lock = threading.Event()
+
+                def _hold_lock(
+                    acq: threading.Event = lock_acquired,
+                    rel: threading.Event = release_lock,
+                ) -> None:
+                    with store.db.lock:
+                        acq.set()
+                        rel.wait(timeout=1.5)
+
+                holder = threading.Thread(target=_hold_lock, daemon=True)
+                holder.start()
+                assert lock_acquired.wait(timeout=1.0)
+                try:
+                    req_task = asyncio.create_task(client.request(method, path, json=payload, headers=_auth_headers()))
+                    await asyncio.sleep(0.02)
+                    t0 = time.monotonic()
+                    hz = await asyncio.wait_for(client.get("/healthz", headers=_auth_headers()), timeout=0.2)
+                    elapsed = time.monotonic() - t0
+                    assert hz.status_code == 200
+                    assert elapsed < 0.2, f"{method} {path} blocked /healthz for {elapsed:.3f}s"
+                    assert holder.is_alive()
+                finally:
+                    release_lock.set()
+                    holder.join(timeout=1.0)
+                resp = await asyncio.wait_for(req_task, timeout=1.0)
+                assert resp.status_code == expected_status, f"{method} {path}: {resp.status_code} {resp.text}"
+
+            # Launch also offloads ctx.refresh_identity_bindings() when strict_identity=True.
+            app.state.ctx.refresh_identity_bindings = _slow_refresh
+            try:
+                req_task = asyncio.create_task(
+                    client.post(
+                        "/runbooks/rb-lock-test/launch",
+                        json={"title": "Strict run", "dry_run": True},
+                        headers=_auth_headers(),
+                    )
+                )
+                assert await asyncio.to_thread(id_entered.wait, 1.0)
+                t0 = time.monotonic()
+                hz = await asyncio.wait_for(client.get("/healthz", headers=_auth_headers()), timeout=0.2)
+                elapsed = time.monotonic() - t0
+                assert hz.status_code == 200
+                assert elapsed < 0.2, f"refresh_identity_bindings blocked /healthz for {elapsed:.3f}s"
+            finally:
+                id_release.set()
+                app.state.ctx.refresh_identity_bindings = orig_refresh
+            resp = await asyncio.wait_for(req_task, timeout=1.0)
+            assert resp.status_code == 200
+
+            # Copilot reject offloads slow bd_client.add_comment() off the event loop.
+            req_task = asyncio.create_task(
+                client.post(
+                    f"/copilot/proposals/{prop_slow['id']}/reject",
+                    json={"note": "skip"},
+                    headers=_auth_headers(),
+                )
+            )
+            assert await asyncio.to_thread(comment_entered.wait, 1.0)
+            try:
+                t0 = time.monotonic()
+                hz = await asyncio.wait_for(client.get("/healthz", headers=_auth_headers()), timeout=0.2)
+                elapsed = time.monotonic() - t0
+                assert hz.status_code == 200
+                assert elapsed < 0.2, f"copilot reject blocked /healthz for {elapsed:.3f}s"
+            finally:
+                comment_release.set()
+            resp = await asyncio.wait_for(req_task, timeout=1.0)
+            assert resp.status_code == 200
+            assert comment_calls and comment_calls[0][0] == "bd-rk-1"
+
+            # Failures in bd_client.add_comment log structured diag warning instead of silent pass.
+            comment_error.append(RuntimeError("bd offline"))
+            comment_release.set()
+            with caplog.at_level(logging.WARNING, logger="herdr_team.hub_server"):
+                err_resp = await asyncio.wait_for(
+                    client.post(
+                        f"/copilot/proposals/{prop_err['id']}/reject",
+                        json={"note": "skip"},
+                        headers=_auth_headers(),
+                    ),
+                    timeout=1.0,
+                )
+            assert err_resp.status_code == 200
+            diag_records = [
+                rec.diag
+                for rec in caplog.records
+                if hasattr(rec, "diag") and rec.diag.get("event") == "copilot_reject_bd_comment_error"
+            ]
+            assert len(diag_records) == 1
+            assert diag_records[0]["target"] == "bd-rk-2"
+            assert diag_records[0]["error"] == "RuntimeError"
+            assert "bd offline" in diag_records[0]["detail"]
+
+    try:
+        asyncio.run(_run_cases())
+    finally:
+        store.close()
+
+
 def test_runtime_settings_single_query_and_schema_validation(tmp_path: Path) -> None:
     from herdr_team.config import (
         RUNTIME_SETTINGS_SCHEMA,

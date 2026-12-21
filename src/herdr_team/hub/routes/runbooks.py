@@ -112,7 +112,7 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.put("/runbooks/{slug}")
     async def update_runbook_endpoint(slug: str, request: Request) -> JSONResponse:
-        existing = _load_hub_runbook(ctx, slug)
+        existing = await asyncio.to_thread(_load_hub_runbook, ctx, slug)
         if existing is None:
             return JSONResponse(status_code=404, content={"detail": "runbook_not_found"})
         body = await _parse_json_object(request)
@@ -193,7 +193,7 @@ def build_router(ctx: HubContext) -> APIRouter:
     async def preview_runbook_endpoint(slug: str, request: Request) -> JSONResponse:
         raw = await request.body()
         body = await _parse_json_object(request) if raw and raw.strip() else {}
-        rb = _load_hub_runbook(ctx, slug)
+        rb = await asyncio.to_thread(_load_hub_runbook, ctx, slug)
         if rb is None:
             return JSONResponse(status_code=404, content={"detail": "runbook_not_found"})
 
@@ -202,7 +202,7 @@ def build_router(ctx: HubContext) -> APIRouter:
         raw_auto_merge = body.get("auto_merge")
         auto_merge = None if raw_auto_merge is None else _parse_bool(raw_auto_merge, "auto_merge")
         no_worktree = _parse_bool(body.get("no_worktree"), "no_worktree", default=False)
-        cfg = _hub_team_cfg(ctx)
+        cfg = await asyncio.to_thread(_hub_team_cfg, ctx)
         res = await asyncio.to_thread(
             preview_runbook,
             rb,
@@ -227,7 +227,7 @@ def build_router(ctx: HubContext) -> APIRouter:
     async def launch_runbook_endpoint(slug: str, request: Request) -> JSONResponse:
         raw = await request.body()
         body = await _parse_json_object(request) if raw and raw.strip() else {}
-        rb = _load_hub_runbook(ctx, slug)
+        rb = await asyncio.to_thread(_load_hub_runbook, ctx, slug)
         if rb is None:
             return JSONResponse(status_code=404, content={"detail": "runbook_not_found"})
 
@@ -243,10 +243,9 @@ def build_router(ctx: HubContext) -> APIRouter:
         if not dry_run and ctx.bd_client is None:
             return JSONResponse(status_code=503, content={"detail": "bd_client_unavailable"})
 
-        cfg = _hub_team_cfg(ctx)
-        id_ctx = ctx.refresh_identity_bindings() if ctx.strict_identity else ctx.identity_context
-
         def _run() -> dict[str, Any]:
+            cfg = _hub_team_cfg(ctx)
+            id_ctx = ctx.refresh_identity_bindings() if ctx.strict_identity else ctx.identity_context
             return launch_runbook(
                 rb,
                 cfg=cfg,

@@ -252,54 +252,64 @@ class BeadWatchRepo:
         """Flush buffered lead bead notice batches whose window has elapsed into messages."""
         ref_dt = now_dt or _utc_now()
         eff_window = max(0.0, float(batch_window_sec))
-        with self.db.tx(bump_revision=False) as conn:
-            rows = conn.execute(
+        with self.db.lock:
+            rows = self.db.conn.execute(
                 "SELECT * FROM lead_bead_notice_batches ORDER BY first_event_at ASC, lead_addr ASC, bead_id ASC"
             ).fetchall()
-            if not rows:
-                conn.execute("ROLLBACK")
-                return []
 
-            due_batches: list[dict[str, Any]] = []
-            for row in rows:
-                if eff_window > 0.0:
-                    try:
-                        first_dt = _parse_iso(str(row["first_event_at"]))
-                        elapsed = (ref_dt - first_dt).total_seconds()
-                    except (TypeError, ValueError):
-                        elapsed = eff_window
-                    if elapsed < eff_window:
-                        continue
+        if not rows:
+            return []
+
+        due_batches: list[tuple[dict[str, Any], Any, Any]] = []
+        for row in rows:
+            if eff_window > 0.0:
                 try:
-                    events = json.loads(str(row["events_json"] or "[]"))
-                    if not isinstance(events, list):
-                        events = []
-                except (ValueError, TypeError):
+                    first_dt = _parse_iso(str(row["first_event_at"]))
+                    elapsed = (ref_dt - first_dt).total_seconds()
+                except (TypeError, ValueError):
+                    elapsed = eff_window
+                if elapsed < eff_window:
+                    continue
+            try:
+                events = json.loads(str(row["events_json"] or "[]"))
+                if not isinstance(events, list):
                     events = []
-                due_batches.append(
-                    {
-                        "lead_addr": str(row["lead_addr"]),
-                        "bead_id": str(row["bead_id"]),
-                        "to_agent": str(row["to_agent"] or ""),
-                        "bead_title": str(row["bead_title"] or ""),
-                        "project": str(row["project"] or ""),
-                        "events": events,
-                        "first_event_at": str(row["first_event_at"] or ""),
-                        "last_event_at": str(row["last_event_at"] or ""),
-                    }
-                )
+            except (ValueError, TypeError):
+                events = []
+            batch = {
+                "lead_addr": str(row["lead_addr"]),
+                "bead_id": str(row["bead_id"]),
+                "to_agent": str(row["to_agent"] or ""),
+                "bead_title": str(row["bead_title"] or ""),
+                "project": str(row["project"] or ""),
+                "events": events,
+                "first_event_at": str(row["first_event_at"] or ""),
+                "last_event_at": str(row["last_event_at"] or ""),
+            }
+            due_batches.append((batch, row["last_event_at"], row["events_json"]))
 
-            if not due_batches:
-                conn.execute("ROLLBACK")
-                return []
+        if not due_batches:
+            return []
 
-            posted: list[dict[str, Any]] = []
-            for batch in due_batches:
-                conn.execute(
-                    "DELETE FROM lead_bead_notice_batches WHERE lead_addr = ? AND bead_id = ?",
-                    (batch["lead_addr"], batch["bead_id"]),
+        # Phase 2: evaluate callback outside db.lock / db.tx() so callers may read store safely.
+        prepared: list[tuple[dict[str, Any], Any, Any, dict[str, Any] | None]] = [
+            (batch, raw_last_event_at, raw_events_json, build_message(batch))
+            for batch, raw_last_event_at, raw_events_json in due_batches
+        ]
+
+        # Phase 3: atomically delete unchanged batches and insert messages inside db.tx().
+        deleted_any = False
+        posted: list[dict[str, Any]] = []
+        with self.db.tx(bump_revision=False) as conn:
+            for batch, raw_last_event_at, raw_events_json, msg_kwargs in prepared:
+                cur = conn.execute(
+                    "DELETE FROM lead_bead_notice_batches "
+                    "WHERE lead_addr = ? AND bead_id = ? AND last_event_at IS ? AND events_json IS ?",
+                    (batch["lead_addr"], batch["bead_id"], raw_last_event_at, raw_events_json),
                 )
-                msg_kwargs = build_message(batch)
+                if cur.rowcount == 0:
+                    continue
+                deleted_any = True
                 if msg_kwargs is None:
                     continue
                 msg = self.messages.post_message_conn(conn, **msg_kwargs)
@@ -316,4 +326,6 @@ class BeadWatchRepo:
 
             if posted:
                 self.db.advance_revision_locked()
-            return posted
+            elif not deleted_any:
+                conn.execute("ROLLBACK")
+        return posted
