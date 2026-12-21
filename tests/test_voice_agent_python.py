@@ -705,3 +705,75 @@ def test_uninstall_scripts_guard_unmarked_home_and_symlink_targets(tmp_path: Pat
         assert ok_ps.returncode == 0, f"stdout={ok_ps.stdout}\nstderr={ok_ps.stderr}"
         assert not marked.exists()
         assert not (herdr_home / "mods" / "voice-agent").exists()
+
+
+def test_find_google_direct_key_honors_allow_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#163: cwd .env cannot inject Google keys without HERDR_VOICE_ALLOW_DOTENV=1."""
+    bc = _load_mod("bifrost_common")
+    _reset_voice_env(tmp_path, monkeypatch)
+    repo = tmp_path / "untrusted"
+    repo.mkdir()
+    (repo / ".env").write_text("GEMINI_API_KEY=dotenv-gem-key\nGOOGLE_API_KEY=dotenv-google-key\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
+
+    assert bc.find_google_direct_key() is None
+
+    monkeypatch.setenv("HERDR_VOICE_ALLOW_DOTENV", "1")
+    assert bc.find_google_direct_key() == "dotenv-gem-key"
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "env-google-key")
+    assert bc.find_google_direct_key() == "env-google-key"
+
+    monkeypatch.setenv("GEMINI_API_KEY", "env-gem-key")
+    assert bc.find_google_direct_key() == "env-gem-key"
+
+
+def test_find_pi_bifrost_url_precedence_and_malformed_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-094: _find_pi_bifrost_url preserves source precedence and ignores malformed entries."""
+    bc = _load_mod("bifrost_common")
+    fake_home, _voice_data = _reset_voice_env(tmp_path, monkeypatch)
+    pi_dir = fake_home / ".pi" / "agent"
+    pi_dir.mkdir(parents=True)
+
+    # Malformed / non-dict files must degrade cleanly to None
+    (pi_dir / "auth.json").write_text("{bad json", encoding="utf-8")
+    (pi_dir / "models.json").write_text(json.dumps(["not-a-dict"]), encoding="utf-8")
+    (pi_dir / "models-store.json").write_text(json.dumps({"providers": {"bifrost": "bad"}}), encoding="utf-8")
+    (pi_dir / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"bifrost": {"url": "ftp://invalid"}}}), encoding="utf-8"
+    )
+    assert bc._find_pi_bifrost_url() is None
+
+    # mcp.json fallback
+    (pi_dir / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"bifrost": {"url": "https://mcp.example/path"}}}),
+        encoding="utf-8",
+    )
+    assert bc._find_pi_bifrost_url() == "https://mcp.example"
+
+    # models-store.json overrides mcp.json
+    (pi_dir / "models-store.json").write_text(
+        json.dumps({"providers": {"bifrost-openai": {"baseUrl": "https://store.example/v1"}}}),
+        encoding="utf-8",
+    )
+    assert bc._find_pi_bifrost_url() == "https://store.example"
+
+    # models.json overrides models-store.json
+    (pi_dir / "models.json").write_text(
+        json.dumps({"providers": {"bifrost": {"baseUrl": "https://models.example/v1"}}}),
+        encoding="utf-8",
+    )
+    assert bc._find_pi_bifrost_url() == "https://models.example"
+
+    # auth.json overrides models.json and honors baseUrl > base_url > url order
+    (pi_dir / "auth.json").write_text(
+        json.dumps({"bifrost": {"url": "https://auth-url.example", "base_url": "https://auth-snake.example"}}),
+        encoding="utf-8",
+    )
+    assert bc._find_pi_bifrost_url() == "https://auth-snake.example"
+
+    (pi_dir / "auth.json").write_text(
+        json.dumps({"bifrost": {"baseUrl": "https://auth-camel.example", "base_url": "https://auth-snake.example"}}),
+        encoding="utf-8",
+    )
+    assert bc._find_pi_bifrost_url() == "https://auth-camel.example"

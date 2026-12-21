@@ -13,6 +13,35 @@ const BAR_FRAMES = [
 ];
 const SPIN_FRAMES = ["\u25d0", "\u25d3", "\u25d1", "\u25d2"];
 
+export function describeAgentsChip({ sc, fAddr, list, enabled, who }) {
+  if (sc === "focused") {
+    return {
+      on: Boolean(fAddr),
+      label: fAddr ? `Agents: ${who(fAddr)}` : "Agents: Focused",
+      tip: `Following focused agent${fAddr ? ` (${who(fAddr)} \u00b7 ${fAddr})` : ""}. Click to search & select agents`,
+    };
+  }
+  if (sc === "all") {
+    return {
+      on: true,
+      label: `Agents: All (${list.length})`,
+      tip: `Speaking all ${list.length} agents. Click to search & select agents`,
+    };
+  }
+  if (enabled.length === 0) {
+    return {
+      on: false,
+      label: "Agents: Off",
+      tip: "All agents off by default. Click to search and pick which agents speak",
+    };
+  }
+  return {
+    on: true,
+    label: enabled.length === 1 ? `Agents: ${enabled[0].space_name}` : `Agents: ${enabled.length} on`,
+    tip: `Speaking: ${enabled.map((a) => `${a.space_name} (${a.address})`).join(", ")}. Click to change`,
+  };
+}
+
 export function renderBannerStatus(view, { t, muted, sc, list, fAddr, enabled, who, waiting }) {
   const line = (accent, name, text) => h_flex().flex_1().min_w(0).gap(8).items_center()
     .when(Boolean(accent), (el) => el.child(accent))

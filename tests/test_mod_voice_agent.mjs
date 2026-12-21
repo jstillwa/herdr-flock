@@ -5,10 +5,12 @@ import assert from "node:assert/strict";
 import { resetHerdrTestEnv, findById, collectText } from "./_mod_test_helpers.mjs";
 
 const voiceAgentMod = await import("../plugins/voice-agent/mods/voice-agent/main.js");
+const voiceBannerMod = await import("../plugins/voice-agent/mods/voice-agent/banner.js");
 const voiceAgentsMod = await import("../plugins/voice-agent/mods/voice-agent-agents/main.js");
 const voiceVoicesMod = await import("../plugins/voice-agent/mods/voice-agent-voices/main.js");
 
 const VoiceAgent = voiceAgentMod.default;
+const { describeAgentsChip } = voiceBannerMod;
 const VoiceAgentAgents = voiceAgentsMod.default;
 const VoiceAgentVoices = voiceVoicesMod.default;
 
@@ -931,4 +933,40 @@ test("Global mute blocks Read all, mid-readLast, and mid-pollSelection playback 
   assert.equal(view.current, null);
   assert.equal(view.jobs.length, 0);
   assert.equal(view.lastSpoken, "");
+});
+
+test("describeAgentsChip handles all routing combinations (F-095)", () => {
+  const list = sampleAgents();
+  const who = (addr) => list.find((a) => a.address === addr)?.space_name ?? addr;
+
+  assert.deepEqual(describeAgentsChip({ sc: "focused", fAddr: "t1", list, enabled: [], who }), {
+    on: true,
+    label: "Agents: work",
+    tip: "Following focused agent (work \u00b7 t1). Click to search & select agents",
+  });
+  assert.deepEqual(describeAgentsChip({ sc: "focused", fAddr: null, list, enabled: [], who }), {
+    on: false,
+    label: "Agents: Focused",
+    tip: "Following focused agent. Click to search & select agents",
+  });
+  assert.deepEqual(describeAgentsChip({ sc: "all", fAddr: null, list, enabled: list, who }), {
+    on: true,
+    label: "Agents: All (2)",
+    tip: "Speaking all 2 agents. Click to search & select agents",
+  });
+  assert.deepEqual(describeAgentsChip({ sc: "selected", fAddr: null, list, enabled: [], who }), {
+    on: false,
+    label: "Agents: Off",
+    tip: "All agents off by default. Click to search and pick which agents speak",
+  });
+  assert.deepEqual(describeAgentsChip({ sc: "selected", fAddr: null, list, enabled: [list[0]], who }), {
+    on: true,
+    label: "Agents: work",
+    tip: "Speaking: work (t1). Click to change",
+  });
+  assert.deepEqual(describeAgentsChip({ sc: "selected", fAddr: null, list, enabled: list, who }), {
+    on: true,
+    label: "Agents: 2 on",
+    tip: "Speaking: work (t1), api-service (remote-1/t2). Click to change",
+  });
 });

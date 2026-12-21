@@ -174,37 +174,37 @@ def _config_bifrost_pair() -> tuple[str | None, str | None]:
     return url, key or None
 
 
+def _first_provider_origin(entries: object, fields: tuple[str, ...]) -> str | None:
+    if not isinstance(entries, dict):
+        return None
+    for name in _BIFROST_PROVIDERS:
+        entry = entries.get(name)
+        if not isinstance(entry, dict):
+            continue
+        for field in fields:
+            orig = _origin(entry.get(field, ""))
+            if orig:
+                return orig
+    return None
+
+
 def _find_pi_bifrost_url() -> str | None:
     auth = _read_json(os.path.expanduser("~/.pi/agent/auth.json"))
-    if isinstance(auth, dict):
-        for name in _BIFROST_PROVIDERS:
-            entry = auth.get(name)
-            if not isinstance(entry, dict):
-                continue
-            for field in ("baseUrl", "base_url", "url"):
-                orig = _origin(entry.get(field, ""))
-                if orig:
-                    return orig
+    orig = _first_provider_origin(auth, ("baseUrl", "base_url", "url"))
+    if orig:
+        return orig
 
     for fname in ("models.json", "models-store.json"):
         ms = _read_json(os.path.expanduser(f"~/.pi/agent/{fname}"))
         providers = ms.get("providers") if isinstance(ms, dict) else None
-        if not isinstance(providers, dict):
-            continue
-        for name in _BIFROST_PROVIDERS:
-            prov = providers.get(name)
-            if not isinstance(prov, dict):
-                continue
-            orig = _origin(prov.get("baseUrl", ""))
-            if orig:
-                return orig
+        orig = _first_provider_origin(providers, ("baseUrl",))
+        if orig:
+            return orig
 
     mcp = _read_json(os.path.expanduser("~/.pi/agent/mcp.json"))
     servers = mcp.get("mcpServers") if isinstance(mcp, dict) else None
     b = servers.get("bifrost") if isinstance(servers, dict) else None
-    if isinstance(b, dict):
-        return _origin(b.get("url", ""))
-    return None
+    return _origin(b.get("url", "")) if isinstance(b, dict) else None
 
 
 def _find_pi_bifrost_key() -> str | None:
@@ -288,7 +288,9 @@ def find_google_direct_key() -> str | None:
     for var in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
         if os.environ.get(var):
             return os.environ[var]
-    return _search_dotenv(("GEMINI_API_KEY", "GOOGLE_API_KEY"))
+    if _allow_dotenv():
+        return _search_dotenv(("GEMINI_API_KEY", "GOOGLE_API_KEY"))
+    return None
 
 
 def resolve_gemini_route() -> tuple[str, dict[str, str]]:

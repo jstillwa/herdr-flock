@@ -5,7 +5,7 @@ import { agents, checking, focused, panes, terminals, window, theme, exec, home,
 import { findPython, detach, ensureDirs, touchFile, removeFile, chunks, looksSecret, makeSleepFn, runHc, captureTerminal, parseLastReply, pickSpokenReply } from "./platform.js";
 import { createTurnWatcher, resolveFocusedAgent } from "./watcher.js";
 import { WakeController } from "./wake.js";
-import { renderBannerStatus } from "./banner.js";
+import { renderBannerStatus, describeAgentsChip } from "./banner.js";
 
 // Scripts and runtime state live in ~/.local/share/herdr-voice-agent:
 //   spool/<terminal>.json  replies from optional local Claude hooks ({kind: "say" | "stop", id, text})
@@ -707,23 +707,7 @@ export default class VoiceAgent extends View {
       .when(Boolean(label), (el) => el.child(maxW ? div().min_w(0).truncate().child(label) : label))
       .when(Boolean(trailingIcon), (el) => el.child(svg(ICON(trailingIcon)).size(10).flex_shrink_0().text_color(on ? t.accent_foreground : t.muted)));
 
-    const agentsOn = sc === "all" || (sc === "focused" && Boolean(fAddr)) || (sc === "selected" && enabled.length > 0);
-    const agentsLabel = sc === "focused"
-      ? (fAddr ? `Agents: ${who(fAddr)}` : "Agents: Focused")
-      : sc === "all"
-        ? `Agents: All (${list.length})`
-        : enabled.length === 0
-          ? "Agents: Off"
-          : enabled.length === 1
-            ? `Agents: ${enabled[0].space_name}`
-            : `Agents: ${enabled.length} on`;
-    const agentsTip = sc === "focused"
-      ? `Following focused agent${fAddr ? ` (${who(fAddr)} \u00b7 ${fAddr})` : ""}. Click to search & select agents`
-      : sc === "all"
-        ? `Speaking all ${list.length} agents. Click to search & select agents`
-        : enabled.length === 0
-          ? "All agents off by default. Click to search and pick which agents speak"
-          : `Speaking: ${enabled.map((a) => `${a.space_name} (${a.address})`).join(", ")}. Click to change`;
+    const { on: agentsOn, label: agentsLabel, tip: agentsTip } = describeAgentsChip({ sc, fAddr, list, enabled, who });
 
     const cur = this.current;
     const summaries = (shared("voice-agent.mode") ?? "summary") === "summary";

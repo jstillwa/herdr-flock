@@ -739,3 +739,17 @@ def test_reviewer_profile_matches_worker_protocol() -> None:
     assert "instead of claiming or completing the bead" in protocol_md
     assert "team complete" not in reviewer_md
     assert "team send lead" in reviewer_md
+
+
+def test_readme_contract_alignment() -> None:
+    """INV-OPS-06 (F-011, F-012): README matches removed handoff.md and bearer-auth exemptions."""
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "handoff.md" not in readme.lower()
+    assert "memory.md" in readme
+    assert "team complete" in readme
+    bearer_line = next((line for line in readme.splitlines() if line.startswith("- **Bearer Auth**:")), "")
+    assert bearer_line, "README.md is missing '- **Bearer Auth**:' bullet"
+    assert "every `team-hub` and `bd serve` route requires" not in bearer_line.lower()
+    assert "every route requires" not in bearer_line.lower()
+    assert "OPTIONS" in bearer_line
+    assert "POST /hooks/{slug}" in bearer_line
