@@ -9,13 +9,15 @@ from pathlib import Path
 from typing import Any
 
 from herdr_team.commands._common import CliError
-from herdr_team.herdr import HcRunner, HerdrError, hc_get, hc_ls
+from herdr_team.herdr import HcRunner, HerdrError, hc_get, hc_kill, hc_ls
 from herdr_team.hub_client import HubClient, HubError
 from herdr_team.identity import (
     IdentityContext,
+    IdentityError,
     InvalidIdentityError,
     UnreachableMachineError,
     discover_identity_context,
+    is_canonical_terminal,
     qualify_run_terminal,
     resolve_observer_machine_route,
 )
@@ -253,6 +255,101 @@ def record_cleanup_retention(
     )
 
 
+def _route_temp_terminal_for_kill(
+    raw_addr: str,
+    *,
+    machine_hint: str = "",
+    id_ctx: IdentityContext | None = None,
+) -> str:
+    clean = (raw_addr or "").strip()
+    if not clean:
+        return ""
+    if id_ctx is not None:
+        try:
+            canon = clean if is_canonical_terminal(clean) else id_ctx.normalize_terminal(clean, allow_empty=True)
+            if not canon and machine_hint and "/" not in clean:
+                canon = id_ctx.normalize_terminal(f"{machine_hint}/{clean}", allow_empty=True)
+            if canon:
+                return id_ctx.route_for_terminal(canon)
+        except IdentityError:
+            pass
+    return clean
+
+
+def _is_same_caller_terminal(
+    run: dict[str, Any],
+    term_addr: str,
+    *,
+    id_ctx: IdentityContext | None,
+) -> bool:
+    run_id = str(run.get("id") or "").strip()
+    env_run_id = os.environ.get("TEAM_RUN_ID", "").strip()
+    if run_id and env_run_id and env_run_id == run_id:
+        return True
+    env_term = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if not env_term or not term_addr:
+        return False
+    if env_term == term_addr:
+        return True
+    if id_ctx is not None:
+        try:
+            canon_env = id_ctx.normalize_terminal(env_term, allow_empty=True)
+            canon_target = (
+                term_addr
+                if is_canonical_terminal(term_addr)
+                else id_ctx.normalize_terminal(term_addr, allow_empty=True)
+            )
+            if canon_env and canon_target and canon_env == canon_target:
+                return True
+        except IdentityError:
+            pass
+    return False
+
+
+def kill_completed_temp_terminal(
+    run: dict[str, Any],
+    *,
+    id_ctx: IdentityContext | None = None,
+    hc_runner: HcRunner | None = None,
+) -> dict[str, Any]:
+    """Best-effort kill for a live temp worker terminal after teardown/closure by an external caller."""
+    if not run.get("is_temp"):
+        return {"terminal_killed": False}
+    term_addr = str(run.get("terminal") or "").strip()
+    if not term_addr:
+        return {"terminal_killed": False}
+    if _is_same_caller_terminal(run, term_addr, id_ctx=id_ctx):
+        return {"terminal_killed": False}
+    route_target = _route_temp_terminal_for_kill(
+        term_addr,
+        machine_hint=str(run.get("machine") or ""),
+        id_ctx=id_ctx,
+    )
+    if not route_target:
+        return {"terminal_killed": False}
+    try:
+        detail = hc_get(route_target, runner=hc_runner)
+    except HerdrError as exc:
+        if exc.kind == "not_found":
+            return {"terminal_killed": False}
+        return {"terminal_killed": False, "terminal_kill_error": str(exc)}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"terminal_killed": False, "terminal_kill_error": str(exc)}
+    if not isinstance(detail, dict) or not is_live_terminal(detail):
+        return {"terminal_killed": False}
+    run_id = str(run.get("id") or "").strip()
+    labels = detail.get("labels")
+    if isinstance(labels, dict):
+        label_owner = str(labels.get("team.run") or "").strip()
+        if label_owner and run_id and label_owner != run_id:
+            return {"terminal_killed": False}
+    try:
+        hc_kill(route_target, runner=hc_runner)
+    except (HerdrError, IdentityError, OSError, subprocess.SubprocessError) as exc:
+        return {"terminal_killed": False, "terminal_kill_error": str(exc)}
+    return {"terminal_killed": True}
+
+
 def auto_teardown_temp_run(
     run: dict[str, Any],
     *,
@@ -292,6 +389,8 @@ def auto_teardown_temp_run(
             )
             err = "; ".join(str(e) for e in (td_res.get("errors") or [])) or None
             if td_res.get("worktree_removed"):
+                kill_res = kill_completed_temp_terminal(run, id_ctx=id_ctx, hc_runner=hc_runner)
+                td_res.update(kill_res)
                 updated = record_cleanup_retention(hub_client, run_id, td_res)
                 return updated, td_res, err
             return None, td_res, err
@@ -353,6 +452,8 @@ def auto_teardown_temp_run(
         removal["unmerged_commit_count"] = 0 if removal.get("branch_deleted") else unmerged_commit_count
         err = "; ".join(str(e) for e in (removal.get("errors") or [])) or None
         if removal.get("worktree_removed"):
+            kill_res = kill_completed_temp_terminal(run, id_ctx=id_ctx, hc_runner=hc_runner)
+            removal.update(kill_res)
             updated = record_cleanup_retention(hub_client, run_id, removal)
             return updated, removal, err
         return None, removal, err

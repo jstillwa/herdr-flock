@@ -156,6 +156,7 @@ class _FakeHc:
             {"id": "remote-box-core", "name": "remote-box", "state": "connected"},
         ]
         self.sent: list[dict[str, Any]] = []
+        self.killed: list[str] = []
 
     def __call__(
         self,
@@ -193,6 +194,13 @@ class _FakeHc:
         if argv[:2] == ["hc", "send"]:
             self.sent.append({"target": argv[2], "body": input_text or ""})
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
+        if argv[:2] == ["hc", "kill"]:
+            target = argv[-1]
+            self.killed.append(target)
+            for term in self.terminals:
+                if term.get("address") == target:
+                    term["state"] = "finished"
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True, "address": target}), stderr="")
         if argv[:2] == ["hc", "read"]:
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"output": ""}), stderr="")
         return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
