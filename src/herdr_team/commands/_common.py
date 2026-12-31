@@ -13,7 +13,7 @@ from typing import Any
 
 from herdr_team.agents import ROLE_MEMORY_CHAR_LIMIT, AgentProfile
 from herdr_team.beads import BeadsHttpClient
-from herdr_team.config import DEFAULT_CONFIG_PATH, TeamConfig, read_token
+from herdr_team.config import DEFAULT_CONFIG_PATH, TeamConfig, read_token, resolve_token_path
 from herdr_team.core import MAX_QUESTION_CHARS
 from herdr_team.core.errors import CliError
 from herdr_team.core.stage_labels import (
@@ -105,7 +105,7 @@ def _runbook_search_dirs(cfg: TeamConfig, override: list[str | Path] | None = No
 
 def _make_bd_client(cfg: TeamConfig) -> BeadsHttpClient:
     token: str | None = None
-    token_path = Path(cfg.bd_token_file).expanduser()
+    token_path = resolve_token_path(cfg.bd_token_file)
     if token_path.is_file():
         token = read_token(token_path)
     return BeadsHttpClient(cfg.bd_url, token=token, actor="team-cli")

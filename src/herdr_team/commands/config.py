@@ -30,6 +30,7 @@ from herdr_team.config import (
     UpgradeConfig,
     config_to_dict,
     load_config,
+    resolve_token_path,
     save_config,
     shepherd_to_dict,
     validate_shepherd_config,
@@ -304,7 +305,7 @@ def _sync_hub_after_config_set(
         own_best_hub = False
         try:
             if best_hub is None:
-                token_path = Path(updated_cfg.hub_token_file).expanduser()
+                token_path = resolve_token_path(updated_cfg.hub_token_file)
                 if token_path.is_file():
                     best_hub = _make_hub_client(updated_cfg, timeout=2.0)
                     own_best_hub = True

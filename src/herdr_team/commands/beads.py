@@ -6,7 +6,6 @@ import argparse
 import os
 from collections.abc import Sequence
 from contextlib import suppress
-from pathlib import Path
 from typing import Any
 
 from herdr_team.beads import BeadsError, compute_project_label_patch
@@ -25,6 +24,7 @@ from herdr_team.commands._common import (
     open_bd_client,
 )
 from herdr_team.commands.complete import _notify_bead_cli_best_effort
+from herdr_team.config import resolve_token_path
 from herdr_team.hub_client import HubError
 from herdr_team.jira_import import format_jira_import, import_jira_issues
 from herdr_team.teams import validate_project_slug
@@ -79,7 +79,7 @@ def _fetch_assignments_by_bead(ctx: CliContext) -> dict[str, dict[str, Any]]:
     own_client = False
     try:
         if client is None:
-            token_path = Path(ctx.cfg.hub_token_file).expanduser()
+            token_path = resolve_token_path(ctx.cfg.hub_token_file)
             if not ctx.cfg.hub_url or not token_path.is_file():
                 return {}
             client = _make_hub_client(ctx.cfg, timeout=3.0)

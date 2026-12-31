@@ -1124,4 +1124,3 @@ def test_auto_teardown_kills_live_temp_terminal_for_external_caller_only(
     )
     assert res_ro["teardown"]["terminal_killed"] is True
     assert "t-ro" in hc.killed
-

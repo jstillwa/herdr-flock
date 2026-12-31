@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -19,7 +18,7 @@ from herdr_team.commands._common import (
     _resolve_caller_terminal_context,
     _resolve_message_metadata,
 )
-from herdr_team.config import TeamConfig
+from herdr_team.config import TeamConfig, resolve_token_path
 from herdr_team.herdr import HcRunner, HerdrError
 from herdr_team.hub_client import HubClient, HubError
 from herdr_team.identity import (
@@ -117,7 +116,7 @@ def _notify_bead_cli_best_effort(
     own_notify_hub = False
     try:
         if notify_hub is None:
-            if not Path(cfg.hub_token_file).expanduser().is_file():
+            if not resolve_token_path(cfg.hub_token_file).is_file():
                 return
             try:
                 notify_hub = _make_hub_client(cfg, timeout=2.0)
