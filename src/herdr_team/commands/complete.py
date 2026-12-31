@@ -13,7 +13,7 @@ import httpx
 from herdr_team._post_merge_check import handle_closed_bead_on_complete
 from herdr_team.agents import ROLE_MEMORY_CHAR_LIMIT, validate_agent_slug
 from herdr_team.beads import BeadsHttpClient
-from herdr_team.commands._clean_liveness import auto_teardown_temp_run
+from herdr_team.commands._clean_liveness import auto_teardown_temp_run, kill_completed_temp_terminal
 from herdr_team.commands._common import (
     CliContext,
     CliError,
@@ -258,13 +258,26 @@ def _maybe_teardown_completed_run(
         if run_for_teardown is not None
         else "on_dirty"
     )
+    if run_for_teardown is None or not run_for_teardown.get("is_temp") or req.keep_worktree:
+        return None, None, None
+    has_worktree = bool(str(run_for_teardown.get("worktree") or "").strip())
+    if not has_worktree:
+        if effective_outcome == "done" or req.teardown:
+            kill_res = kill_completed_temp_terminal(
+                run_for_teardown,
+                id_ctx=id_ctx,
+                hc_runner=req.hc_runner,
+            )
+            if kill_res.get("terminal_killed") or kill_res.get("terminal_kill_error"):
+                return (
+                    None,
+                    {"worktree_removed": False, **kill_res},
+                    kill_res.get("terminal_kill_error") or None,
+                )
+        return None, None, None
     if not (
-        run_for_teardown is not None
-        and run_for_teardown.get("is_temp")
-        and str(run_for_teardown.get("worktree") or "").strip()
-        and run_for_teardown.get("worktree_kept")
+        run_for_teardown.get("worktree_kept")
         and effective_outcome in ("review", "done")
-        and not req.keep_worktree
         and (req.teardown or keep_policy != "always")
     ):
         return None, None, None

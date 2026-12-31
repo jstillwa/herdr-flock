@@ -4,7 +4,13 @@ import { panes, shared, spaces } from "herdr";
 import { SHARED_KEYS } from "../../constants.js";
 import { isRoomShellFocusAddr, matchesLocalNormalizedAddr } from "./terminal_kind.js";
 import { isShepherdTerminal } from "./shepherd.js";
-import { statusMeta, resolveTerminalActivity, normalizeStatus } from "./status.js";
+import {
+  statusMeta,
+  resolveTerminalActivity,
+  normalizeStatus,
+  isFinishedTempRun,
+  parseBgShellReport,
+} from "./status.js";
 import { computeAgentBudget, resolveBudgetThresholds } from "./budget.js";
 import { isBeadIncompleteOpen, indexAssignmentsByBead, indexAssignmentsByTerminal } from "./beads.js";
 import {
@@ -288,7 +294,7 @@ export function buildTerminalCard(term, agentEntry, indexes = {}, opts = {}) {
   const machine = canonicalMachine
     ? machineDisplayLabel(canonicalMachine, idCtx)
     : (address.includes("/") ? address.split("/")[0] : "local");
-  const oscStatus = normalizeStatus(agentEntry?.status) || normalizeStatus(term?.status) || "idle";
+  const rawOscStatus = normalizeStatus(agentEntry?.status) || normalizeStatus(term?.status) || "idle";
   const runStatus = effectiveLiveRunStatus(run, bead, true);
   const defaultRole = opts.defaultRole || "Agent";
   const role = profile?.role || labels["team.role"] || (labels["team.run"] ? "Worker" : (term?.program?.name || defaultRole));
@@ -307,15 +313,24 @@ export function buildTerminalCard(term, agentEntry, indexes = {}, opts = {}) {
       );
   const roleFlags = buildAgentCardRoleFlags(labels, profile, agentSlug, run, idCtx, canonicalMachine);
   const activity = resolveTerminalActivity(state, canonicalAddress || term || address);
+  const bgShellReport = rawOscStatus === "working" ? parseBgShellReport(term) : null;
+  const finishedTempRun = isFinishedTempRun(runStatus, roleFlags.isPersistent);
+  const oscStatus = bgShellReport ? "done" : rawOscStatus;
   const directSubagentCount = activity.subagents;
-  const bgJobCount = activity.bg_jobs;
+  const bgJobCount = bgShellReport
+    ? (finishedTempRun ? 0 : Math.max(activity.bg_jobs, bgShellReport.count))
+    : activity.bg_jobs;
   const beadOpen = Boolean(
     beadId &&
     (assignment
       ? (assignment.column !== "Done" && assignment.column !== "Awaiting merge")
       : isBeadIncompleteOpen(bead)),
   );
-  const directSummary = activity.summary;
+  const directSummary = bgShellReport
+    ? (activity.summary
+      ? (activity.summary.includes(bgShellReport.msg) ? activity.summary : `${activity.summary}; ${bgShellReport.msg}`)
+      : bgShellReport.msg)
+    : activity.summary;
   const statusExtra = {
     subagentCount: directSubagentCount,
     bgJobCount,

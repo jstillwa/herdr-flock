@@ -158,6 +158,26 @@ export function normalizeStatus(val) {
   return "";
 }
 
+const FINISHED_TEMP_RUN_STATUSES = new Set(["completed", "stopped_by_lead", "aborted"]);
+const BG_SHELL_RUNNING_RE = /\b(\d+)\s+shells?\s+still\s+running\b/i;
+
+export function isFinishedTempRun(runStatus, isPersistent = false) {
+  if (isPersistent) return false;
+  return FINISHED_TEMP_RUN_STATUSES.has(String(runStatus || "").trim().toLowerCase());
+}
+
+export function parseBgShellReport(term) {
+  const report =
+    term?.report && typeof term.report === "object"
+      ? term.report
+      : (term?.status && typeof term.status === "object" ? term.status : null);
+  const msg = String(report?.msg || "").trim();
+  if (!msg) return null;
+  const m = BG_SHELL_RUNNING_RE.exec(msg);
+  if (!m) return null;
+  return { count: Math.max(1, Number(m[1]) || 1), msg };
+}
+
 export function parseTerminalPrompt(term) {
   const report =
     term?.report && typeof term.report === "object"

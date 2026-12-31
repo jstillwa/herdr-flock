@@ -951,3 +951,177 @@ def test_complete_bead_honors_run_keep_worktree_policy_and_cli_overrides(
     finally:
         hub.close()
         app.state.store.close()
+
+
+def test_auto_teardown_kills_live_temp_terminal_for_external_caller_only(
+    env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = env["repo_dir"]
+    base_commit = env["base_commit"]
+    wt_root = env["wt_root"]
+    hub = env["hub"]
+    bd = env["bd"]
+    hc: _FakeHc = env["hc"]
+    hc.terminals.append({"address": "t0", "name": "lead", "state": "live", "status": "idle"})
+
+    # 1. External caller (Lead t0) tears down a temp worktree run whose terminal is still live -> kills temp terminal
+    monkeypatch.setenv("HC_TERMINAL_ID", "t0")
+    monkeypatch.setenv("TEAM_RUN_ID", "lead-run-0")
+    bd.issues["bd-ext"] = {"id": "bd-ext", "title": "Ext", "status": "open", "labels": [], "comments": []}
+    wt_ext = create_worktree(str(repo), str(wt_root), "bd-ext", "runext111")
+    run_ext = hub.create_run_intent(
+        "bd-ext",
+        "lint-fixer",
+        "local",
+        repo=str(repo),
+        worktree=wt_ext["worktree"],
+        branch=wt_ext["branch"],
+        base_commit=base_commit,
+        base_branch="main",
+        terminal="t-ext",
+        lead_addr="t0",
+        is_temp=True,
+    )
+    hub.update_run(run_ext["id"], status="running")
+    hc.terminals.append(
+        {
+            "address": "t-ext",
+            "name": "lint-fixer-bd-ext",
+            "state": "live",
+            "status": "working",
+            "labels": {"team.run": run_ext["id"], "team.temp": "1"},
+        }
+    )
+
+    res_ext = complete_bead(
+        bead_id="bd-ext",
+        hub_client=hub,
+        bd_client=bd,
+        outcome="done",
+        run_id=run_ext["id"],
+        hc_runner=hc,
+    )
+    assert res_ext["teardown"]["worktree_removed"] is True
+    assert res_ext["teardown"]["terminal_killed"] is True
+    assert "t-ext" in hc.killed
+
+    # 2. Self-completion from inside the worker's own terminal -> removes worktree, MUST NOT self-kill
+    bd.issues["bd-self"] = {"id": "bd-self", "title": "Self", "status": "open", "labels": [], "comments": []}
+    wt_self = create_worktree(str(repo), str(wt_root), "bd-self", "runself222")
+    run_self = hub.create_run_intent(
+        "bd-self",
+        "lint-fixer",
+        "local",
+        repo=str(repo),
+        worktree=wt_self["worktree"],
+        branch=wt_self["branch"],
+        base_commit=base_commit,
+        base_branch="main",
+        terminal="t-self",
+        lead_addr="t0",
+        is_temp=True,
+    )
+    hub.update_run(run_self["id"], status="running")
+    hc.terminals.append(
+        {
+            "address": "t-self",
+            "name": "lint-fixer-bd-self",
+            "state": "live",
+            "status": "working",
+            "labels": {"team.run": run_self["id"], "team.temp": "1"},
+        }
+    )
+    monkeypatch.setenv("HC_TERMINAL_ID", "t-self")
+    monkeypatch.setenv("TEAM_RUN_ID", run_self["id"])
+
+    res_self = complete_bead(
+        bead_id="bd-self",
+        hub_client=hub,
+        bd_client=bd,
+        outcome="done",
+        run_id=run_self["id"],
+        hc_runner=hc,
+    )
+    assert res_self["teardown"]["worktree_removed"] is True
+    assert res_self["teardown"]["terminal_killed"] is False
+    assert "t-self" not in hc.killed
+
+    # 3. Terminal reused by a different team.run label -> MUST NOT kill
+    monkeypatch.setenv("HC_TERMINAL_ID", "t0")
+    monkeypatch.setenv("TEAM_RUN_ID", "lead-run-0")
+    bd.issues["bd-reuse"] = {"id": "bd-reuse", "title": "Reuse", "status": "open", "labels": [], "comments": []}
+    wt_reuse = create_worktree(str(repo), str(wt_root), "bd-reuse", "runreuse333")
+    run_reuse = hub.create_run_intent(
+        "bd-reuse",
+        "lint-fixer",
+        "local",
+        repo=str(repo),
+        worktree=wt_reuse["worktree"],
+        branch=wt_reuse["branch"],
+        base_commit=base_commit,
+        base_branch="main",
+        terminal="t-reuse",
+        lead_addr="t0",
+        is_temp=True,
+    )
+    hub.update_run(run_reuse["id"], status="running")
+    hc.terminals.append(
+        {
+            "address": "t-reuse",
+            "name": "other-worker",
+            "state": "live",
+            "status": "working",
+            "labels": {"team.run": "completely-different-run", "team.temp": "1"},
+        }
+    )
+
+    res_reuse = complete_bead(
+        bead_id="bd-reuse",
+        hub_client=hub,
+        bd_client=bd,
+        outcome="done",
+        run_id=run_reuse["id"],
+        hc_runner=hc,
+    )
+    assert res_reuse["teardown"]["worktree_removed"] is True
+    assert res_reuse["teardown"]["terminal_killed"] is False
+    assert "t-reuse" not in hc.killed
+
+    # 4. Read-only temp worker (no worktree) closed externally with outcome=done -> kills live temp terminal
+    bd.issues["bd-ro"] = {"id": "bd-ro", "title": "ReadOnly", "status": "open", "labels": [], "comments": []}
+    run_ro = hub.create_run_intent(
+        "bd-ro",
+        "verifier",
+        "local",
+        repo=str(repo),
+        worktree="",
+        branch="",
+        terminal="t-ro",
+        lead_addr="t0",
+        is_temp=True,
+    )
+    hub.update_run(run_ro["id"], status="running")
+    hc.terminals.append(
+        {
+            "address": "t-ro",
+            "name": "verifier-bd-ro",
+            "state": "live",
+            "status": "done",
+            "labels": {"team.run": run_ro["id"], "team.temp": "1"},
+        }
+    )
+
+    res_ro = complete_bead(
+        bead_id="bd-ro",
+        hub_client=hub,
+        bd_client=bd,
+        outcome="done",
+        run_id=run_ro["id"],
+        verify_cmd="true",
+        verify_exit_code=0,
+        hc_runner=hc,
+    )
+    assert res_ro["teardown"]["terminal_killed"] is True
+    assert "t-ro" in hc.killed
+
