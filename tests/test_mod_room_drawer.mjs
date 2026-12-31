@@ -287,6 +287,110 @@ test("42. Cross-Harness 6-State Agent Status: Lead Flock rollup, pi/claude subag
   }
 });
 
+test("42b. Completed temp worker with lingering background shell does not show Working or roll up into Lead Subagents (N); active worker with bg shell shows Working (bg)", () => {
+  const leadAddr = "dev-box-01/t300";
+  const completedBgAddr = "dev-box-01/t301";
+  const completedTurnAddr = "dev-box-01/t302";
+  const activeBgAddr = "dev-box-01/t303";
+
+  const env = resetHerdrTestEnv({
+    agents: [
+      { address: leadAddr, status: "done", space_name: "Chonkie" },
+      { address: completedBgAddr, status: "working", space_name: "LintFixer" },
+      { address: completedTurnAddr, status: "working", space_name: "FinishingTemp" },
+      { address: activeBgAddr, status: "working", space_name: "ActiveBg" },
+    ],
+    terminals: [
+      {
+        address: leadAddr,
+        state: "live",
+        status: "done",
+        turn: 112,
+        labels: { "team.agent": "planner-neon", "team.lead": "1", "team.persistent": "1", "team.title": "Chonkie", "team.project": "chonkie" },
+      },
+      {
+        address: completedBgAddr,
+        state: "live",
+        status: "working",
+        report: { app: "claude-code", state: "working", msg: "1 shell still running" },
+        turn: 0,
+        labels: { "team.agent": "lint-fixer", "team.parent": leadAddr, "team.bead": "herdr-n79z", "team.run": "run-n79z", "team.temp": "1", "team.project": "chonkie" },
+      },
+      {
+        address: completedTurnAddr,
+        state: "live",
+        status: "working",
+        turn: 0,
+        labels: { "team.agent": "implementer", "team.parent": leadAddr, "team.bead": "herdr-done2", "team.run": "run-done2", "team.temp": "1", "team.project": "chonkie" },
+      },
+      {
+        address: activeBgAddr,
+        state: "live",
+        status: "working",
+        report: { app: "claude-code", state: "working", msg: "2 shells still running" },
+        turn: 3,
+        labels: { "team.agent": "test-engineer", "team.parent": leadAddr, "team.bead": "herdr-open", "team.run": "run-open", "team.temp": "1", "team.project": "chonkie" },
+      },
+    ],
+  });
+
+  const baseRuns = [
+    { id: "run-n79z", bead_id: "herdr-n79z", agent: "lint-fixer", machine: "core:B-remote", terminal: "core:B-remote/t301", lead_addr: "core:B-remote/t300", status: "completed", outcome: "review", is_temp: true, project: "chonkie" },
+    { id: "run-done2", bead_id: "herdr-done2", agent: "implementer", machine: "core:B-remote", terminal: "core:B-remote/t302", lead_addr: "core:B-remote/t300", status: "completed", outcome: "done", is_temp: true, project: "chonkie" },
+    { id: "run-open", bead_id: "herdr-open", agent: "test-engineer", machine: "core:B-remote", terminal: "core:B-remote/t303", lead_addr: "core:B-remote/t300", status: "running", outcome: null, is_temp: true, project: "chonkie" },
+  ];
+  const state = makeBaseState({
+    identityStatus: "ready",
+    identityContext: makeBaseIdentityCtx("dev-box-01"),
+    beads: [
+      { id: "herdr-n79z", title: "CVE fix", status: "closed", labels: ["project:chonkie"] },
+      { id: "herdr-done2", title: "Finished bead", status: "closed", labels: ["project:chonkie"] },
+      { id: "herdr-open", title: "Running test suite", status: "in_progress", labels: ["project:chonkie"] },
+    ],
+    runs: baseRuns,
+    agentProfiles: [
+      { slug: "planner-neon", display_name: "Planner Neon", role: "Orchestrator" },
+      { slug: "lint-fixer", display_name: "Lint Fixer", role: "Lint Fixer" },
+      { slug: "implementer", display_name: "Implementer", role: "Implementer" },
+      { slug: "test-engineer", display_name: "Test Engineer", role: "Test Engineer" },
+    ],
+  });
+
+  const sbView = createView("sidebar", {}, state);
+  const sbTree = renderWithGuard(env, () =>
+    sidebarMod.renderSidebar(sbView, env.createCx(), env.theme, state),
+  );
+
+  // 1) Completed temp worker with "1 shell still running" must NOT show Working; renders Done (unread)
+  const completedBgCard = findById(sbTree, `team-agent-card-${completedBgAddr}`);
+  assert.ok(completedBgCard);
+  const completedBgTexts = collectText(completedBgCard);
+  assert.ok(completedBgTexts.includes("Done (unread)"), `Expected Done (unread) for completed bg-shell temp worker, got: ${JSON.stringify(completedBgTexts)}`);
+  assert.ok(!completedBgTexts.includes("Working"), `Completed bg-shell temp worker must NOT show Working, got: ${JSON.stringify(completedBgTexts)}`);
+
+  // 2) Active temp worker with "2 shells still running" shows Working (bg), NOT Working
+  const activeBgCard = findById(sbTree, `team-agent-card-${activeBgAddr}`);
+  assert.ok(activeBgCard);
+  const activeBgTexts = collectText(activeBgCard);
+  assert.ok(activeBgTexts.includes("Working (bg)"), `Expected Working (bg) for active bg-shell worker, got: ${JSON.stringify(activeBgTexts)}`);
+
+  // 3) Lead rolls up ONLY the 1 active running worker (t303), ignoring both completed temp workers (t301, t302) -> Subagents (1)
+  const leadCard = findById(sbTree, `team-agent-card-${leadAddr}`);
+  assert.ok(leadCard);
+  const leadTexts = collectText(leadCard);
+  assert.ok(leadTexts.includes("Subagents (1)"), `Expected Subagents (1) from active worker only, got: ${JSON.stringify(leadTexts)}`);
+
+  // 4) Once active worker also completes, Lead drops Subagents (1) and shows Done (unread)
+  state.runs = baseRuns.map((r) => (r.id === "run-open" ? { ...r, status: "completed", outcome: "done" } : r));
+  state.beads[2] = { ...state.beads[2], status: "closed" };
+  const sbDoneTree = renderWithGuard(env, () =>
+    sidebarMod.renderSidebar(sbView, env.createCx(), env.theme, state),
+  );
+  const leadDoneTexts = collectText(findById(sbDoneTree, `team-agent-card-${leadAddr}`));
+  assert.ok(leadDoneTexts.includes("Done (unread)"), `Expected Done (unread) once all temp runs completed, got: ${JSON.stringify(leadDoneTexts)}`);
+  assert.ok(!leadDoneTexts.some((txt) => txt.startsWith("Subagents")), `Lead must NOT show Subagents once all temp runs completed, got: ${JSON.stringify(leadDoneTexts)}`);
+});
+
 test("47. Room drawer linked agent removes Save button, auto-saves form & handoff via asyncCx.sleep(600) with sleep forwarding, debounces rapid edits, avoids error spin-loops, and preserves concurrent edits", async () => {
   const profiles = [
     {

@@ -2,7 +2,7 @@
 
 import { shared } from "herdr";
 import { SHARED_KEYS, SENTINELS } from "../../constants.js";
-import { statusMeta } from "./status.js";
+import { statusMeta, isFinishedTempRun } from "./status.js";
 import { isBeadIncompleteOpen } from "./beads.js";
 import {
   getIdentityContext,
@@ -137,6 +137,7 @@ export function applyFlockRollup(cards) {
     let childBlockedCount = 0;
     const activeNames = [];
     for (const kid of kids) {
+      if (isFinishedTempRun(kid.runStatus || kid.run?.status, kid.isPersistent)) continue;
       const kKey = kid.status?.key;
       if (kKey === "working" || kKey === "subagents") {
         childActiveCount += 1;
