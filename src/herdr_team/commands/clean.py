@@ -24,7 +24,7 @@ from herdr_team.commands._common import (
     _print_output,
     open_hub_client,
 )
-from herdr_team.config import TeamConfig, read_token
+from herdr_team.config import TeamConfig, read_token, resolve_token_path
 from herdr_team.herdr import HcRunner
 from herdr_team.hub_client import HubClient, HubError
 from herdr_team.identity import (
@@ -714,7 +714,7 @@ def _cmd_clean(args: argparse.Namespace, ctx: CliContext) -> int:
             if eff_bd is None:
                 try:
                     token: str | None = None
-                    token_path = Path(ctx.cfg.bd_token_file).expanduser()
+                    token_path = resolve_token_path(ctx.cfg.bd_token_file)
                     if token_path.is_file():
                         token = read_token(token_path)
                     eff_bd = BeadsHttpClient(ctx.cfg.bd_url, token=token, actor="team-cli", timeout=2.0)

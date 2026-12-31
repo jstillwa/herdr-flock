@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 from typing import Any
 
 from herdr_team._worktree_removal import _parse_porcelain_path
@@ -16,7 +15,7 @@ from herdr_team.commands._common import (
     open_hub_client,
 )
 from herdr_team.commands.complete import complete_bead
-from herdr_team.config import read_token
+from herdr_team.config import read_token, resolve_token_path
 from herdr_team.handoffs import find_reusable_passing_verification
 from herdr_team.herdr import HcRunner
 from herdr_team.hub_client import HubClient, HubError
@@ -480,7 +479,7 @@ def _cmd_merge(args: argparse.Namespace, ctx: CliContext) -> int:
             if eff_bd_opt is None:
                 try:
                     token: str | None = None
-                    token_path = Path(ctx.cfg.bd_token_file).expanduser()
+                    token_path = resolve_token_path(ctx.cfg.bd_token_file)
                     if token_path.is_file():
                         token = read_token(token_path)
                     eff_bd_opt = BeadsHttpClient(ctx.cfg.bd_url, token=token, actor="team-cli", timeout=2.0)

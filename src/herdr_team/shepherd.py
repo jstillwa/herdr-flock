@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from herdr_team.agents import AgentProfile, build_context_rules_prompt_section
-from herdr_team.config import TeamConfig, read_token, shepherd_to_dict
+from herdr_team.config import TeamConfig, read_token, resolve_token_path, shepherd_to_dict
 from herdr_team.herdr import (
     HcRunner,
     HerdrError,
@@ -461,7 +461,7 @@ def ensure_shepherd(
     eff_hub = hub_client
     own_hub = False
     if eff_hub is None:
-        tok_path = Path(cfg.hub_token_file).expanduser()
+        tok_path = resolve_token_path(cfg.hub_token_file)
         if tok_path.is_file():
             eff_hub = HubClient(cfg.hub_url, token=read_token(tok_path), timeout=5.0)
             own_hub = True

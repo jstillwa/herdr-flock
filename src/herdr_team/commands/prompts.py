@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 
 from herdr_team.commands._common import (
     CliContext,
@@ -13,6 +12,7 @@ from herdr_team.commands._common import (
     _print_output,
     _resolve_message_metadata,
 )
+from herdr_team.config import resolve_token_path
 from herdr_team.prompts import inspect_terminal_prompt, submit_terminal_prompt_answers
 
 
@@ -63,7 +63,7 @@ def _cmd_prompt_answer(args: argparse.Namespace, ctx: CliContext) -> int:
         log_hub = ctx.hub_client
         own_log_hub = False
         if log_hub is None:
-            token_path = Path(ctx.cfg.hub_token_file).expanduser()
+            token_path = resolve_token_path(ctx.cfg.hub_token_file)
             if token_path.is_file():
                 log_hub = _make_hub_client(ctx.cfg, timeout=3.0)
                 own_log_hub = True

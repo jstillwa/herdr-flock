@@ -13,6 +13,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from herdr_team._config_tokens import (
+    DEFAULT_BD_TOKEN_FILE,
+    DEFAULT_HUB_TOKEN_FILE,
+    _resolve_default_token_file,
+    _token_is_loaded,
+    read_token,
+    resolve_token_path,  # noqa: F401
+)
 from herdr_team._config_upgrade import (
     UpgradeConfig,
     _req_bool,
@@ -432,8 +440,8 @@ class TeamConfig:
 
     bd_url: str = "http://127.0.0.1:8420"
     hub_url: str = "http://127.0.0.1:8421"
-    bd_token_file: str = "~/.config/herdr-team/bd-token"
-    hub_token_file: str = "~/.config/herdr-team/hub-token"
+    bd_token_file: str = DEFAULT_BD_TOKEN_FILE
+    hub_token_file: str = DEFAULT_HUB_TOKEN_FILE
     default_machine: str = "local"
     hub_machine: str = "local"
     worktree_root: str = "~/.herdr/worktrees"
@@ -500,17 +508,6 @@ class TeamConfig:
 def effective_summary_model(cfg: TeamConfig) -> str:
     """Return the effective summary model, inheriting shepherd.model when summary.model is blank."""
     return cfg.summary.model.strip() or cfg.shepherd.model.strip() or "inception/mercury-3"
-
-
-def read_token(path: str | Path) -> str:
-    """Read a Bearer token from disk without logging or echoing its value."""
-    expanded = Path(path).expanduser()
-    if not expanded.is_file():
-        raise FileNotFoundError(f"Token file not found: {expanded}")
-    token = expanded.read_text(encoding="utf-8").strip()
-    if not token:
-        raise ValueError(f"Token file is empty: {expanded}")
-    return token
 
 
 def _validate_str_map(raw: Any, field_name: str, desc: str) -> dict[str, str]:
@@ -630,7 +627,12 @@ def load_config(path: str | Path | None = None, *, apply_env: bool = True) -> Te
                 raise ValueError(f"Config '{name}' must be a table mapping {desc}")
             raw_kwargs[name] = raw_map
         for name in (*_TEAM_URL_FIELDS, *_TEAM_STR_FIELDS, *_TEAM_EXTRA_BOOL_FIELDS):
-            raw_kwargs[name] = data.get(name, getattr(TeamConfig, name))
+            if name in data:
+                raw_kwargs[name] = data[name]
+            elif name in ("bd_token_file", "hub_token_file"):
+                raw_kwargs[name] = _resolve_default_token_file(getattr(TeamConfig, name))
+            else:
+                raw_kwargs[name] = getattr(TeamConfig, name)
         for spec in _TEAM_SCALAR_RUNTIME_SPECS:
             raw_kwargs[spec.name] = data.get(spec.name, spec.default)
 
@@ -706,16 +708,6 @@ def _validate_http_url(url: str) -> str:
     if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"Invalid HTTP(S) URL '{url}': expected http:// or https:// with host")
     return cleaned
-
-
-def _token_is_loaded(path: str | Path) -> bool:
-    try:
-        expanded = Path(path).expanduser()
-        if not expanded.is_file():
-            return False
-        return bool(expanded.read_text(encoding="utf-8").strip())
-    except (OSError, UnicodeDecodeError):
-        return False
 
 
 def config_to_dict(cfg: TeamConfig, *, include_token_status: bool = True) -> dict[str, Any]:

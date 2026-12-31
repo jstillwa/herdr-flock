@@ -24,7 +24,7 @@ from herdr_team.commands._common import (
     open_hub_client,
 )
 from herdr_team.commands._sync import staged_sync_directory, update_sync_manifest
-from herdr_team.config import TeamConfig
+from herdr_team.config import TeamConfig, resolve_token_path
 from herdr_team.hub_client import HubClient, HubError
 from herdr_team.identity import IdentityContext, discover_identity_context
 from herdr_team.runbooks import (
@@ -70,7 +70,7 @@ def _load_runbook_with_hub_fallback(
 def _optional_hub_client(ctx: CliContext) -> tuple[HubClient | None, bool]:
     if ctx.hub_client is not None:
         return ctx.hub_client, False
-    token_path = Path(ctx.cfg.hub_token_file).expanduser()
+    token_path = resolve_token_path(ctx.cfg.hub_token_file)
     if ctx.cfg.hub_url and token_path.is_file():
         try:
             return _make_hub_client(ctx.cfg, timeout=5.0), True

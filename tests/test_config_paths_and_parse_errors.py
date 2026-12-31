@@ -415,3 +415,83 @@ def test_config_set_does_not_persist_env_overlays_and_load_save_share_validation
     bad_repos_toml.write_text('[repos]\n"" = "/tmp/repo"\n', encoding="utf-8")
     with pytest.raises(ValueError, match="non-empty"):
         load_config(bad_repos_toml)
+
+
+def test_default_token_path_falls_back_to_local_state_while_preserving_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from herdr_team.commands._common import _make_bd_client, _make_hub_client
+    from herdr_team.config import config_to_dict, read_token
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("HERDR_TEAM_HUB_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("HERDR_TEAM_BD_TOKEN_FILE", raising=False)
+
+    state_dir = tmp_path / ".local" / "state" / "herdr-team"
+    state_dir.mkdir(parents=True)
+    state_hub = state_dir / "hub-token"
+    state_bd = state_dir / "bd-token"
+    state_hub.write_text("STATE_HUB_TOK\n", encoding="utf-8")
+    state_bd.write_text("STATE_BD_TOK\n", encoding="utf-8")
+
+    # 1. Bare-default TeamConfig() with tokens only in ~/.local/state/herdr-team/
+    bare = TeamConfig()
+    assert read_token(bare.hub_token_file) == "STATE_HUB_TOK"
+    assert read_token(bare.bd_token_file) == "STATE_BD_TOK"
+    bare_dict = config_to_dict(bare)
+    assert bare_dict["hub_token_loaded"] is True
+    assert bare_dict["bd_token_loaded"] is True
+
+    hub_client = _make_hub_client(bare)
+    bd_client = _make_bd_client(bare)
+    try:
+        assert hub_client._transport._client.headers["Authorization"] == "Bearer STATE_HUB_TOK"
+        assert bd_client._client.headers["Authorization"] == "Bearer STATE_BD_TOK"
+    finally:
+        hub_client.close()
+        bd_client.close()
+
+    # 2. Missing config.toml (env-only repro: HERDR_TEAM_CONFIG=/tmp/nonexistent.toml)
+    missing_toml = tmp_path / "nonexistent.toml"
+    loaded_missing = load_config(missing_toml)
+    assert loaded_missing.hub_token_file == "~/.local/state/herdr-team/hub-token"
+    assert loaded_missing.bd_token_file == "~/.local/state/herdr-team/bd-token"
+    assert read_token(loaded_missing.hub_token_file) == "STATE_HUB_TOK"
+    assert read_token(loaded_missing.bd_token_file) == "STATE_BD_TOK"
+
+    # 3. Explicit config.toml override remains authoritative (both existing and missing custom paths)
+    custom_hub = tmp_path / "custom-hub-token"
+    custom_hub.write_text("CUSTOM_HUB_TOK\n", encoding="utf-8")
+    missing_custom_bd = tmp_path / "custom-missing-bd-token"
+    override_toml = tmp_path / "override.toml"
+    override_toml.write_text(
+        f'hub_token_file = "{custom_hub}"\nbd_token_file = "{missing_custom_bd}"\n',
+        encoding="utf-8",
+    )
+    loaded_override = load_config(override_toml)
+    assert loaded_override.hub_token_file == str(custom_hub)
+    assert loaded_override.bd_token_file == str(missing_custom_bd)
+    assert read_token(loaded_override.hub_token_file) == "CUSTOM_HUB_TOK"
+    with pytest.raises(FileNotFoundError, match="custom-missing-bd-token"):
+        read_token(loaded_override.bd_token_file)
+
+    # 4. Primary ~/.config/herdr-team/<name> takes precedence over ~/.local/state when both exist
+    cfg_dir = tmp_path / ".config" / "herdr-team"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "hub-token").write_text("CONFIG_HUB_TOK\n", encoding="utf-8")
+    (cfg_dir / "bd-token").write_text("CONFIG_BD_TOK\n", encoding="utf-8")
+
+    loaded_both = load_config(missing_toml)
+    assert loaded_both.hub_token_file == "~/.config/herdr-team/hub-token"
+    assert loaded_both.bd_token_file == "~/.config/herdr-team/bd-token"
+    assert read_token(loaded_both.hub_token_file) == "CONFIG_HUB_TOK"
+    assert read_token(loaded_both.bd_token_file) == "CONFIG_BD_TOK"
+
+    # 5. Neither location present -> FileNotFoundError points at ~/.config default
+    (cfg_dir / "hub-token").unlink()
+    state_hub.unlink()
+    loaded_neither = load_config(missing_toml)
+    assert loaded_neither.hub_token_file == "~/.config/herdr-team/hub-token"
+    with pytest.raises(FileNotFoundError, match=r"\.config/herdr-team/hub-token"):
+        read_token(loaded_neither.hub_token_file)

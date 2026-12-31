@@ -11,7 +11,7 @@ from pathlib import Path
 import uvicorn
 
 from herdr_team.beads import BeadsHttpClient
-from herdr_team.config import load_config, read_token
+from herdr_team.config import load_config, read_token, resolve_token_path
 from herdr_team.herdr import HcRunner
 from herdr_team.hub import (
     HubDeps,
@@ -98,7 +98,7 @@ def main(
 
         bd_client: BeadsHttpClient | None = None
         bd_token_path = args.bd_token_file if args.bd_token_file is not None else cfg.bd_token_file
-        expanded_bd_token = Path(bd_token_path).expanduser()
+        expanded_bd_token = resolve_token_path(bd_token_path)
         if args.bd_token_file is not None or expanded_bd_token.is_file():
             bd_token = read_token(expanded_bd_token)
             bd_client = BeadsHttpClient(args.bd_url, token=bd_token, actor="team-hub")
