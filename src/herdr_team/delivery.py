@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -50,6 +51,7 @@ from herdr_team.identity import (
     is_canonical_terminal,
     validate_snapshot_envelope,
 )
+from herdr_team.protocol_refresh import apply_refresh_to_send
 from herdr_team.terminals import (
     TerminalIndex,
     extract_status,
@@ -68,7 +70,10 @@ __all__ = [
     "ClaimedSendOutcome",
     "HubClientStoreAdapter",
     "MessageStorePort",
+    "RefreshAckFn",
+    "RefreshPrepareFn",
     "ack_delivery_with_retry",
+    "build_hub_client_refresh_callbacks",
     "compute_next_retry_at",
     "compute_retry_delay_sec",
     "deliver_claimed_messages",
@@ -82,7 +87,12 @@ __all__ = [
     "prepare_queued_delivery_batch",
     "record_pending_ack",
     "resolve_exited_bounce_plan",
+    "send_with_client_refresh",
 ]
+
+logger = logging.getLogger("herdr_team.delivery")
+RefreshPrepareFn = Callable[[str], Mapping[str, Any] | None]
+RefreshAckFn = Callable[[str, int, int, str, int], Any]
 
 
 @runtime_checkable
@@ -114,11 +124,7 @@ class MessageStorePort(Protocol):
         project: str = "",
     ) -> dict[str, Any]: ...
     def update_message(
-        self,
-        msg_id: str,
-        fields: dict[str, Any],
-        *,
-        only_if_queued: bool = False,
+        self, msg_id: str, fields: dict[str, Any], *, only_if_queued: bool = False
     ) -> dict[str, Any] | None: ...
     def claim_message(
         self,
@@ -163,10 +169,7 @@ class ClaimedSendOutcome:
 
 def _delivery_lock_cm(store: Any) -> AbstractContextManager[Any]:
     lock_fn = getattr(store, "delivery_lock", None)
-    if callable(lock_fn):
-        return lock_fn()
-    lock = getattr(store, "_delivery_lock", None)
-    return lock if lock is not None else nullcontext()
+    return lock_fn() if callable(lock_fn) else (getattr(store, "_delivery_lock", None) or nullcontext())
 
 
 def _invoke_sender(sender: Callable[[str, str], Any], send_addr: str, send_body: str) -> tuple[bool, str, str]:
@@ -176,6 +179,82 @@ def _invoke_sender(sender: Callable[[str, str], Any], send_addr: str, send_body:
         return False, format_timeout_error(exc, cmd=["hc", "send", send_addr]), "error"
     except Exception as exc:
         return False, str(exc), "error"
+
+
+def build_hub_client_refresh_callbacks(hub_client: Any) -> tuple[RefreshPrepareFn | None, RefreshAckFn | None]:
+    """Return `(prepare_fn, ack_fn)` wrappers for a HubClient, or `(None, None)` if unavailable."""
+    prep, ack = getattr(hub_client, "prepare_protocol_refresh", None), getattr(hub_client, "ack_protocol_refresh", None)
+    if not (callable(prep) and callable(ack)):
+        return None, None
+    return prep, lambda rid, tok, cmp, rsn, rb: ack(
+        rid, target_tokens=tok, target_compactions=cmp, reason=rsn, refresh_bytes=rb
+    )
+
+
+def _apply_safe_refresh(run: Any, mode: str, body: str, prep: Any, ack: Any, send_fn: Any) -> tuple[bool, Any]:
+    if run is None or prep is None or ack is None or not run.get("protocol_refresh_pending"):
+        return send_fn(body)
+
+    def _prep(rid: str) -> Any:
+        try:
+            return prep(rid)
+        except Exception as exc:
+            logger.warning("protocol refresh prepare failed for %s: %s", rid, exc)
+            return None
+
+    def _ack(rid: str, tok: int, cmp: int, rsn: str, rb: int) -> None:
+        try:
+            ack(rid, tok, cmp, rsn, rb)
+        except Exception as exc:
+            logger.warning("protocol refresh ack failed for %s: %s", rid, exc)
+
+    ok, res, _ = apply_refresh_to_send(run, mode=mode, wire_body=body, prepare_fn=_prep, ack_fn=_ack, send_fn=send_fn)
+    return ok, res
+
+
+def send_with_client_refresh(
+    run: Any, hub_client: Any, mode: str, body: str, send_fn: Any, *, prepare_fn: Any = None, ack_fn: Any = None
+) -> tuple[bool, Any]:
+    """Wrap a direct HubClient-backed send with protocol refresh prepare/ack."""
+    if run is None or not run.get("protocol_refresh_pending"):
+        return send_fn(body)
+    if prepare_fn is None or ack_fn is None:
+        prepare_fn, ack_fn = build_hub_client_refresh_callbacks(hub_client)
+    return _apply_safe_refresh(run, mode, body, prepare_fn, ack_fn, send_fn)
+
+
+def _invoke_with_refresh(
+    sender: Any, addr: str, body: str, store: Any, idx: Any, key: str, run: Any, mode: str, prep: Any, ack: Any
+) -> tuple[bool, str, str]:
+    if prep is None and ack is None:
+        hooks = getattr(store, "protocol_refresh_hooks", None)
+        prep, ack = hooks or build_hub_client_refresh_callbacks(getattr(store, "hub_client", None))
+    if run is None and prep is not None and ack is not None and key:
+        try:
+            active_runs = list(idx.active_runs or store.list_active_runs() or [])
+        except Exception as exc:
+            logger.warning("protocol refresh run lookup failed for %s: %s", key, exc)
+            active_runs = []
+        run = idx.match_run(key, runs=active_runs) if active_runs else None
+    if run is None or prep is None or ack is None or not run.get("protocol_refresh_pending"):
+        return _invoke_sender(sender, addr, body)
+    holder: list[tuple[bool, str, str]] = []
+
+    def _do_send(wire_body: str) -> tuple[bool, Any]:
+        res = _invoke_sender(sender, addr, wire_body)
+        holder.append(res)
+        return res[0], res
+
+    ok, _ = _apply_safe_refresh(run, mode, body, prep, ack, _do_send)
+    return holder[-1] if holder else (ok, "", "error")
+
+
+def _should_skip_head(head_to: str, strict_identity: bool) -> bool:
+    return (
+        head_to == HUMAN_SENTINEL
+        or head_to in SERVICE_SENDERS
+        or (strict_identity and not is_canonical_terminal(head_to))
+    )
 
 
 def deliver_claimed_messages(
@@ -198,10 +277,17 @@ def deliver_claimed_messages(
     to_addr: str | None = None,
     to_agent: str | None = None,
     project: str | None = None,
+    target_run: Mapping[str, Any] | None = None,
+    send_mode: str = "",
+    prepare_refresh_fn: RefreshPrepareFn | None = None,
+    ack_refresh_fn: RefreshAckFn | None = None,
 ) -> ClaimedSendOutcome:
     """Invoke `sender` once for already-claimed message(s) and ack/backoff/bounce uniformly."""
     ref_dt = _normalize_utc(now_dt)
-    ok, err_msg, err_kind = _invoke_sender(sender, send_addr, send_body)
+    eff_mode = send_mode or str((claimed_msgs[0].get("mode") if claimed_msgs else "") or "send")
+    ok, err_msg, err_kind = _invoke_with_refresh(
+        sender, send_addr, send_body, store, index, target_key, target_run, eff_mode, prepare_refresh_fn, ack_refresh_fn
+    )
     outcome_kind = "ok" if ok else (err_kind if err_kind in ("busy", "dead") else "error")
 
     delivered: list[dict[str, Any]] = []
@@ -225,12 +311,9 @@ def deliver_claimed_messages(
         }
         if outcome_kind == "ok":
             ack_kwargs.update(status="delivered", last_error="", recipient_addr=target_key)
-            if to_addr is not None:
-                ack_kwargs["to_addr"] = to_addr
-            if to_agent is not None:
-                ack_kwargs["to_agent"] = to_agent
-            if project is not None:
-                ack_kwargs["project"] = project
+            for k, v in (("to_addr", to_addr), ("to_agent", to_agent), ("project", project)):
+                if v is not None:
+                    ack_kwargs[k] = v
         elif outcome_kind == "busy":
             ack_kwargs.update(status="queued", last_error=err_msg, consume_attempt=False, next_retry_at=None)
         elif outcome_kind == "dead":
@@ -253,9 +336,10 @@ def deliver_claimed_messages(
             errors.append(f"{cid}: {err_msg}")
         else:
             attempts_now = int(c_msg.get("attempts") or 1)
+            max_hit = max_attempts > 0 and attempts_now >= max_attempts
             next_retry = (
                 None
-                if (max_attempts > 0 and attempts_now >= max_attempts)
+                if max_hit
                 else compute_next_retry_at(
                     attempts_now, now_ts=ref_dt, base_sec=backoff_base_sec, max_sec=backoff_max_sec
                 )
@@ -340,30 +424,15 @@ def _resolve_routed_target(
     return target_machine, target_key, local_send_addr, matched_term, "", ""
 
 
-def _fail_exited_queued_message(
-    store: MessageStorePort | Any,
-    msg_id: str,
-    msg: Mapping[str, Any],
-    index: TerminalIndex,
-) -> dict[str, Any] | None:
+def _fail_exited_queued_message(store: Any, msg_id: str, msg: Mapping[str, Any], index: TerminalIndex) -> Any:
     bounce_to, bounce_agent, eff_err = resolve_exited_bounce_plan(
-        store,
-        msg,
-        index,
-        default_error="target terminal exited",
+        store, msg, index, default_error="target terminal exited"
     )
     upd = store.update_message(
-        msg_id,
-        {"status": "failed", "last_error": eff_err, "bounced_to": bounce_to},
-        only_if_queued=True,
+        msg_id, {"status": "failed", "last_error": eff_err, "bounced_to": bounce_to}, only_if_queued=True
     )
     if upd is not None and bounce_to:
-        post_exited_bounce_message(
-            store,
-            upd,
-            bounce_to_addr=bounce_to,
-            bounce_to_agent=bounce_agent,
-        )
+        post_exited_bounce_message(store, upd, bounce_to_addr=bounce_to, bounce_to_agent=bounce_agent)
     return upd
 
 
@@ -382,13 +451,12 @@ def deliver_one(
     now_ts: datetime | None = None,
     backoff_base_sec: float = DEFAULT_BACKOFF_BASE_SEC,
     backoff_max_sec: float = DEFAULT_BACKOFF_MAX_SEC,
+    prepare_refresh_fn: RefreshPrepareFn | None = None,
+    ack_refresh_fn: RefreshAckFn | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Deliver one specific queued message immediately (manual deliver / override)."""
     index, complete_machines = _prepare_index(
-        snapshot,
-        hub_machine=hub_machine,
-        identity_ctx=identity_ctx,
-        strict_identity=strict_identity,
+        snapshot, hub_machine=hub_machine, identity_ctx=identity_ctx, strict_identity=strict_identity
     )
     local_machine = index.default_local
     visible_machines = index.visible_machines
@@ -485,6 +553,8 @@ def deliver_one(
             backoff_base_sec=backoff_base_sec,
             backoff_max_sec=backoff_max_sec,
             bounce_on_dead=True,
+            prepare_refresh_fn=prepare_refresh_fn,
+            ack_refresh_fn=ack_refresh_fn,
         )
         if outcome.kind == "ok":
             if outcome.last_ack_exc is not None or outcome.last_ack_code != 200 or outcome.last_updated is None:
@@ -550,13 +620,12 @@ def drain_batch(
     backoff_max_sec: float = DEFAULT_BACKOFF_MAX_SEC,
     batch_reports: bool | None = None,
     max_batch_bytes: int = MAX_BATCH_BYTES,
+    prepare_refresh_fn: RefreshPrepareFn | None = None,
+    ack_refresh_fn: RefreshAckFn | None = None,
 ) -> dict[str, Any]:
     """Deliver queued messages to idle/done visible terminals (at most 1 per target per tick)."""
     index, complete_machines = _prepare_index(
-        snapshot,
-        hub_machine=hub_machine,
-        identity_ctx=identity_ctx,
-        strict_identity=strict_identity,
+        snapshot, hub_machine=hub_machine, identity_ctx=identity_ctx, strict_identity=strict_identity
     )
     local_machine = index.default_local
     visible_machines = index.visible_machines
@@ -601,11 +670,7 @@ def drain_batch(
             msg_id = head["id"]
             head_to = str(head.get("to_addr") or "").strip()
 
-            if (
-                head_to == HUMAN_SENTINEL
-                or head_to in SERVICE_SENDERS
-                or (strict_identity and not is_canonical_terminal(head_to))
-            ):
+            if _should_skip_head(head_to, strict_identity):
                 skipped += count
                 continue
             checked += count
@@ -708,6 +773,8 @@ def drain_batch(
                 backoff_base_sec=backoff_base_sec,
                 backoff_max_sec=backoff_max_sec,
                 bounce_on_dead=True,
+                prepare_refresh_fn=prepare_refresh_fn,
+                ack_refresh_fn=ack_refresh_fn,
             )
             errors.extend(outcome.errors)
             delivered.extend(outcome.delivered)

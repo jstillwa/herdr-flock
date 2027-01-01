@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from herdr_team._herdr_space_adopt import (
     _space_error,
@@ -86,7 +89,31 @@ from herdr_team.worktrees import (
     resolve_target_path,
 )
 
+logger = logging.getLogger(__name__)
 DEFAULT_LAUNCH_PROBE_DELAY_SEC = 1.0
+_SENTINEL_RESUME_HARNESSES = frozenset({"claude", "pi", "codex"})
+
+
+def _seed_resumed_watermarks(
+    hub_client: Any,
+    run_id: str,
+    *,
+    sentinel: bool = True,
+    prior_run: dict[str, Any] | None = None,
+) -> None:
+    seed_fn = getattr(hub_client, "seed_resumed_run_watermarks", None)
+    if not run_id or not callable(seed_fn):
+        return
+    try:
+        if prior_run is not None:
+            seed_fn(run_id, sentinel=sentinel, prior_run=prior_run)
+        else:
+            seed_fn(run_id, sentinel=sentinel)
+    except HubError as exc:
+        if exc.status_code not in (404, 405):
+            logger.warning("Failed to seed resumed watermarks for run %s: %s", run_id, exc)
+    except (httpx.HTTPError, OSError) as exc:
+        logger.warning("Failed to seed resumed watermarks for run %s: %s", run_id, exc)
 
 
 @dataclass(frozen=True)
@@ -443,7 +470,10 @@ def _create_spawn_run_intent(req: SpawnRequest, ctx: _SpawnCtx, preflight: _Spaw
         groups=list(ctx.profile.groups),
         enforce_groups=preflight.enforce_groups,
     )
-    return str(intent["id"])
+    run_id = str(intent["id"])
+    if preflight.resume_session and str(runtime["harness"]).strip().lower() in _SENTINEL_RESUME_HARNESSES:
+        _seed_resumed_watermarks(req.hub_client, run_id, sentinel=True)
+    return run_id
 
 
 def _build_spawn_launch_argv(
