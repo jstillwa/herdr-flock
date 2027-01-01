@@ -338,8 +338,26 @@ export function buildTerminalCard(term, agentEntry, indexes = {}, opts = {}) {
     activitySummary: directSummary,
   };
   const layoutMeta = extractLayoutMeta(agentEntry, term, null);
+  const termUsageMap =
+    state?.terminalUsage && typeof state.terminalUsage === "object" && !Array.isArray(state.terminalUsage)
+      ? state.terminalUsage
+      : null;
+  const runUsage =
+    run?.usage && typeof run.usage === "object" && !Array.isArray(run.usage) ? run.usage : null;
   const budget = computeAgentBudget(
-    { turn, run, term, startedAt },
+    {
+      turn,
+      run,
+      term,
+      startedAt,
+      usage:
+        runUsage ||
+        (canonicalAddress && termUsageMap && Object.hasOwn(termUsageMap, canonicalAddress)
+          ? termUsageMap[canonicalAddress]
+          : null) ||
+        (address && termUsageMap && Object.hasOwn(termUsageMap, address) ? termUsageMap[address] : null) ||
+        null,
+    },
     {
       state,
       ...(indexes.budgetThresholds ? { resolvedThresholds: indexes.budgetThresholds } : {}),

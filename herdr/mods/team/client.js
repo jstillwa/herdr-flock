@@ -138,6 +138,7 @@ export class TeamClient {
       mergeQueue: [],
       runEvents: [],
       terminalActivity: {},
+      terminalUsage: {},
       launchFailures: [],
       hubSettings: null,
       hubApiVersion: null,

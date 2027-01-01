@@ -286,6 +286,15 @@ function renderTempDiffBox(t, r, diff) {
     );
 }
 
+function resolveTempRunUsage(r, state) {
+  if (r?.usage && typeof r.usage === "object" && !Array.isArray(r.usage)) return r.usage;
+  const termUsage = state?.terminalUsage;
+  if (r?.terminal && termUsage && typeof termUsage === "object" && !Array.isArray(termUsage) && Object.hasOwn(termUsage, r.terminal)) {
+    return termUsage[r.terminal];
+  }
+  return null;
+}
+
 function renderTempRunCard(
   view,
   t,
@@ -323,8 +332,8 @@ function renderTempRunCard(
       turn: liveTerm?.turn ?? r.last_turn ?? 0,
       run: r,
       term: liveTerm,
-      startedAt: r.started_at,
-      endedAt: r.ended_at,
+      startedAt: r.started_at, endedAt: r.ended_at,
+      usage: resolveTempRunUsage(r, state),
     },
     { state },
   );
