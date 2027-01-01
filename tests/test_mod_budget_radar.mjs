@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import {
   resetHerdrTestEnv,
   tomlMod,
+  clientMod,
   helpersMod,
   sidebarMod,
   roomMod,
@@ -437,4 +438,287 @@ test("2. Sidebar cards, Room header/composer/drawer, Overview, and Temps surface
   await env.flushSpawns();
   assert.equal(cliCalls.length, callsBeforeCheck);
   env.checking = false;
+});
+
+test("3. computeAgentBudget warns on context_pct 72.4 with singular compaction tooltip and /compact suggestion", () => {
+  const nowMs = Date.parse("2026-12-01T12:00:00Z");
+  const budget = helpersMod.computeAgentBudget(
+    {
+      turn: 4,
+      run: {
+        id: "r-ctx-warn",
+        status: "running",
+        started_at: "2026-12-01T11:55:00Z", // 5m
+        hops: 1,
+        max_hops: 20,
+      },
+      usage: {
+        tokens: 18500,
+        new_tokens: 1200,
+        context_tokens: 144800,
+        context_window: 200000,
+        context_pct: 72.4,
+        compactions: 1,
+      },
+    },
+    { nowMs },
+  );
+
+  assert.equal(budget.contextPct, 72.4);
+  assert.equal(budget.usageAvailable, true);
+  assert.equal(budget.contextLevel, "warn");
+  assert.equal(budget.level, "warn");
+  assert.equal(budget.suggestCompact, true);
+  assert.equal(budget.primarySuggestion, "compact");
+  assert.equal(budget.suggestionLabel, "Suggest /compact");
+  assert.ok(budget.compactText.includes("72%"), `expected 72% in compactText, got ${budget.compactText}`);
+  assert.ok(budget.tooltip.includes("72% ctx"), `expected 72% ctx in tooltip, got ${budget.tooltip}`);
+  assert.ok(budget.tooltip.includes("1 compaction"), `expected singular compaction in tooltip, got ${budget.tooltip}`);
+  assert.ok(!budget.tooltip.includes("1 compactions"), `did not expect plural compactions in tooltip, got ${budget.tooltip}`);
+  assert.ok(!budget.tooltip.includes("pending per-harness usage parsers"));
+  assert.ok(
+    budget.reasons.some((r) => r.includes("72%") && r.toLowerCase().includes("context")),
+    `expected context warn reason, got ${JSON.stringify(budget.reasons)}`,
+  );
+});
+
+test("4. computeAgentBudget escalates context_pct 88.2 to high while keeping handoff priority on high hops", () => {
+  const nowMs = Date.parse("2026-12-01T12:00:00Z");
+  const ctxHigh = helpersMod.computeAgentBudget(
+    {
+      turn: 6,
+      run: {
+        id: "r-ctx-high",
+        status: "running",
+        started_at: "2026-12-01T11:50:00Z", // 10m
+        hops: 2,
+        max_hops: 20,
+      },
+      usage: {
+        tokens: 42000,
+        context_tokens: 176400,
+        context_window: 200000,
+        context_pct: 88.2,
+        compactions: 3,
+      },
+    },
+    { nowMs },
+  );
+
+  assert.equal(ctxHigh.contextLevel, "high");
+  assert.equal(ctxHigh.hopsLevel, "ok");
+  assert.equal(ctxHigh.level, "high");
+  assert.equal(ctxHigh.suggestCompact, true);
+  assert.equal(ctxHigh.primarySuggestion, "compact");
+  assert.ok(ctxHigh.compactText.includes("88%"), `expected 88% in compactText, got ${ctxHigh.compactText}`);
+  assert.ok(ctxHigh.tooltip.includes("88% ctx"), `expected 88% ctx in tooltip, got ${ctxHigh.tooltip}`);
+  assert.ok(ctxHigh.tooltip.includes("3 compactions"), `expected plural compactions in tooltip, got ${ctxHigh.tooltip}`);
+  assert.ok(
+    ctxHigh.reasons.some((r) => r.includes("88%") && r.toLowerCase().includes("context")),
+    `expected context high reason, got ${JSON.stringify(ctxHigh.reasons)}`,
+  );
+
+  const hopsAndCtxHigh = helpersMod.computeAgentBudget(
+    {
+      turn: 6,
+      run: {
+        id: "r-hops-and-ctx",
+        status: "running",
+        started_at: "2026-12-01T11:50:00Z",
+        hops: 20,
+        max_hops: 20,
+      },
+      usage: {
+        context_pct: 88.2,
+        compactions: 3,
+      },
+    },
+    { nowMs },
+  );
+
+  assert.equal(hopsAndCtxHigh.contextLevel, "high");
+  assert.equal(hopsAndCtxHigh.hopsLevel, "high");
+  assert.equal(hopsAndCtxHigh.level, "high");
+  assert.equal(hopsAndCtxHigh.primarySuggestion, "handoff");
+});
+
+test("5. resolveBudgetThresholds honors context_warn_pct and context_high_pct overrides and usage-only sets hasData", () => {
+  const nowMs = Date.parse("2026-12-01T12:00:00Z");
+  assert.equal(helpersMod.DEFAULT_BUDGET_THRESHOLDS.contextWarnPct, 65);
+  assert.equal(helpersMod.DEFAULT_BUDGET_THRESHOLDS.contextHighPct, 85);
+
+  const customState = { config: { budget: { context_warn_pct: 50, context_high_pct: 70 } } };
+  const resolved = helpersMod.resolveBudgetThresholds(customState);
+  assert.equal(resolved.contextWarnPct, 50);
+  assert.equal(resolved.contextHighPct, 70);
+
+  const okUsageOnly = helpersMod.computeAgentBudget(
+    { usage: { context_pct: 40, compactions: 0 } },
+    { nowMs, state: customState },
+  );
+  assert.equal(okUsageOnly.hasData, true);
+  assert.equal(okUsageOnly.usageAvailable, true);
+  assert.equal(okUsageOnly.contextLevel, "ok");
+  assert.equal(okUsageOnly.level, "ok");
+  assert.ok(okUsageOnly.compactText.includes("40%"), `expected 40% in compactText, got ${okUsageOnly.compactText}`);
+  assert.ok(!okUsageOnly.tooltip.includes("compaction"));
+
+  const warnUsageOnly = helpersMod.computeAgentBudget(
+    { usage: { context_pct: 52, tokens: 12000, new_tokens: 400, context_tokens: 104000, context_window: 200000 } },
+    { nowMs, state: customState },
+  );
+  assert.equal(warnUsageOnly.hasData, true);
+  assert.equal(warnUsageOnly.contextLevel, "warn");
+  assert.equal(warnUsageOnly.level, "warn");
+  assert.equal(warnUsageOnly.primarySuggestion, "compact");
+
+  const highUsageOnly = helpersMod.computeAgentBudget(
+    { usage: { context_pct: 71 } },
+    { nowMs, state: customState },
+  );
+  assert.equal(highUsageOnly.contextLevel, "high");
+  assert.equal(highUsageOnly.level, "high");
+  assert.equal(highUsageOnly.primarySuggestion, "compact");
+
+  const fromRunUsage = helpersMod.computeAgentBudget(
+    { run: { status: "running", hops: 1, max_hops: 20, usage: { context_pct: 74.6, compactions: 2 } } },
+    { nowMs },
+  );
+  assert.equal(fromRunUsage.contextPct, 74.6);
+  assert.equal(fromRunUsage.contextLevel, "warn");
+  assert.ok(fromRunUsage.compactText.includes("75%"), `expected 75% in compactText, got ${fromRunUsage.compactText}`);
+  assert.ok(fromRunUsage.tooltip.includes("75% ctx"), `expected 75% ctx in tooltip, got ${fromRunUsage.tooltip}`);
+  assert.ok(fromRunUsage.tooltip.includes("2 compactions"), `expected 2 compactions in tooltip, got ${fromRunUsage.tooltip}`);
+});
+
+test("6. buildTerminalCard surfaces 72% context budget from state.terminalUsage and run.usage", () => {
+  const nowMs = Date.parse("2026-12-01T12:00:00Z");
+  const idCtx = makeTestIdentityCtx("");
+  const canonicalUsageAddr = "core:A-local/t-usage";
+  const canonicalRunAddr = "core:A-local/t-run-usage";
+
+  const state = makeBaseState({
+    identityStatus: "ready",
+    identityContext: idCtx,
+    terminalUsage: {
+      [canonicalUsageAddr]: { context_pct: 72.4, compactions: 1 },
+      [canonicalRunAddr]: { context_pct: 20, compactions: 0 },
+      "local/t-raw": { context_pct: 72.4, compactions: 1 },
+    },
+    runs: [
+      {
+        id: "run-usage",
+        agent: "coder",
+        machine: "core:A-local",
+        terminal: canonicalRunAddr,
+        status: "running",
+        hops: 1,
+        max_hops: 20,
+        started_at: "2026-12-01T11:55:00Z",
+        usage: { context_pct: 72.4, compactions: 2 },
+      },
+    ],
+  });
+
+  const termUsage = {
+    address: "local/t-usage",
+    state: "live",
+    status: "working",
+    turn: 3,
+    labels: { "team.agent": "coder" },
+  };
+  const cardFromState = helpersMod.buildTerminalCard(
+    termUsage,
+    { address: "local/t-usage", status: "working" },
+    { state, idCtx, budgetNowMs: nowMs },
+  );
+  assert.equal(cardFromState.canonicalAddress, canonicalUsageAddr);
+  assert.equal(cardFromState.budget.contextPct, 72.4);
+  assert.equal(cardFromState.budget.level, "warn");
+  assert.ok(cardFromState.budget.compactText.includes("72%"), `expected 72% in card compactText, got ${cardFromState.budget.compactText}`);
+  assert.ok(cardFromState.budget.tooltip.includes("1 compaction"), `expected 1 compaction in card tooltip, got ${cardFromState.budget.tooltip}`);
+
+  const termRun = {
+    address: "local/t-run-usage",
+    state: "live",
+    status: "working",
+    turn: 3,
+    labels: { "team.agent": "coder", "team.run": "run-usage" },
+  };
+  const cardFromRun = helpersMod.buildTerminalCard(
+    termRun,
+    { address: "local/t-run-usage", status: "working" },
+    { state, idCtx, budgetNowMs: nowMs },
+  );
+  assert.equal(cardFromRun.budget.contextPct, 72.4);
+  assert.equal(cardFromRun.budget.level, "warn");
+  assert.ok(cardFromRun.budget.compactText.includes("72%"), `expected 72% in run card compactText, got ${cardFromRun.budget.compactText}`);
+  assert.ok(cardFromRun.budget.tooltip.includes("2 compactions"), `expected 2 compactions in run card tooltip, got ${cardFromRun.budget.tooltip}`);
+
+  const cardFromRawAddr = helpersMod.buildTerminalCard(
+    { address: "local/t-raw", state: "live", status: "working", turn: 2, labels: { "team.agent": "coder" } },
+    { address: "local/t-raw", status: "working" },
+    { state: makeBaseState({ terminalUsage: state.terminalUsage }), idCtx: null, budgetNowMs: nowMs },
+  );
+  assert.equal(cardFromRawAddr.budget.contextPct, 72.4);
+  assert.equal(cardFromRawAddr.budget.level, "warn");
+  assert.ok(cardFromRawAddr.budget.compactText.includes("72%"));
+});
+
+test("7. TeamClient hydrates state.terminalUsage from snapshot and FleetIndexes invalidates cached cards on usage change", async () => {
+  resetHerdrTestEnv();
+  const idCtx = makeTestIdentityCtx("");
+  const canonicalAddr = "core:A-local/t-ctx";
+
+  const client = new clientMod.TeamClient();
+  assert.deepEqual(client.state.terminalUsage, {});
+
+  client.state.identityStatus = "ready";
+  client.state.identityContext = idCtx;
+
+  await client.applyHubSnapshot({
+    revision: 10,
+    api_version: 1,
+    features: ["snapshot", "activity"],
+    agents: [{ slug: "coder", display_name: "Coder", harness: "pi", role: "Implementer" }],
+    runs: [],
+    terminal_usage: {
+      [canonicalAddr]: { context_pct: 40, compactions: 0 },
+    },
+  });
+
+  assert.deepEqual(client.state.terminalUsage, {
+    [canonicalAddr]: { context_pct: 40, compactions: 0 },
+  });
+
+  const liveAgents = [{ address: "local/t-ctx", status: "working" }];
+  const allTerminals = [
+    {
+      address: "local/t-ctx",
+      state: "live",
+      status: "working",
+      turn: 4,
+      labels: { "team.agent": "coder" },
+    },
+  ];
+  const focused = { agent: "local/t-ctx", terminal: "local/t-ctx" };
+
+  const idx1 = client.getFleetIndexes(client.state, liveAgents, allTerminals, focused);
+  const card1 = idx1.cards.find((c) => c.address === "local/t-ctx");
+  assert.ok(card1, "expected card in initial FleetIndexes");
+  assert.equal(card1.budget.contextPct, 40);
+  assert.equal(card1.budget.level, "ok");
+
+  // Update terminalUsage without bumping hubRevision, localMutationSeq, or _stateSyncSeq
+  client.state.terminalUsage = {
+    [canonicalAddr]: { context_pct: 72.4, compactions: 1 },
+  };
+
+  const idx2 = client.getFleetIndexes(client.state, liveAgents, allTerminals, focused);
+  assert.notEqual(idx2, idx1, "expected FleetIndexes to rebuild when state.terminalUsage changes");
+  const card2 = idx2.cards.find((c) => c.address === "local/t-ctx");
+  assert.ok(card2, "expected card in rebuilt FleetIndexes");
+  assert.equal(card2.budget.contextPct, 72.4);
+  assert.equal(card2.budget.level, "warn");
+  assert.ok(card2.budget.compactText.includes("72%"), `expected 72% in rebuilt card compactText, got ${card2.budget.compactText}`);
 });

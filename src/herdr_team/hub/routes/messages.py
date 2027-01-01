@@ -16,6 +16,7 @@ from herdr_team.delivery import (
     resolve_exited_bounce_plan,
 )
 from herdr_team.dispatch import classify_send_error
+from herdr_team.hub._usage_probe import hub_refresh_callbacks
 from herdr_team.hub.context import HubContext
 from herdr_team.hub.delivery import deliver_queued_messages_once
 from herdr_team.hub.http import _parse_json_object, _parse_lease_sec, resolve_request_snapshot
@@ -188,6 +189,48 @@ async def _handle_ack_message(ctx: HubContext, msg_id: str, request: Request) ->
     return JSONResponse(status_code=code, content=payload)
 
 
+async def _handle_deliver_messages(ctx: HubContext, request: Request) -> JSONResponse:
+    snapshot, id_ctx, _has_body, err = await resolve_request_snapshot(ctx, request)
+    if err is not None:
+        return err
+    assert snapshot is not None
+    prep_fn, ack_fn = hub_refresh_callbacks(ctx)
+    result = await asyncio.to_thread(
+        deliver_queued_messages_once,
+        ctx.store,
+        snapshot,
+        hc_sender=ctx.hc_sender,
+        hub_machine=ctx.hub_machine,
+        identity_ctx=id_ctx,
+        strict_identity=ctx.strict_identity,
+        now_ts=ctx.now_ts,
+        prepare_refresh_fn=prep_fn,
+        ack_refresh_fn=ack_fn,
+    )
+    return JSONResponse(status_code=200, content=result)
+
+
+async def _handle_deliver_single_message(ctx: HubContext, msg_id: str, request: Request) -> JSONResponse:
+    snapshot, id_ctx, _has_body, err = await resolve_request_snapshot(ctx, request)
+    if err is not None:
+        return err
+    assert snapshot is not None
+    prep_fn, ack_fn = hub_refresh_callbacks(ctx)
+    status_code, payload = await asyncio.to_thread(
+        deliver_one,
+        ctx.store,
+        msg_id,
+        snapshot,
+        hc_sender=ctx.hc_sender,
+        hub_machine=ctx.hub_machine,
+        identity_ctx=id_ctx,
+        now_ts=ctx.now_ts,
+        prepare_refresh_fn=prep_fn,
+        ack_refresh_fn=ack_fn,
+    )
+    return JSONResponse(status_code=status_code, content=payload)
+
+
 def build_router(ctx: HubContext) -> APIRouter:
     router = APIRouter()
 
@@ -262,21 +305,7 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/messages/deliver")
     async def deliver_messages_endpoint(request: Request) -> JSONResponse:
-        snapshot, id_ctx, _has_body, err = await resolve_request_snapshot(ctx, request)
-        if err is not None:
-            return err
-        assert snapshot is not None
-        result = await asyncio.to_thread(
-            deliver_queued_messages_once,
-            ctx.store,
-            snapshot,
-            hc_sender=ctx.hc_sender,
-            hub_machine=ctx.hub_machine,
-            identity_ctx=id_ctx,
-            strict_identity=ctx.strict_identity,
-            now_ts=ctx.now_ts,
-        )
-        return JSONResponse(status_code=200, content=result)
+        return await _handle_deliver_messages(ctx, request)
 
     @router.post("/messages/retarget")
     async def retarget_messages_endpoint(request: Request) -> JSONResponse:
@@ -318,21 +347,6 @@ def build_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/messages/{msg_id}/deliver")
     async def deliver_single_message_endpoint(msg_id: str, request: Request) -> JSONResponse:
-        snapshot, id_ctx, _has_body, err = await resolve_request_snapshot(ctx, request)
-        if err is not None:
-            return err
-        assert snapshot is not None
-
-        status_code, payload = await asyncio.to_thread(
-            deliver_one,
-            ctx.store,
-            msg_id,
-            snapshot,
-            hc_sender=ctx.hc_sender,
-            hub_machine=ctx.hub_machine,
-            identity_ctx=id_ctx,
-            now_ts=ctx.now_ts,
-        )
-        return JSONResponse(status_code=status_code, content=payload)
+        return await _handle_deliver_single_message(ctx, msg_id, request)
 
     return router

@@ -17,6 +17,10 @@ from herdr_team.herdr import HcRunner, HerdrError, hc_exec, hc_get
 from herdr_team.hub_client import HubClient
 from herdr_team.identity import IdentityContext, discover_identity_context
 from herdr_team.protocol import load_protocol
+from herdr_team.protocol_refresh import (
+    _format_lead_instructions,  # noqa: F401
+    _format_project_beads_protocol,  # noqa: F401
+)
 
 
 def _check_not_recursive_temp(
@@ -94,29 +98,6 @@ def _format_env_header(
     if read_only:
         lines.append("TEAM_READ_ONLY=1")
     return "\n".join(lines)
-
-
-def _format_lead_instructions(*, machine: str, repo_path: str, project: str = "") -> str:
-    proj_flag = f" --project {project}" if project else ""
-    return (
-        "Lead Runtime Context:\n"
-        f"- Target machine: `{machine}`; repository: `{repo_path}`{f'; project: `{project}`' if project else ''}.\n"
-        f'- Create and track work items via `team beads create "<title>"{proj_flag}`.\n'
-        f"- Reuse live persistent teammates first via `team assign <agent> <bead_id>{proj_flag}` "
-        "(inspect active terminals with `hc ls --all --json`). When a teammate is busy, `team assign` "
-        "queues the bead FIFO to their existing terminal so specialist terminals stay consolidated.\n"
-        f"- Call `team spawn <agent> <bead_id> --on {machine} --repo {repo_path}{proj_flag}` when no "
-        "persistent terminal for that specialist is open (or pass `--spawn-if-missing` to `team assign`), "
-        "or when you need parallel isolated git worktrees.\n"
-        "- Review completed worktrees, integrate verified branches via `team merge <bead_id>` / "
-        "`team merge <bead_id> --queue` (or direct git integration when resolving conflicts or cutting releases), "
-        "close verified beads with `team beads close`, clean up retired worktrees with `team clean`, and stop "
-        'finished child runs deliberately with `team stop <run|terminal> --reason "..."`.'
-    )
-
-
-def _format_project_beads_protocol(project: str) -> str:
-    return f"Project Scope:\n- TEAM_PROJECT={project}\n- Project flag: `--project {project}`"
 
 
 def _format_herdr_runtime_override(*, is_lead: bool = False) -> str:

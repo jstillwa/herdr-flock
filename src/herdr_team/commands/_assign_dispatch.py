@@ -680,6 +680,8 @@ def _execute_persistent_assignment(
         to_addr=logged_to_addr,
         to_agent=effective_to_agent,
         project=effective_project,
+        target_run=persistent_run,
+        send_mode=mode,
     )
     if outcome.kind != "ok":
         is_busy = outcome.kind == "busy"

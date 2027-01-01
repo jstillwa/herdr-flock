@@ -25,6 +25,7 @@ from herdr_team.commands._messaging_questions import (
     answer_question,
     ask_question,
 )
+from herdr_team.delivery import build_hub_client_refresh_callbacks, send_with_client_refresh
 from herdr_team.herdr import HcRunner, hc_ls, hc_send
 from herdr_team.hub_client import HubClient, HubError
 from herdr_team.identity import (
@@ -35,6 +36,7 @@ from herdr_team.identity import (
     TargetUnresolvedError,
     discover_identity_context,
 )
+from herdr_team.protocol_refresh import should_skip_refresh
 from herdr_team.terminals import TerminalIndex, has_pending_message_for_recipient
 
 _QUEUEABLE_SEND_KINDS = frozenset(
@@ -209,6 +211,60 @@ def _raise_max_hops_exceeded(bd_client: Any, *, run_id: str, bead_id: str) -> An
     if label_err:
         payload["label_error"] = label_err
     raise CliError(msg, payload=payload)
+
+
+def _resolve_target_run_for_send(
+    *,
+    hub_client: HubClient,
+    canonical_to_addr: str,
+    target_index: TerminalIndex | None,
+    resolved_run: dict[str, Any] | None,
+    hub_machine: str,
+    identity_ctx: IdentityContext,
+) -> dict[str, Any] | None:
+    if not canonical_to_addr or canonical_to_addr == HUMAN_SENTINEL:
+        return None
+    idx = target_index or TerminalIndex.from_snapshot(
+        {}, local_machine_hint=hub_machine, hub_machine=hub_machine, identity_ctx=identity_ctx
+    )
+    active_runs = list(idx.active_runs) if idx.active_runs else []
+    if not active_runs:
+        try:
+            active_runs = list(hub_client.list_runs(status="running", limit=200) or []) + list(
+                hub_client.list_runs(status="starting", limit=200) or []
+            )
+        except Exception:
+            return None
+    matched = idx.match_run(canonical_to_addr, runs=active_runs) if active_runs else None
+    if matched is None and resolved_run is not None and resolved_run.get("status") in ("starting", "running"):
+        matched = idx.match_run(canonical_to_addr, runs=[resolved_run])
+    return matched
+
+
+def _send_idle_or_done(
+    body: str,
+    *,
+    resolved_target: str,
+    canonical_to_addr: str,
+    hc_runner: HcRunner | None,
+    hub_machine: str,
+    caller_ctx: IdentityContext,
+) -> tuple[bool, dict[str, Any]]:
+    ok, send_res = hc_send(resolved_target, body, if_status="idle", runner=hc_runner)
+    if not ok and send_res.get("kind") == "status_mismatch":
+        err_msg_lower = str(send_res.get("message") or send_res.get("detail") or "").lower()
+        is_blocked_or_draft = "blocked" in err_msg_lower or "unfinished draft" in err_msg_lower
+        is_done = "is done, not idle" in err_msg_lower
+        if not is_done and not is_blocked_or_draft:
+            is_done = (
+                _target_terminal_status(
+                    canonical_to_addr, hc_runner=hc_runner, hub_machine=hub_machine, identity_ctx=caller_ctx
+                )
+                == "done"
+            )
+        if is_done:
+            ok, send_res = hc_send(resolved_target, body, if_status=None, runner=hc_runner)
+    return ok, send_res
 
 
 def _recipient_has_pending_messages(
@@ -451,23 +507,37 @@ def send_message(
                 )
             return _queue_message()
 
-        ok, send_res = hc_send(resolved_target, wire_msg, if_status="idle", runner=hc_runner)
-        if not ok and send_res.get("kind") == "status_mismatch":
-            err_msg_lower = str(send_res.get("message") or send_res.get("detail") or "").lower()
-            is_blocked_or_draft = "blocked" in err_msg_lower or "unfinished draft" in err_msg_lower
-            is_done = "is done, not idle" in err_msg_lower
-            if not is_done and not is_blocked_or_draft:
-                is_done = (
-                    _target_terminal_status(
-                        canonical_to_addr,
-                        hc_runner=hc_runner,
-                        hub_machine=hub_machine,
-                        identity_ctx=caller_ctx,
-                    )
-                    == "done"
-                )
-            if is_done:
-                ok, send_res = hc_send(resolved_target, wire_msg, if_status=None, runner=hc_runner)
+        prep_fn, ack_fn = (
+            (None, None) if should_skip_refresh(mode, wire_msg) else build_hub_client_refresh_callbacks(hub_client)
+        )
+        target_run = (
+            _resolve_target_run_for_send(
+                hub_client=hub_client,
+                canonical_to_addr=canonical_to_addr,
+                target_index=target_index,
+                resolved_run=resolved_run,
+                hub_machine=hub_machine,
+                identity_ctx=caller_ctx,
+            )
+            if prep_fn is not None and ack_fn is not None
+            else None
+        )
+        ok, send_res = send_with_client_refresh(
+            target_run,
+            hub_client,
+            mode,
+            wire_msg,
+            lambda b: _send_idle_or_done(
+                b,
+                resolved_target=resolved_target,
+                canonical_to_addr=canonical_to_addr,
+                hc_runner=hc_runner,
+                hub_machine=hub_machine,
+                caller_ctx=caller_ctx,
+            ),
+            prepare_fn=prep_fn,
+            ack_fn=ack_fn,
+        )
         if not ok and _is_queueable_send_error(send_res):
             if not queue_on_busy:
                 raise CliError(

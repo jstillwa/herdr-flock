@@ -29,7 +29,7 @@ from herdr_team.commands._move_session import (
     retarget_member_delivery,
     wait_for_terminals_idle,
 )
-from herdr_team.commands.spawn import SpawnRequest, spawn_agent
+from herdr_team.commands.spawn import SpawnRequest, _seed_resumed_watermarks, spawn_agent
 from herdr_team.commands.stop import stop_run_or_terminal
 from herdr_team.config import TeamConfig
 from herdr_team.herdr import HcRunner, HerdrError, hc_get, hc_ls
@@ -311,6 +311,8 @@ def _execute_cutover_one(
         project=eff_prep.project,
         hub_client=req.hub_client,
     )
+    if new_run_id and materialized.get("mode") == "fast_path" and eff_prep.target_harness == "agy":
+        _seed_resumed_watermarks(req.hub_client, new_run_id, sentinel=False, prior_run=old_run)
     return build_cutover_result(
         eff_prep,
         read_res,

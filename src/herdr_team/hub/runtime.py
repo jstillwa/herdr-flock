@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, replace
@@ -22,6 +23,7 @@ from herdr_team.hub._runtime_helpers import (
     _log_scheduler_error,
     _renew_claim_loop,
 )
+from herdr_team.hub._usage_probe import hub_refresh_callbacks
 from herdr_team.hub.delivery import (
     deliver_queued_messages_once,
     flush_pending_message_acks,
@@ -125,6 +127,25 @@ def resolve_hub_options_and_deps(
 
 _AUTOMATION_CLAIM_LEASE_SEC = 300.0
 _AUTOMATION_CLAIM_HEARTBEAT_SEC = 60.0
+
+
+def _invoke_deliver(deliver_fn: Callable[..., Any], ctx: HubContext, snapshot: dict[str, Any], *, id_ctx: Any) -> Any:
+    prep_fn, ack_fn = hub_refresh_callbacks(ctx)
+    kw: dict[str, Any] = {
+        "hc_sender": ctx.hc_sender,
+        "hub_machine": ctx.hub_machine,
+        "identity_ctx": id_ctx,
+        "strict_identity": ctx.strict_identity,
+        "now_ts": ctx.now_ts,
+    }
+    if deliver_fn is deliver_queued_messages_once:
+        return deliver_fn(ctx.store, snapshot, prepare_refresh_fn=prep_fn, ack_refresh_fn=ack_fn, **kw)
+    params = inspect.signature(deliver_fn).parameters
+    varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    for name, fn in (("prepare_refresh_fn", prep_fn), ("ack_refresh_fn", ack_fn)):
+        if varkw or name in params:
+            kw[name] = fn
+    return deliver_fn(ctx.store, snapshot, **kw)
 
 
 class HubSupervisor:
@@ -304,15 +325,7 @@ class HubSupervisor:
                             return
                         snapshot, id_ctx = ctx.poll_terminal_snapshot()
                         deliver_fn = self.deps.deliver_fn or deliver_queued_messages_once
-                        deliver_fn(
-                            ctx.store,
-                            snapshot,
-                            hc_sender=ctx.hc_sender,
-                            hub_machine=ctx.hub_machine,
-                            identity_ctx=id_ctx,
-                            strict_identity=ctx.strict_identity,
-                            now_ts=ctx.now_ts,
-                        )
+                        _invoke_deliver(deliver_fn, ctx, snapshot, id_ctx=id_ctx)
 
                     await asyncio.to_thread(_deliver_now)
             except Exception as exc:
@@ -495,6 +508,12 @@ class HubSupervisor:
                 if reconcile_due and snapshot is not None:
                     try:
                         await asyncio.to_thread(ctx.refresh_activity_cache, snapshot)
+                        try:
+                            await asyncio.to_thread(ctx.refresh_usage_cache, snapshot)
+                        except Exception as exc:
+                            _log_scheduler_error(
+                                "scheduler_usage_probe_error", "usage", "Scheduler usage probe failed", exc
+                            )
                         activity_snap = ctx.activity_snapshot()
                         enriched = await asyncio.to_thread(
                             enrich_reconcile_labels, ctx.store, snapshot, ctx.hc_runner, identity_ctx=id_ctx
@@ -541,16 +560,7 @@ class HubSupervisor:
 
                 if need_delivery and snapshot is not None:
                     try:
-                        await asyncio.to_thread(
-                            deliver_fn,
-                            ctx.store,
-                            snapshot,
-                            hc_sender=ctx.hc_sender,
-                            hub_machine=ctx.hub_machine,
-                            identity_ctx=id_ctx,
-                            strict_identity=ctx.strict_identity,
-                            now_ts=ctx.now_ts,
-                        )
+                        await asyncio.to_thread(_invoke_deliver, deliver_fn, ctx, snapshot, id_ctx=id_ctx)
                     except Exception as exc:
                         _log_scheduler_error(
                             "scheduler_delivery_error", "delivery", "Scheduler delivery loop failed", exc

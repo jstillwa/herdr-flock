@@ -56,6 +56,8 @@ def test_hub_settings_get_patch_live_concurrency_and_restart_persistence(tmp_pat
                 "breaker_release_sec": 0,
                 "stall_watchdog_sec": 300,
                 "stall_auto_interrupt": False,
+                "protocol_reinject_tokens": 250000,
+                "protocol_reinject_on_compact": True,
                 "batch_watchdog_reports": False,
                 "lead_bead_notices": True,
                 "triage_escalate_after_sec": 1800,

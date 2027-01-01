@@ -161,6 +161,12 @@ export const teamClientRefreshMethods = {
     this.state.hubIdentityVersion = snap.identity_version ?? null;
     this.state.hubCapabilities = Array.isArray(snap.capabilities) ? snap.capabilities : [];
     this.state.terminalActivity = hasActivity && snap.activity && typeof snap.activity === "object" && !Array.isArray(snap.activity) ? snap.activity : {};
+    this.state.terminalUsage = {};
+    if (snap.terminal_usage && typeof snap.terminal_usage === "object" && !Array.isArray(snap.terminal_usage)) {
+      for (const [k, v] of Object.entries(snap.terminal_usage)) {
+        if (k !== "__proto__" && k !== "constructor" && k !== "prototype" && v && typeof v === "object" && !Array.isArray(v)) this.state.terminalUsage[k] = v;
+      }
+    }
     this._stateSyncSeq += 1;
     reconcilePendingOverlays(this, HUB_ENTITY_TYPES);
     return { stale: false };

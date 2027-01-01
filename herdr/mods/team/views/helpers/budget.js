@@ -15,6 +15,8 @@ export const DEFAULT_BUDGET_THRESHOLDS = Object.freeze({
   runtimeHighSec: 3600,
   hopsWarnRatio: 0.75,
   hopsHighRatio: 1.0,
+  contextWarnPct: 65,
+  contextHighPct: 85,
 });
 
 export const HANDOFF_SUGGESTION_PROMPT =
@@ -28,6 +30,11 @@ function positiveIntOr(val, fallback) {
 function positiveRatioOr(val, fallback) {
   const n = Number(val);
   return Number.isFinite(n) && n > 0 && n <= 1 ? n : fallback;
+}
+
+function positivePctOr(val, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 && n <= 100 ? n : fallback;
 }
 
 export function resolveBudgetThresholds(state = null, overrides = null) {
@@ -68,6 +75,17 @@ export function resolveBudgetThresholds(state = null, overrides = null) {
       DEFAULT_BUDGET_THRESHOLDS.hopsHighRatio,
     ),
   );
+  const contextWarnPct = positivePctOr(
+    ov.contextWarnPct ?? cfgBudget.context_warn_pct ?? cfgBudget.contextWarnPct,
+    DEFAULT_BUDGET_THRESHOLDS.contextWarnPct,
+  );
+  const contextHighPct = Math.max(
+    contextWarnPct,
+    positivePctOr(
+      ov.contextHighPct ?? cfgBudget.context_high_pct ?? cfgBudget.contextHighPct,
+      DEFAULT_BUDGET_THRESHOLDS.contextHighPct,
+    ),
+  );
   return {
     turnsWarn,
     turnsHigh,
@@ -75,13 +93,149 @@ export function resolveBudgetThresholds(state = null, overrides = null) {
     runtimeHighSec,
     hopsWarnRatio,
     hopsHighRatio,
+    contextWarnPct,
+    contextHighPct,
   };
 }
 
 function finiteNonNeg(val) {
-  if (val === null || val === undefined || val === "") return null;
+  if (typeof val === "number") return Number.isFinite(val) && val >= 0 ? val : null;
+  if (typeof val !== "string" || val.trim() === "") return null;
   const n = Number(val);
   return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function extractUsageMetrics(rawUsage) {
+  const usage = rawUsage && typeof rawUsage === "object" && !Array.isArray(rawUsage) ? rawUsage : null;
+  const tokens = finiteNonNeg(usage?.tokens);
+  const newTokens = finiteNonNeg(usage?.new_tokens);
+  const contextTokens = finiteNonNeg(usage?.context_tokens);
+  const contextWindow = finiteNonNeg(usage?.context_window);
+  const rawContextPct = finiteNonNeg(usage?.context_pct ?? usage?.contextPct);
+  const contextPct = rawContextPct !== null ? Math.min(rawContextPct, 999) : null;
+  const costUsd = finiteNonNeg(usage?.cost_usd ?? usage?.costUsd);
+  const rawCompactions = finiteNonNeg(usage?.compactions);
+  const compactions = rawCompactions !== null ? Math.floor(rawCompactions) : 0;
+  const usageAvailable =
+    tokens !== null ||
+    newTokens !== null ||
+    contextTokens !== null ||
+    contextPct !== null ||
+    costUsd !== null ||
+    compactions > 0;
+  return {
+    tokens,
+    newTokens,
+    contextTokens,
+    contextWindow,
+    contextPct,
+    costUsd,
+    compactions,
+    usageAvailable,
+  };
+}
+
+function buildBudgetTooltip({
+  turns,
+  runtimeFullLabel,
+  hasRun,
+  hops,
+  maxHops,
+  usage,
+  reasons,
+  suggestionLabel,
+}) {
+  const { tokens, newTokens, contextTokens, contextWindow, contextPct, costUsd, compactions, usageAvailable } = usage;
+  const usageSummaryParts = [];
+  if (contextPct !== null) usageSummaryParts.push(`${Math.round(contextPct)}% ctx`);
+  if (tokens !== null) usageSummaryParts.push(`${tokens} tok`);
+  if (newTokens !== null && tokens === null) usageSummaryParts.push(`${newTokens} new tok`);
+  if (contextTokens !== null && contextWindow !== null && contextWindow > 0) {
+    usageSummaryParts.push(`${contextTokens}/${contextWindow} ctx tok`);
+  } else if (contextTokens !== null) {
+    usageSummaryParts.push(`${contextTokens} ctx tok`);
+  }
+  if (costUsd !== null) usageSummaryParts.push(`$${costUsd.toFixed(2)}`);
+  if (compactions > 0) usageSummaryParts.push(`${compactions} ${compactions === 1 ? "compaction" : "compactions"}`);
+
+  const tipParts = [
+    `Turns: ${turns}`,
+    `Runtime: ${runtimeFullLabel || "n/a"}`,
+    `Hops: ${hasRun ? (maxHops && maxHops > 0 ? `${hops}/${maxHops}` : String(hops)) : "n/a"}`,
+    usageAvailable
+      ? `Usage: ${usageSummaryParts.join(", ")}`
+      : "Tokens, context %, and cost: pending per-harness usage parsers",
+  ];
+  if (reasons.length > 0) {
+    tipParts.push(`Threshold: ${reasons.join(", ")} (${suggestionLabel.toLowerCase()})`);
+  }
+  return `Budget radar \u2014 ${tipParts.join(" | ")}`;
+}
+
+function evaluateBudgetLevels({ turns, runtimeSec, runtimeLabel, hops, maxHops, contextPct, thresholds }) {
+  const turnsLevel = turns >= thresholds.turnsHigh
+    ? "high"
+    : (turns >= thresholds.turnsWarn ? "warn" : "ok");
+  const runtimeLevel = runtimeSec === null
+    ? "ok"
+    : (runtimeSec >= thresholds.runtimeHighSec
+      ? "high"
+      : (runtimeSec >= thresholds.runtimeWarnSec ? "warn" : "ok"));
+  let hopsLevel = "ok";
+  if (hops !== null && maxHops && maxHops > 0) {
+    const ratio = hops / maxHops;
+    if (ratio >= thresholds.hopsHighRatio) hopsLevel = "high";
+    else if (ratio >= thresholds.hopsWarnRatio) hopsLevel = "warn";
+  }
+  const contextLevel = contextPct === null
+    ? "ok"
+    : (contextPct >= thresholds.contextHighPct
+      ? "high"
+      : (contextPct >= thresholds.contextWarnPct ? "warn" : "ok"));
+
+  const level = (turnsLevel === "high" || runtimeLevel === "high" || hopsLevel === "high" || contextLevel === "high")
+    ? "high"
+    : ((turnsLevel === "warn" || runtimeLevel === "warn" || hopsLevel === "warn" || contextLevel === "warn") ? "warn" : "ok");
+
+  const reasons = [];
+  if (turnsLevel === "high") reasons.push(`${turns} turns (>= ${thresholds.turnsHigh})`);
+  else if (turnsLevel === "warn") reasons.push(`${turns} turns (>= ${thresholds.turnsWarn})`);
+  if (runtimeLevel === "high") reasons.push(`${runtimeLabel} runtime (>= ${formatCompactRuntime(thresholds.runtimeHighSec)})`);
+  else if (runtimeLevel === "warn") reasons.push(`${runtimeLabel} runtime (>= ${formatCompactRuntime(thresholds.runtimeWarnSec)})`);
+  if (hopsLevel === "high") reasons.push(`${hops}/${maxHops} hops (cap reached)`);
+  else if (hopsLevel === "warn") reasons.push(`${hops}/${maxHops} hops (near cap)`);
+  if (contextLevel === "high") reasons.push(`${Math.round(contextPct)}% context (>= ${thresholds.contextHighPct}%)`);
+  else if (contextLevel === "warn") reasons.push(`${Math.round(contextPct)}% context (>= ${thresholds.contextWarnPct}%)`);
+
+  const suggestCompact = turnsLevel !== "ok" || runtimeLevel === "warn" || contextLevel !== "ok";
+  const suggestHandoff = hopsLevel !== "ok" || runtimeLevel !== "ok" || turnsLevel === "high";
+  const primarySuggestion = level === "ok"
+    ? null
+    : (hopsLevel !== "ok"
+      ? "handoff"
+      : (contextLevel !== "ok"
+        ? "compact"
+        : ((runtimeLevel === "high" || turnsLevel === "high") ? "handoff" : "compact")));
+  const suggestionLabel = primarySuggestion === "compact"
+    ? "Suggest /compact"
+    : (primarySuggestion === "handoff" ? "Suggest handoff" : "");
+  const shortSuggestion = primarySuggestion === "compact"
+    ? "/compact"
+    : (primarySuggestion === "handoff" ? "handoff" : "");
+
+  return {
+    turnsLevel,
+    runtimeLevel,
+    hopsLevel,
+    contextLevel,
+    level,
+    reasons,
+    suggestCompact,
+    suggestHandoff,
+    primarySuggestion,
+    suggestionLabel,
+    shortSuggestion,
+  };
 }
 
 export function computeAgentBudget(target, opts = {}) {
@@ -124,70 +278,35 @@ export function computeAgentBudget(target, opts = {}) {
     ? ""
     : (maxHops && maxHops > 0 ? `${hops}/${maxHops}` : (hops > 0 ? String(hops) : ""));
 
-  const usage = item.usage && typeof item.usage === "object" ? item.usage : null;
-  const tokens = finiteNonNeg(usage?.tokens);
-  const contextPct = finiteNonNeg(usage?.context_pct ?? usage?.contextPct);
-  const costUsd = finiteNonNeg(usage?.cost_usd ?? usage?.costUsd);
-  const usageAvailable = tokens !== null || contextPct !== null || costUsd !== null;
-
-  const turnsLevel = turns >= thresholds.turnsHigh
-    ? "high"
-    : (turns >= thresholds.turnsWarn ? "warn" : "ok");
-  const runtimeLevel = runtimeSec === null
-    ? "ok"
-    : (runtimeSec >= thresholds.runtimeHighSec
-      ? "high"
-      : (runtimeSec >= thresholds.runtimeWarnSec ? "warn" : "ok"));
-  let hopsLevel = "ok";
-  if (hops !== null && maxHops && maxHops > 0) {
-    const ratio = hops / maxHops;
-    if (ratio >= thresholds.hopsHighRatio) hopsLevel = "high";
-    else if (ratio >= thresholds.hopsWarnRatio) hopsLevel = "warn";
-  }
-
-  const level = (turnsLevel === "high" || runtimeLevel === "high" || hopsLevel === "high")
-    ? "high"
-    : ((turnsLevel === "warn" || runtimeLevel === "warn" || hopsLevel === "warn") ? "warn" : "ok");
-
-  const reasons = [];
-  if (turnsLevel === "high") reasons.push(`${turns} turns (>= ${thresholds.turnsHigh})`);
-  else if (turnsLevel === "warn") reasons.push(`${turns} turns (>= ${thresholds.turnsWarn})`);
-  if (runtimeLevel === "high") reasons.push(`${runtimeLabel} runtime (>= ${formatCompactRuntime(thresholds.runtimeHighSec)})`);
-  else if (runtimeLevel === "warn") reasons.push(`${runtimeLabel} runtime (>= ${formatCompactRuntime(thresholds.runtimeWarnSec)})`);
-  if (hopsLevel === "high") reasons.push(`${hops}/${maxHops} hops (cap reached)`);
-  else if (hopsLevel === "warn") reasons.push(`${hops}/${maxHops} hops (near cap)`);
-
-  const suggestCompact = turnsLevel !== "ok" || runtimeLevel === "warn";
-  const suggestHandoff = hopsLevel !== "ok" || runtimeLevel !== "ok" || turnsLevel === "high";
-  const primarySuggestion = level === "ok"
-    ? null
-    : ((hopsLevel !== "ok" || runtimeLevel === "high" || turnsLevel === "high") ? "handoff" : "compact");
-  const suggestionLabel = primarySuggestion === "compact"
-    ? "Suggest /compact"
-    : (primarySuggestion === "handoff" ? "Suggest handoff" : "");
-  const shortSuggestion = primarySuggestion === "compact"
-    ? "/compact"
-    : (primarySuggestion === "handoff" ? "handoff" : "");
+  const usage = extractUsageMetrics(item?.usage ?? run?.usage ?? null);
+  const evaluation = evaluateBudgetLevels({
+    turns,
+    runtimeSec,
+    runtimeLabel,
+    hops,
+    maxHops,
+    contextPct: usage.contextPct,
+    thresholds,
+  });
 
   const compactParts = [];
   if (turns > 0 || hasRun || runtimeSec !== null) compactParts.push(`${turns}t`);
   if (runtimeLabel) compactParts.push(runtimeLabel);
   if (hopsLabel) compactParts.push(`${hopsLabel}h`);
+  if (usage.contextPct !== null) compactParts.push(`${Math.round(usage.contextPct)}%`);
   const compactText = compactParts.join(" \u00b7 ");
 
-  const hasData = turns > 0 || runtimeSec !== null || hasRun;
-
-  const tipParts = [
-    `Turns: ${turns}`,
-    `Runtime: ${runtimeFullLabel || "n/a"}`,
-    `Hops: ${hasRun ? (maxHops && maxHops > 0 ? `${hops}/${maxHops}` : String(hops)) : "n/a"}`,
-    usageAvailable
-      ? `Usage: ${[tokens !== null ? `${tokens} tok` : "", contextPct !== null ? `${Math.round(contextPct)}% ctx` : "", costUsd !== null ? `$${costUsd.toFixed(2)}` : ""].filter(Boolean).join(", ")}`
-      : "Tokens, context %, and cost: pending per-harness usage parsers",
-  ];
-  if (reasons.length > 0) {
-    tipParts.push(`Threshold: ${reasons.join(", ")} (${suggestionLabel.toLowerCase()})`);
-  }
+  const hasData = turns > 0 || runtimeSec !== null || hasRun || usage.usageAvailable;
+  const tooltip = buildBudgetTooltip({
+    turns,
+    runtimeFullLabel,
+    hasRun,
+    hops,
+    maxHops,
+    usage,
+    reasons: evaluation.reasons,
+    suggestionLabel: evaluation.suggestionLabel,
+  });
 
   return {
     turns,
@@ -200,24 +319,12 @@ export function computeAgentBudget(target, opts = {}) {
     hops,
     maxHops,
     hopsLabel,
-    tokens,
-    contextPct,
-    costUsd,
-    usageAvailable,
+    ...usage,
     thresholds,
-    turnsLevel,
-    runtimeLevel,
-    hopsLevel,
-    level,
-    reasons,
-    suggestCompact,
-    suggestHandoff,
-    primarySuggestion,
-    suggestionLabel,
-    shortSuggestion,
+    ...evaluation,
     compactText,
     hasData,
-    tooltip: `Budget radar \u2014 ${tipParts.join(" | ")}`,
+    tooltip,
   };
 }
 

@@ -324,6 +324,8 @@ RUNTIME_SETTINGS_SCHEMA: tuple[RuntimeSettingSpec, ...] = (
     IntSettingSpec("breaker_release_sec", "breaker_release_sec", 0, 10, 86400, allow_zero=True),
     IntSettingSpec("stall_watchdog_sec", "stall_watchdog_sec", 300, 10, 86400, allow_zero=True),
     BoolSettingSpec("stall_auto_interrupt", "stall_auto_interrupt", False),
+    IntSettingSpec("protocol_reinject_tokens", "protocol_reinject_tokens", 250_000, 0, 5_000_000, allow_zero=True),
+    BoolSettingSpec("protocol_reinject_on_compact", "protocol_reinject_on_compact", True),
     BoolSettingSpec("batch_watchdog_reports", "batch_watchdog_reports", False, on_team_config=False),
     BoolSettingSpec("lead_bead_notices", "lead_bead_notices", True, on_team_config=False),
     IntSettingSpec("triage_escalate_after_sec", "triage_escalate_after_sec", 1800, 0, 86400, on_team_config=False),
@@ -348,6 +350,8 @@ class RuntimeSettings:
     breaker_release_sec: int = 0
     stall_watchdog_sec: int = 300
     stall_auto_interrupt: bool = False
+    protocol_reinject_tokens: int = 250_000
+    protocol_reinject_on_compact: bool = True
     batch_watchdog_reports: bool = False
     lead_bead_notices: bool = True
     triage_escalate_after_sec: int = 1800
@@ -464,6 +468,8 @@ class TeamConfig:
     breaker_release_sec: int = 0
     stall_watchdog_sec: int = 300
     stall_auto_interrupt: bool = False
+    protocol_reinject_tokens: int = 250_000
+    protocol_reinject_on_compact: bool = True
     enforce_capability_groups: bool = False
     shepherd: ShepherdConfig = field(default_factory=ShepherdConfig)
     summary: SummaryConfig = field(default_factory=SummaryConfig)

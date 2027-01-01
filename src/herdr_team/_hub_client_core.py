@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from herdr_team._hub_client_base import HubResource, RequestFn
+from herdr_team.core.errors import HubError
 
 
 def _retarget_delivery_body(
@@ -136,6 +137,46 @@ class RunsClient:
         if exit_code is not None:
             body["exit_code"] = exit_code
         return self._runs.post_action(run_id, "stop", json_body=body)
+
+    def prepare_protocol_refresh(self, run_id: str) -> dict[str, Any] | None:
+        try:
+            return self._runs.post_action(run_id, "protocol-refresh/prepare", json_body={})
+        except HubError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+
+    def ack_protocol_refresh(
+        self,
+        run_id: str,
+        *,
+        target_tokens: int,
+        target_compactions: int,
+        reason: str = "",
+        refresh_bytes: int = 0,
+    ) -> dict[str, Any]:
+        return self._runs.post_action(
+            run_id,
+            "protocol-refresh/ack",
+            json_body={
+                "target_tokens": int(target_tokens),
+                "target_compactions": int(target_compactions),
+                "reason": str(reason or ""),
+                "refresh_bytes": int(refresh_bytes),
+            },
+        )
+
+    def seed_resumed_run_watermarks(
+        self,
+        run_id: str,
+        *,
+        sentinel: bool = True,
+        prior_run: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"sentinel": bool(sentinel)}
+        if prior_run is not None:
+            body["prior_run"] = dict(prior_run)
+        return self._runs.post_action(run_id, "protocol-refresh/seed", json_body=body)
 
     def create_handoff(
         self,

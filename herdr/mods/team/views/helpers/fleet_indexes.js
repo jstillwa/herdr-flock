@@ -61,6 +61,39 @@ function sameObjectShallow(a, b) {
   return true;
 }
 
+function snapshotUsageMap(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = Object.create(null);
+  const keys = Object.keys(raw);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    const v = raw[k];
+    out[k] = v && typeof v === "object" && !Array.isArray(v) ? { ...v } : v;
+  }
+  return out;
+}
+
+function sameUsageMap(a, ref) {
+  if (!a && !ref) return true;
+  const objA = a && typeof a === "object" && !Array.isArray(a) ? a : {};
+  const objB = ref && typeof ref === "object" ? ref : {};
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i];
+    if (!Object.hasOwn(objB, k)) return false;
+    const va = objA[k];
+    const vb = objB[k];
+    if (va && typeof va === "object" && !Array.isArray(va) && vb && typeof vb === "object" && !Array.isArray(vb)) {
+      if (!sameObjectShallow(va, vb)) return false;
+    } else if (va !== vb) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function sameSetShallow(a, b) {
   if (a === b) return true;
   if (!a && !b) return true;
@@ -134,6 +167,7 @@ export function captureFleetStateRefs(state) {
     agentProfiles: Array.isArray(s.agentProfiles) ? s.agentProfiles : null,
     agentProfilesEdge: captureArrayEdge(s.agentProfiles),
     terminalActivity: s.terminalActivity && typeof s.terminalActivity === "object" ? { ...s.terminalActivity } : null,
+    terminalUsage: snapshotUsageMap(s.terminalUsage),
     attentionItems: Array.isArray(s.attentionItems) ? s.attentionItems : null,
     attentionItemsEdge: captureArrayEdge(s.attentionItems),
     identityContext: s.identityContext,
@@ -174,6 +208,7 @@ export function sameFleetStateRefs(state, refs) {
     sameArrayRef(s.teams, refs.teams, refs.teamsEdge) &&
     sameArrayRef(s.agentProfiles, refs.agentProfiles, refs.agentProfilesEdge) &&
     sameObjectShallow(s.terminalActivity, refs.terminalActivity) &&
+    sameUsageMap(s.terminalUsage, refs.terminalUsage) &&
     sameArrayRef(s.attentionItems, refs.attentionItems, refs.attentionItemsEdge) &&
     sameArrayRef(s.hubFeatures, refs.hubFeatures, refs.hubFeaturesEdge) &&
     sameObjectShallow(s.config?.budget, refs.budgetConfig) &&

@@ -186,6 +186,8 @@ class HubClient:
         breaker_release_sec: int | None = None,
         stall_watchdog_sec: int | None = None,
         stall_auto_interrupt: bool | None = None,
+        protocol_reinject_tokens: int | None = None,
+        protocol_reinject_on_compact: bool | None = None,
         lead_bead_notices: bool | None = None,
         triage_escalate_after_sec: int | None = None,
         shepherd: dict[str, Any] | None = None,
@@ -214,6 +216,10 @@ class HubClient:
             body["stall_watchdog_sec"] = stall_watchdog_sec
         if stall_auto_interrupt is not None:
             body["stall_auto_interrupt"] = bool(stall_auto_interrupt)
+        if protocol_reinject_tokens is not None:
+            body["protocol_reinject_tokens"] = protocol_reinject_tokens
+        if protocol_reinject_on_compact is not None:
+            body["protocol_reinject_on_compact"] = bool(protocol_reinject_on_compact)
         if lead_bead_notices is not None:
             body["lead_bead_notices"] = bool(lead_bead_notices)
         if triage_escalate_after_sec is not None:
@@ -268,6 +274,9 @@ _CLIENT_FACADE_SPECS: tuple[tuple[str, type[Any], tuple[str | tuple[str, str], .
             "update_run",
             "hop",
             "stop_run",
+            "prepare_protocol_refresh",
+            "ack_protocol_refresh",
+            "seed_resumed_run_watermarks",
             "create_handoff",
             "list_handoffs",
         ),

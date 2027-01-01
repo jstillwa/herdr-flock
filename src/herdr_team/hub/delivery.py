@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -21,6 +21,8 @@ from herdr_team.delivery import (
 )
 from herdr_team.delivery import (
     MAX_BATCH_BYTES,
+    RefreshAckFn,
+    RefreshPrepareFn,
     _delivery_lock_cm,
     ack_delivery_with_retry,
     compute_next_retry_at,
@@ -73,6 +75,8 @@ def deliver_queued_messages_once(
     backoff_max_sec: float = _DEFAULT_BACKOFF_MAX_SEC,
     batch_reports: bool | None = None,
     max_batch_bytes: int = MAX_BATCH_BYTES,
+    prepare_refresh_fn: RefreshPrepareFn | None = None,
+    ack_refresh_fn: RefreshAckFn | None = None,
 ) -> dict[str, Any]:
     """Deliver queued messages to idle/done visible terminals (at most 1 per target per tick)."""
     return drain_batch(
@@ -90,6 +94,8 @@ def deliver_queued_messages_once(
         backoff_max_sec=backoff_max_sec,
         batch_reports=batch_reports,
         max_batch_bytes=max_batch_bytes,
+        prepare_refresh_fn=prepare_refresh_fn,
+        ack_refresh_fn=ack_refresh_fn,
     )
 
 
@@ -115,6 +121,9 @@ def deliver_persistent_dispatch(
     now_ts: datetime | None = None,
     backoff_base_sec: float = _DEFAULT_BACKOFF_BASE_SEC,
     backoff_max_sec: float = _DEFAULT_BACKOFF_MAX_SEC,
+    target_run: Mapping[str, Any] | None = None,
+    prepare_refresh_fn: RefreshPrepareFn | None = None,
+    ack_refresh_fn: RefreshAckFn | None = None,
 ) -> dict[str, Any]:
     """Deliver or queue a persistent dispatch under the delivery lock and claim/ack protocol."""
     sender = hc_sender or (lambda addr, body: hc_send(addr, body))
@@ -192,6 +201,13 @@ def deliver_persistent_dispatch(
         if claim_code != 200:
             return _queued_result()
 
+        eff_target_run = target_run
+        if (
+            eff_target_run is None
+            and run_id
+            and (prepare_refresh_fn is not None or getattr(store, "protocol_refresh_hooks", None) is not None)
+        ):
+            eff_target_run = store.get_run(run_id)
         outcome = deliver_claimed_messages(
             store,
             index,
@@ -208,6 +224,9 @@ def deliver_persistent_dispatch(
             backoff_base_sec=backoff_base_sec,
             backoff_max_sec=backoff_max_sec,
             bounce_on_dead=False,
+            target_run=eff_target_run,
+            prepare_refresh_fn=prepare_refresh_fn,
+            ack_refresh_fn=ack_refresh_fn,
         )
         if outcome.kind == "ok":
             return _result(f"Delivered prompt to {agent} ({canonical_to})")

@@ -564,6 +564,20 @@ def _migration_37_active_uniques_and_wave_columns(conn: sqlite3.Connection) -> N
     )
 
 
+def _migration_38_run_protocol_refresh(conn: sqlite3.Connection) -> None:
+    cols = _table_columns(conn, "runs")
+    _add_column_if_missing(conn, "runs", "session_new_tokens", "INTEGER NOT NULL DEFAULT 0", cols)
+    _add_column_if_missing(conn, "runs", "session_total_tokens", "INTEGER NOT NULL DEFAULT 0", cols)
+    _add_column_if_missing(conn, "runs", "session_context_tokens", "INTEGER NOT NULL DEFAULT 0", cols)
+    _add_column_if_missing(conn, "runs", "session_context_window", "INTEGER NOT NULL DEFAULT 0", cols)
+    _add_column_if_missing(conn, "runs", "session_compactions", "INTEGER NOT NULL DEFAULT 0", cols)
+    _add_column_if_missing(conn, "runs", "last_reinject_tokens", "INTEGER NOT NULL DEFAULT 0", cols)
+    _add_column_if_missing(conn, "runs", "last_reinject_compactions", "INTEGER NOT NULL DEFAULT 0", cols)
+    _add_column_if_missing(conn, "runs", "protocol_refresh_pending", "INTEGER NOT NULL DEFAULT 0", cols)
+    _add_column_if_missing(conn, "runs", "protocol_refresh_reason", "TEXT NOT NULL DEFAULT ''", cols)
+    _add_column_if_missing(conn, "runs", "last_reinject_at", "TEXT", cols)
+
+
 MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migration_1_base_schema),
     (2, _migration_2_runs_watchdog_columns),
@@ -602,6 +616,7 @@ MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (35, _migration_35_run_notified_request_msg_id),
     (36, _migration_36_snapshot_query_indexes),
     (37, _migration_37_active_uniques_and_wave_columns),
+    (38, _migration_38_run_protocol_refresh),
 ]
 
 LATEST_SCHEMA_VERSION: int = MIGRATIONS[-1][0]
@@ -693,6 +708,7 @@ __all__ = [
     "_migration_35_run_notified_request_msg_id",
     "_migration_36_snapshot_query_indexes",
     "_migration_37_active_uniques_and_wave_columns",
+    "_migration_38_run_protocol_refresh",
     "_table_columns",
     "run_migrations",
 ]

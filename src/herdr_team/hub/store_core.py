@@ -426,6 +426,9 @@ _REPO_FACADE_SPECS: tuple[tuple[str, type[Any], tuple[str | tuple[str, str], ...
             "update_run",
             "hop_run",
             "stop_run",
+            "record_run_usage",
+            "seed_resumed_run_watermarks",
+            "ack_protocol_refresh",
         ),
     ),
     (
