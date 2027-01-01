@@ -18,6 +18,7 @@ from herdr_team.core.errors import (
 )
 from herdr_team.core.time import _parse_iso, _utc_iso
 from herdr_team.herdr import compute_effective_permissions_for_run
+from herdr_team.hub import _store_runs_usage
 from herdr_team.hub.db import HubDatabase, row_identity_state
 from herdr_team.hub.identity_repairs import attach_repair_metadata
 from herdr_team.identity import (
@@ -207,6 +208,7 @@ def row_to_run(row: sqlite3.Row) -> dict[str, Any]:
         d[k] = bool(d.get(k, 1))
     for k in ("crash_notified", "reconciler_added_failed", "working_notified", "loop_notified"):
         d[k] = bool(d.get(k, 0))
+    d["protocol_refresh_pending"] = bool(d.get("protocol_refresh_pending", 0))
     d["screen_sig_streak"] = int(d.get("screen_sig_streak") or 0)
     for k, default in (
         ("project", ""),
@@ -738,6 +740,10 @@ class RunsRepo:
         """Return compact run records matching exact terminal or bare suffix."""
         with self.db.lock:
             return self.list_runs_by_terminal_suffix_conn(self.db.conn, addr, bare_id)
+
+    record_run_usage = _store_runs_usage.record_run_usage
+    seed_resumed_run_watermarks = _store_runs_usage.seed_resumed_run_watermarks
+    ack_protocol_refresh = _store_runs_usage.ack_protocol_refresh
 
 
 __all__ = [

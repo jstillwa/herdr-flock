@@ -183,6 +183,7 @@ def test_snapshot_etag_304_monotonic_mutations_and_hub_client(tmp_path: Path) ->
         "run_events",
         "settings",
         "activity",
+        "terminal_usage",
         "updates",
     }
 

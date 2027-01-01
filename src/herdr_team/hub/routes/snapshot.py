@@ -11,6 +11,8 @@ from fastapi.responses import JSONResponse, Response
 from herdr_team.assignments import build_assignment_rows, build_stalled_queued_attention_items
 from herdr_team.hub._reconciler_questions import bind_chain_dispatch_sink
 from herdr_team.hub._reconciler_starting import enrich_reconcile_labels
+from herdr_team.hub._store_runs_usage import format_run_usage
+from herdr_team.hub._usage_probe import canonical_run_terminal
 from herdr_team.hub.context import HUB_API_VERSION, HubContext
 from herdr_team.hub.http import (
     _etag_matches,
@@ -126,6 +128,25 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
         terminals=terminals_list,
         entries=entries,
     )
+    usage_version, terminal_usage = ctx.usage_probe.snapshot_with_version()
+    for run in runs:
+        usage = format_run_usage(run)
+        is_active = str(run.get("status") or "") in ("starting", "running")
+        addr = (
+            canonical_run_terminal(
+                run,
+                hub_machine=ctx.hub_machine,
+                identity_ctx=ctx.identity_context,
+            )
+            if is_active
+            else ""
+        )
+        if usage is not None:
+            run["usage"] = usage
+            if addr:
+                terminal_usage[addr] = usage
+        elif addr:
+            terminal_usage.pop(addr, None)
     assignments = build_assignment_rows(
         beads=beads,
         ready_ids=ready_ids,
@@ -176,13 +197,14 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
         "run_events": snap.get("run_events", []),
         "settings": ctx.settings_payload(snapshot=snap),
         "activity": activity_items,
+        "terminal_usage": terminal_usage,
         "updates": ctx.updates_payload(),
     }
     return ctx.json_snapshot_response(
         request,
         payload,
         headers={"ETag": etag, "Cache-Control": "no-cache"},
-        cache_key=(rev, activity_version),
+        cache_key=(rev, activity_version, usage_version),
     )
 
 

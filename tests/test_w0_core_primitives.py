@@ -354,7 +354,7 @@ def _seed_v36_db_with_duplicates(db_path: Path) -> None:
 
 
 def test_migration_v37_dedupe_columns_indexes_and_parity(tmp_path: Path) -> None:
-    assert migrations.LATEST_SCHEMA_VERSION == 37
+    assert migrations.LATEST_SCHEMA_VERSION >= 37
 
     fresh_path = tmp_path / "fresh.db"
     upgraded_path = tmp_path / "upgraded.db"
@@ -367,7 +367,7 @@ def test_migration_v37_dedupe_columns_indexes_and_parity(tmp_path: Path) -> None
 
         # Idempotent re-run
         migrations._migration_37_active_uniques_and_wave_columns(upgraded_store._conn)
-        assert migrations.run_migrations(upgraded_store._conn) == 37
+        assert migrations.run_migrations(upgraded_store._conn) == migrations.LATEST_SCHEMA_VERSION
 
         # Runs dedupe kept 'running' row and aborted duplicate 'starting' row, preserving empty bead_id rows.
         run_rows = {

@@ -21,22 +21,9 @@ from herdr_team.herdr import (
     compute_effective_permissions_for_run,
     default_hc_runner,
 )
-from herdr_team.hub._bd_snapshot import (
-    build_terminal_index_from_cache as _build_terminal_index_from_cache,
-)
-from herdr_team.hub._bd_snapshot import (
-    compute_bd_digest,
-)
-from herdr_team.hub._bd_snapshot import (
-    fetch_bd_snapshot_raw as _fetch_bd_snapshot_raw,
-)
-from herdr_team.hub._bd_snapshot import (
-    resolve_bd_snapshot_locked as _resolve_bd_snapshot_locked,
-)
-from herdr_team.hub._bd_snapshot import (
-    sync_bd_snapshot_and_revision as _sync_bd_snapshot_and_revision,
-)
+from herdr_team.hub import _bd_snapshot
 from herdr_team.hub._roster_watch import RosterWatcher
+from herdr_team.hub._usage_probe import UsageProbeManager, hub_refresh_callbacks
 from herdr_team.hub.http import json_response_maybe_gzip
 from herdr_team.hub.roster_loader import (
     _AgentEntry,
@@ -170,6 +157,7 @@ class HubContext:
         default_factory=dict, init=False, repr=False
     )
     supervisor: HubSupervisor | None = field(default=None, repr=False)
+    usage_probe: UsageProbeManager = field(init=False, repr=False)
 
     def notify_wave_event(self) -> None:
         """Wake the background automation loop to re-evaluate active wave automations."""
@@ -186,6 +174,8 @@ class HubContext:
         self.updates_repo = validate_github_repo_slug(self.updates_repo)
         self._last_build_stamp = f"{self.hub_version}|{self.hub_git_sha}"
         self._updates_cache = load_updates_cache(self.updates_cache_path(), self.updates_repo)
+        self.usage_probe = UsageProbeManager(self)
+        self.store.protocol_refresh_hooks = hub_refresh_callbacks(self)
 
     def close(self) -> None:
         """Run registered resource cleanup callbacks (watchers, file descriptors)."""
@@ -338,6 +328,9 @@ class HubContext:
         with self.activity_lock:
             return {k: dict(v) for k, v in self.activity_cache.items()}
 
+    def refresh_usage_cache(self, snapshot: Mapping[str, Any] | None) -> None:
+        self.usage_probe.refresh(snapshot, self.store.list_active_runs())
+
     @staticmethod
     def _semantic_terminal_entry(term: Mapping[str, Any], *, address: str = "") -> dict[str, Any]:
         labels = term.get("labels")
@@ -446,7 +439,7 @@ class HubContext:
 
     def cached_terminal_index(self) -> TerminalIndex | None:
         """Build a TerminalIndex from cached terminal snapshots, or None if unavailable."""
-        return _build_terminal_index_from_cache(self)
+        return _bd_snapshot.build_terminal_index_from_cache(self)
 
     def resolve_bd_snapshot_locked(
         self,
@@ -457,7 +450,7 @@ class HubContext:
         fetch_gen: int,
     ) -> tuple[list[dict[str, Any]], set[str]]:
         """Commit or fall back BD snapshot state under activity_lock and return effective data."""
-        return _resolve_bd_snapshot_locked(self, beads, ready_ids, bd_ok=bd_ok, fetch_gen=fetch_gen)
+        return _bd_snapshot.resolve_bd_snapshot_locked(self, beads, ready_ids, bd_ok=bd_ok, fetch_gen=fetch_gen)
 
     def json_snapshot_response(
         self,
@@ -578,7 +571,7 @@ class HubContext:
 
     def fetch_bd_snapshot_raw(self, force: bool = False) -> tuple[list[dict[str, Any]], set[str], bool, int]:
         """Fetch (beads, ready_ids, ok, fetch_gen) outside locks without publishing freshness early."""
-        return _fetch_bd_snapshot_raw(self, force=force)
+        return _bd_snapshot.fetch_bd_snapshot_raw(self, force=force)
 
     def fetch_bd_snapshot_data(self, force: bool = False) -> tuple[list[dict[str, Any]], set[str], bool]:
         """Fetch (beads, ready_ids, ok) from bd_client outside locks, updating TTL cache atomically."""
@@ -594,7 +587,7 @@ class HubContext:
 
     @staticmethod
     def _compute_bd_digest(beads: list[dict[str, Any]], ready_ids: set[str]) -> str:
-        return compute_bd_digest(beads, ready_ids)
+        return _bd_snapshot.compute_bd_digest(beads, ready_ids)
 
     def sync_bd_snapshot_and_revision(
         self,
@@ -604,7 +597,7 @@ class HubContext:
         fetch_gen: int | None = None,
     ) -> bool:
         """Atomically publish cached bd snapshot and bump store revision when assignment inputs change."""
-        return _sync_bd_snapshot_and_revision(self, beads, ready_ids, fetch_gen=fetch_gen)
+        return _bd_snapshot.sync_bd_snapshot_and_revision(self, beads, ready_ids, fetch_gen=fetch_gen)
 
     def _sync_roster_watcher_locked(self) -> None:
         if self._roster_watcher is None:

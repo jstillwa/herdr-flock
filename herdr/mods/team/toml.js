@@ -51,6 +51,8 @@ export function defaultConfig() {
     breaker_release_sec: 0,
     stall_watchdog_sec: 300,
     stall_auto_interrupt: false,
+    protocol_reinject_tokens: 250000,
+    protocol_reinject_on_compact: true,
     enforce_capability_groups: false,
     shepherd: {
       enabled: true,
@@ -280,6 +282,16 @@ function applyRootTomlKey(cfg, key, val, supportedStr) {
   } else if (key === "stall_auto_interrupt") {
     if (val === "true") cfg.stall_auto_interrupt = true;
     else if (val === "false") cfg.stall_auto_interrupt = false;
+  } else if (key === "protocol_reinject_tokens") {
+    if (/^\d+$/.test(val)) {
+      const parsedTokens = Number.parseInt(val, 10);
+      if (Number.isFinite(parsedTokens) && parsedTokens >= 0 && parsedTokens <= 5000000) {
+        cfg.protocol_reinject_tokens = parsedTokens;
+      }
+    }
+  } else if (key === "protocol_reinject_on_compact") {
+    if (val === "true") cfg.protocol_reinject_on_compact = true;
+    else if (val === "false") cfg.protocol_reinject_on_compact = false;
   } else if (key === "enforce_capability_groups") {
     if (val === "true") cfg.enforce_capability_groups = true;
     else if (val === "false") cfg.enforce_capability_groups = false;

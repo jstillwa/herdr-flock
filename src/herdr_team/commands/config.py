@@ -68,6 +68,8 @@ def _format_config_show(data: dict[str, Any]) -> str:
         f"breaker_release_sec: {data.get('breaker_release_sec', 0)}",
         f"stall_watchdog_sec: {data.get('stall_watchdog_sec', 300)}",
         f"stall_auto_interrupt: {data.get('stall_auto_interrupt', False)}",
+        f"protocol_reinject_tokens: {data.get('protocol_reinject_tokens', 250_000)}",
+        f"protocol_reinject_on_compact: {data.get('protocol_reinject_on_compact', True)}",
         f"enforce_capability_groups: {data.get('enforce_capability_groups', False)}",
     ]
     wt_roots = data.get("worktree_roots") or {}
@@ -267,6 +269,8 @@ def _sync_hub_after_config_set(
         or args.breaker_release_sec is not None
         or args.stall_watchdog_sec is not None
         or args.stall_auto_interrupt is not None
+        or args.protocol_reinject_tokens is not None
+        or args.protocol_reinject_on_compact is not None
         or shepherd_changed
     ):
         sync_hub = ctx.hub_client or _make_hub_client(updated_cfg)
@@ -284,6 +288,8 @@ def _sync_hub_after_config_set(
                 breaker_release_sec=args.breaker_release_sec,
                 stall_watchdog_sec=args.stall_watchdog_sec,
                 stall_auto_interrupt=args.stall_auto_interrupt,
+                protocol_reinject_tokens=args.protocol_reinject_tokens,
+                protocol_reinject_on_compact=args.protocol_reinject_on_compact,
                 shepherd=shepherd_to_dict(updated_cfg.shepherd) if shepherd_changed else None,
             )
             return True, hub_settings
@@ -436,6 +442,16 @@ def _cmd_config_set(args: argparse.Namespace, ctx: CliContext) -> int:
         ),
         stall_auto_interrupt=(
             args.stall_auto_interrupt if args.stall_auto_interrupt is not None else eff_cfg.stall_auto_interrupt
+        ),
+        protocol_reinject_tokens=(
+            args.protocol_reinject_tokens
+            if args.protocol_reinject_tokens is not None
+            else eff_cfg.protocol_reinject_tokens
+        ),
+        protocol_reinject_on_compact=(
+            args.protocol_reinject_on_compact
+            if args.protocol_reinject_on_compact is not None
+            else eff_cfg.protocol_reinject_on_compact
         ),
         enforce_capability_groups=(
             args.enforce_capability_groups
@@ -666,6 +682,8 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_cfg_set.add_argument("--breaker-release-sec", type=int, default=None)
     p_cfg_set.add_argument("--stall-watchdog-sec", type=int, default=None)
     p_cfg_set.add_argument("--stall-auto-interrupt", action=argparse.BooleanOptionalAction, default=None)
+    p_cfg_set.add_argument("--protocol-reinject-tokens", type=int, default=None)
+    p_cfg_set.add_argument("--protocol-reinject-on-compact", action=argparse.BooleanOptionalAction, default=None)
     p_cfg_set.add_argument("--enforce-capability-groups", action=argparse.BooleanOptionalAction, default=None)
     p_cfg_set.add_argument("--shepherd-harness", choices=sorted(VALID_HARNESSES), default=None)
     p_cfg_set.add_argument("--shepherd-model", default=None)
