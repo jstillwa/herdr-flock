@@ -14,7 +14,7 @@ import {
   openOverlay,
 } from "herdr";
 import { makeSleepOpts } from "../client_transport.js";
-import { clearPendingOverlay, commitOverlayInState } from "../client_optimistic.js";
+import { bumpDataVersion, clearPendingOverlay, commitOverlayInState } from "../client_optimistic.js";
 import { SHARED_KEYS, SENTINELS } from "../constants.js";
 import {
   btn,
@@ -452,6 +452,19 @@ function buildMemoryOwnerMenu(state, mem, ownerSlugs, ownerFilter) {
   return { ownerLabel, sections: [specialSection, ...agentSections, ...extraSection] };
 }
 
+function resetNotesCache(client) {
+  if (!client) return;
+  client._notesLoadedFull = false;
+  client._notesStale = false;
+  client._notesRetryAfterMs = 0;
+}
+
+function triggerMemoryRefresh(view, mem, evCx) {
+  mem.confirmDeleteUid = "";
+  resetNotesCache(view?.client);
+  view.forceRefresh(evCx);
+}
+
 function renderMemoryHeaderActions(view, t, state, mem, { canAdd, hasCopilot, isProjectFiltered, selectedProject }) {
   return [
     ...(hasCopilot
@@ -497,10 +510,7 @@ function renderMemoryHeaderActions(view, t, state, mem, { canAdd, hasCopilot, is
     }),
     refreshIconBtn(view, t, "memory-btn-refresh", {
       tooltip: "Refresh agent states, bd memories, and hub notes",
-      onClick: (_e, evCx) => {
-        mem.confirmDeleteUid = "";
-        view.forceRefresh(evCx);
-      },
+      onClick: (_e, evCx) => triggerMemoryRefresh(view, mem, evCx),
     }),
   ];
 }
@@ -663,8 +673,53 @@ function renderMemoryPager(t, mem, shownCount, totalCount, hiddenCount, displayL
     );
 }
 
-export function renderMemory(view, _cx, t, rawState) {
+function maybeLoadFullNotes(view, cx, state) {
+  const client = view?.client;
+  if (
+    checking() ||
+    state?.snapshotMode !== "hot" ||
+    !client ||
+    (client._notesLoadedFull && !client._notesStale) ||
+    client._notesFetchInFlight ||
+    Date.now() < (client._notesRetryAfterMs || 0) ||
+    typeof client.getNotes !== "function"
+  ) {
+    return;
+  }
+  let req;
+  try {
+    req = Promise.resolve(client.getNotes({ limit: 200 }));
+  } catch (err) {
+    req = Promise.reject(err);
+  }
+  client._notesFetchInFlight = req;
+  const finish = async (notifyCx) => {
+    let ok = false;
+    try {
+      await req;
+      client._notesStale = false;
+      client._notesRetryAfterMs = 0;
+      bumpDataVersion();
+      ok = true;
+    } catch {
+      client._notesRetryAfterMs = Date.now() + 30000;
+    } finally {
+      if (client._notesFetchInFlight === req) {
+        client._notesFetchInFlight = null;
+      }
+      if (ok && typeof notifyCx?.notify === "function") notifyCx.notify();
+    }
+  };
+  if (cx && typeof cx.spawn === "function") {
+    cx.spawn((asyncCx) => finish(asyncCx));
+  } else {
+    finish(cx);
+  }
+}
+
+export function renderMemory(view, cx, t, rawState) {
   const state = projectOptimisticState(view?.client, rawState);
+  maybeLoadFullNotes(view, cx, state);
   const mem = view.memory;
   const { unified, stateEntryCount, memories, notes, agentStates } = collectUnifiedMemoryEntries(state);
   const selectedProject = mem.project || SENTINELS.FILTER_ALL;
@@ -719,7 +774,7 @@ export function renderMemory(view, _cx, t, rawState) {
     .child(panelHeader(t, "memory", "Memory", `${stateEntryCount} role memories, ${memories.length} memories, ${notes.length} notes`, headerActions))
     .child(renderMemoryFiltersBar(t, mem, ownerMenu, kindFilter, projects, selectedProject, focusedCtx))
     .when(!state.hubOnline || !state.bdOnline, (el) =>
-      el.child(offlineBanner(t, "memory-offline-banner", state.offlineReason || "team-hub or bd serve is offline", (_e, evCx) => view.forceRefresh(evCx))),
+      el.child(offlineBanner(t, "memory-offline-banner", state.offlineReason || "team-hub or bd serve is offline", (_e, evCx) => triggerMemoryRefresh(view, mem, evCx))),
     )
     .when(Boolean(feedback), (el) => el.child(feedback))
     .child(

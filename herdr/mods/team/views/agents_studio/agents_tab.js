@@ -81,7 +81,7 @@ export function renderAgentProfileCard(view, t, st, ed, p, showFolderTag = false
     .on_click((_e, evCx) => {
       st.roomodesMode = "";
       st.selectedAgentSlug = p.slug;
-      loadAgentIntoEditor(view, p, false);
+      loadAgentIntoEditor(view, p, false, { cx: evCx });
       evCx.notify();
     })
     .child(
@@ -393,7 +393,7 @@ function renderAgentsListPane(view, t, st, ed, profiles, listCtx) {
       if (filtered.length > 0) {
         st.roomodesMode = "";
         st.selectedAgentSlug = filtered[0].slug;
-        loadAgentIntoEditor(view, filtered[0], false);
+        loadAgentIntoEditor(view, filtered[0], false, { cx: evCx });
         evCx?.notify?.();
       }
     };
@@ -432,6 +432,20 @@ function renderAgentsListPane(view, t, st, ed, profiles, listCtx) {
           ),
         ),
     );
+}
+
+function hasExternalProfileEdit(target, ed) {
+  const mdChanged = Boolean(
+    target.markdown &&
+    ed.originalMarkdown &&
+    target.markdown.replace(/\r\n/g, "\n") !== ed.originalMarkdown,
+  );
+  const hashChanged = Boolean(
+    target.content_hash &&
+    ed.originalContentHash &&
+    String(target.content_hash) !== ed.originalContentHash,
+  );
+  return mdChanged || hashChanged;
 }
 
 export function renderAgentsSubtab(view, cx, t, state) {
@@ -502,9 +516,7 @@ export function renderAgentsSubtab(view, cx, t, state) {
         !ed.converting &&
         !ed.formDirty &&
         !ed.rawDirty &&
-        target.markdown &&
-        ed.originalMarkdown &&
-        target.markdown.replace(/\r\n/g, "\n") !== ed.originalMarkdown
+        hasExternalProfileEdit(target, ed)
       ) {
         scheduleAgentLoad(view, cx, target, false, { preserveFeedback: true });
       }

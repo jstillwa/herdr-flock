@@ -205,7 +205,12 @@ export function renderRoomDrawer(view, cx, t, state) {
       ed.originalMarkdown &&
       linkedProfile.markdown.replace(/\r\n/g, "\n") !== ed.originalMarkdown,
     );
-    if (!sameSlug || (!dirty && mdChanged)) {
+    const hashChanged = Boolean(
+      linkedProfile.content_hash &&
+      ed.originalContentHash &&
+      String(linkedProfile.content_hash) !== ed.originalContentHash,
+    );
+    if (!sameSlug || (!dirty && (mdChanged || hashChanged))) {
       scheduleAgentLoad(view, cx, linkedProfile, false, { preserveFeedback: sameSlug });
     }
   }

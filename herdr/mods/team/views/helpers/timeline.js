@@ -499,6 +499,13 @@ function pushMapList(map, key, val) {
   arr.push(val);
 }
 
+function setMaxMs(map, key, ms) {
+  const prev = map.get(key);
+  if (ms !== null && (prev === undefined || ms > prev)) map.set(key, ms);
+}
+
+const objEntries = (v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.entries(v) : []);
+
 export function buildHandoffInFlightIndex(state) {
   if (globalThis.__HERDR_PERF_COUNTERS__) {
     globalThis.__HERDR_PERF_COUNTERS__.buildHandoffInFlightIndex =
@@ -577,28 +584,27 @@ export function buildHandoffInFlightIndex(state) {
 
   const maxWorkingOscMsByTerm = new Map();
   const maxPostedMsByRawFrom = new Map();
+  const wm = state?.ackWatermarks;
+  if (wm && typeof wm === "object" && !Array.isArray(wm)) {
+    for (const [k, ts] of objEntries(wm.working_osc_by_term)) {
+      setMaxMs(maxWorkingOscMsByTerm, idCtx && k ? normalizeCached(k).canonical || k : k, parseTsMs(ts));
+    }
+    for (const [k, ts] of objEntries(wm.posted_by_from)) {
+      setMaxMs(maxPostedMsByRawFrom, k, parseTsMs(ts));
+    }
+  }
   const runEvents = Array.isArray(state?.runEvents) ? state.runEvents : [];
   for (let i = 0; i < runEvents.length; i += 1) {
     const ev = runEvents[i];
-    if (!ev) continue;
-    const kind = ev.kind;
-    if (kind !== "run.osc_status" && kind !== "message.posted") continue;
+    if (!ev || (ev.kind !== "run.osc_status" && ev.kind !== "message.posted")) continue;
     const evMs = parseTsMs(ev.ts);
     if (evMs === null) continue;
     const p = payloadOf(ev);
-    if (kind === "run.osc_status" && p.to_osc_status === "working") {
+    if (ev.kind === "run.osc_status" && p.to_osc_status === "working") {
       const evTerm = ev.terminal || p.terminal || "";
-      const normEv = idCtx && evTerm ? normalizeCached(evTerm).canonical || evTerm : evTerm;
-      const prev = maxWorkingOscMsByTerm.get(normEv);
-      if (prev === undefined || evMs > prev) {
-        maxWorkingOscMsByTerm.set(normEv, evMs);
-      }
-    } else if (kind === "message.posted") {
-      const fromKey = p.from_addr;
-      const prev = maxPostedMsByRawFrom.get(fromKey);
-      if (prev === undefined || evMs > prev) {
-        maxPostedMsByRawFrom.set(fromKey, evMs);
-      }
+      setMaxMs(maxWorkingOscMsByTerm, idCtx && evTerm ? normalizeCached(evTerm).canonical || evTerm : evTerm, evMs);
+    } else if (ev.kind === "message.posted") {
+      setMaxMs(maxPostedMsByRawFrom, p.from_addr, evMs);
     }
   }
 

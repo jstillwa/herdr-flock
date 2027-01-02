@@ -94,6 +94,35 @@ function sameUsageMap(a, ref) {
   return true;
 }
 
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"]);
+
+function pickStringMap(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const k of Object.keys(raw)) {
+    if (!UNSAFE_KEYS.has(k) && typeof raw[k] === "string") out[k] = raw[k];
+  }
+  return out;
+}
+
+function snapshotAckWatermarks(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  return {
+    working_osc_by_term: pickStringMap(raw.working_osc_by_term),
+    posted_by_from: pickStringMap(raw.posted_by_from),
+  };
+}
+
+function sameAckWatermarks(a, ref) {
+  const normA = a && typeof a === "object" && !Array.isArray(a) ? a : null;
+  if (!normA && !ref) return true;
+  if (!normA || !ref) return false;
+  return (
+    sameObjectShallow(normA.working_osc_by_term, ref.working_osc_by_term) &&
+    sameObjectShallow(normA.posted_by_from, ref.posted_by_from)
+  );
+}
+
 function sameSetShallow(a, b) {
   if (a === b) return true;
   if (!a && !b) return true;
@@ -174,6 +203,7 @@ export function captureFleetStateRefs(state) {
     identityStatus: s.identityStatus,
     hubFeatures: Array.isArray(s.hubFeatures) ? s.hubFeatures : null,
     hubFeaturesEdge: captureArrayEdge(s.hubFeatures),
+    ackWatermarks: snapshotAckWatermarks(s.ackWatermarks),
     budgetConfig: s.config?.budget && typeof s.config.budget === "object" ? s.config.budget : null,
     launchFailures: Array.isArray(s.launchFailures) ? s.launchFailures : null,
     launchFailuresEdge: captureArrayEdge(s.launchFailures),
@@ -211,6 +241,7 @@ export function sameFleetStateRefs(state, refs) {
     sameUsageMap(s.terminalUsage, refs.terminalUsage) &&
     sameArrayRef(s.attentionItems, refs.attentionItems, refs.attentionItemsEdge) &&
     sameArrayRef(s.hubFeatures, refs.hubFeatures, refs.hubFeaturesEdge) &&
+    sameAckWatermarks(s.ackWatermarks, refs.ackWatermarks) &&
     sameObjectShallow(s.config?.budget, refs.budgetConfig) &&
     sameArrayRef(s.launchFailures, refs.launchFailures, refs.launchFailuresEdge)
   );

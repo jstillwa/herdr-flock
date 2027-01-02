@@ -484,6 +484,28 @@ export const teamClientActions = {
     });
   },
 
+  async getNotes({ limit = 200, agent = "", kind = "", q = "" } = {}, opts = {}) {
+    const params = [];
+    if (limit !== null && limit !== undefined && limit !== "") {
+      params.push(`limit=${encodeURIComponent(String(limit))}`);
+    }
+    if (agent) params.push(`agent=${encodeURIComponent(String(agent))}`);
+    if (kind) params.push(`kind=${encodeURIComponent(String(kind))}`);
+    if (q) params.push(`q=${encodeURIComponent(String(q))}`);
+    const qs = params.length > 0 ? `?${params.join("&")}` : "";
+    const startRev = this.hubRevision ?? null;
+    const res = await this.hubRequest("GET", `/notes${qs}`, { opts });
+    const items = Array.isArray(res?.items) ? res.items : (Array.isArray(res) ? res : []);
+    if (!agent && !kind && !q) {
+      this.state.notes = items;
+      this._notesLoadedFull = true;
+      this._notesLoadedRevision = startRev;
+      this._notesStale = (this.hubRevision ?? null) !== startRev;
+      this._stateSyncSeq = (this._stateSyncSeq || 0) + 1;
+    }
+    return items;
+  },
+
   async createNote(payload, opts = {}) {
     return this.hubRequest("POST", "/notes", { body: payload, opts });
   },

@@ -346,7 +346,8 @@ async function fetchConditionalGet(url, token, etag, options = {}, activeSleep =
 export async function fetchSnapshot(url, token, etag, options = {}, activeSleep = null) {
   const { notModified, respEtag, data } = await fetchConditionalGet(url, token, etag, options, activeSleep);
   if (notModified) return { notModified: true, etag: respEtag || etag };
-  const nextEtag = respEtag || (data?.revision != null ? `W/"rev-${data.revision}"` : null);
+  const revPrefix = data?.snapshot_mode === "hot" ? "hot-rev" : "rev";
+  const nextEtag = respEtag || (data?.revision != null ? `W/"${revPrefix}-${data.revision}"` : null);
   return { notModified: false, etag: nextEtag, data };
 }
 

@@ -59,6 +59,7 @@ def adapt_hc_runner(hc_runner: Callable[[list[str]], Any]) -> Callable[..., Any]
 
 DEFAULT_HUB_FEATURES: tuple[str, ...] = (
     "snapshot",
+    "snapshot_hot",
     "events",
     "context_rules",
     "webhooks",
@@ -143,6 +144,8 @@ class HubContext:
     )
     _snapshot_gz_cache: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _snapshot_gz_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _hot_snapshot_gz_cache: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    _hot_snapshot_gz_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _last_identity_refresh_at: float = field(default=0.0, init=False, repr=False)
     _last_identity_runner: Any = field(default=None, init=False, repr=False)
     _agent_cache: _FileCache[_AgentEntry] = field(default_factory=dict)

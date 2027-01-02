@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -144,6 +145,7 @@ def _list_agent_entries(
 def _agent_payload(profile: AgentProfile, raw_text: str, path: Path | None) -> dict[str, Any]:
     payload = agent_to_dict(profile)
     payload["markdown"] = raw_text
+    payload["content_hash"] = hashlib.sha256(str(raw_text).encode("utf-8")).hexdigest()[:16]
     payload["source_path"] = str(path) if path is not None else None
     payload["effective_permissions"] = compute_effective_permissions_for_profile(profile)
     return payload
