@@ -1,6 +1,6 @@
 // Pure shell classification, collection, grouping, filtering, and hc-read tail state.
 
-import { agents, checking, focused, machines, panes, setShared, shared, spaces } from "herdr";
+import { agents, checking, focused, machines, panes, setShared, shared, spaces, terminals } from "herdr";
 import { SHARED_KEYS, SENTINELS } from "../../constants.js";
 import { makeSleepOpts, runHc } from "../../client_transport.js";
 import { collectAgentCards } from "../helpers/cards.js";
@@ -596,10 +596,73 @@ export function groupShells(filteredShells, groupMode = "agent", agentCtx = null
   return sections;
 }
 
+export const MAX_SHELL_TAIL_ENTRIES = 64;
+const UNSAFE_SHELL_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+]);
+const shellOrderByStore = new WeakMap();
+
+function getShellOrder(store) {
+  let order = shellOrderByStore.get(store);
+  if (!order) {
+    order = new Set(Object.keys(store));
+    shellOrderByStore.set(store, order);
+  }
+  return order;
+}
+
+function getLiveTerminalAddrs() {
+  const list = (terminals() || []).filter(isTerminalLive).map((t) => t.address).filter(Boolean);
+  return list.length > 0 ? list : null;
+}
+
+export function pruneShellTailStore(store, liveAddrs = null) {
+  if (!store || typeof store !== "object") return store;
+  const order = getShellOrder(store);
+  const ownKeys = Object.keys(store);
+  const ownSet = new Set(ownKeys);
+  for (const key of order) {
+    if (!ownSet.has(key)) order.delete(key);
+  }
+  for (const key of ownKeys) {
+    if (!order.has(key)) order.add(key);
+  }
+  if (liveAddrs != null) {
+    const liveSet = liveAddrs instanceof Set ? liveAddrs : new Set(liveAddrs);
+    for (const key of ownKeys) {
+      if (!liveSet.has(key)) {
+        delete store[key];
+        order.delete(key);
+      }
+    }
+  }
+  while (order.size > MAX_SHELL_TAIL_ENTRIES) {
+    const oldest = order.values().next().value;
+    order.delete(oldest);
+    delete store[oldest];
+  }
+  return store;
+}
+
+function setShellTailEntry(store, addr, value, liveAddrs = null) {
+  if (!store || typeof store !== "object") return;
+  if (typeof addr !== "string" || !addr || UNSAFE_SHELL_KEYS.has(addr)) return;
+  const order = getShellOrder(store);
+  if (Object.hasOwn(store, addr)) delete store[addr];
+  order.delete(addr);
+  store[addr] = value;
+  order.add(addr);
+  pruneShellTailStore(store, liveAddrs);
+}
+
 export function getShellTailStore(view) {
   if (view?.client) {
     if (!view.client._shellTailByAddr) view.client._shellTailByAddr = {};
-    if (view && !view.shellTailByAddr) view.shellTailByAddr = view.client._shellTailByAddr;
     return view.client._shellTailByAddr;
   }
   if (view) {
@@ -628,13 +691,15 @@ export function shellStatusColor(t, status) {
 }
 
 export function scheduleLoadShellTail(view, cx, shell, { force = false } = {}) {
-  if (checking() || !shell?.peekAddress || shell.offline) return;
+  if (checking() || view?._closed || !shell?.peekAddress || shell.offline) return;
+  const addr = shell.address;
+  if (typeof addr !== "string" || !addr || UNSAFE_SHELL_KEYS.has(addr)) return;
   const store = getShellTailStore(view);
-  const entry = store[shell.address] || {};
+  const entry = Object.hasOwn(store, addr) ? (store[addr] || {}) : {};
   const now = Date.now();
   if (entry.loading || (!force && entry.fetchedAt && now - entry.fetchedAt < 5000)) return;
   const seq = (entry.seq || 0) + 1;
-  store[shell.address] = { ...entry, loading: true, error: "", seq };
+  setShellTailEntry(store, addr, { ...entry, loading: true, error: "", seq }, getLiveTerminalAddrs());
   setShared(SHARED_KEYS.SHELL_TAIL_VERSION, (Number(shared(SHARED_KEYS.SHELL_TAIL_VERSION)) || 0) + 1);
   cx?.notify?.();
   if (!cx || typeof cx.spawn !== "function") return;
@@ -642,6 +707,7 @@ export function scheduleLoadShellTail(view, cx, shell, { force = false } = {}) {
   cx.spawn(async (asyncCx) => {
     try {
       const res = await runHc(["read", shell.peekAddress], makeSleepOpts(asyncCx));
+      if (view?._closed) return;
       const raw = typeof res === "string"
         ? res
         : (res?.code === undefined || res.code === 0 ? String(res?.stdout ?? "") : "");
@@ -650,9 +716,9 @@ export function scheduleLoadShellTail(view, cx, shell, { force = false } = {}) {
         .map((l) => l.trimEnd())
         .filter((l) => l.trim().length > 0)
         .slice(-20);
-      const cur = store[shell.address];
+      const cur = Object.hasOwn(store, addr) ? store[addr] : null;
       if (cur?.seq === seq) {
-        store[shell.address] = {
+        setShellTailEntry(store, addr, {
           ...cur,
           loading: false,
           lines,
@@ -660,21 +726,24 @@ export function scheduleLoadShellTail(view, cx, shell, { force = false } = {}) {
           error: res && typeof res === "object" && res.code && res.code !== 0
             ? (res.stderr || `hc read exited ${res.code}`).trim()
             : "",
-        };
+        }, getLiveTerminalAddrs());
       }
     } catch (e) {
-      const cur = store[shell.address];
+      if (view?._closed) return;
+      const cur = Object.hasOwn(store, addr) ? store[addr] : null;
       if (cur?.seq === seq) {
-        store[shell.address] = {
+        setShellTailEntry(store, addr, {
           ...cur,
           loading: false,
           error: String(e?.message || e || "Failed to read terminal output"),
           fetchedAt: Date.now(),
-        };
+        }, getLiveTerminalAddrs());
       }
     } finally {
-      setShared(SHARED_KEYS.SHELL_TAIL_VERSION, (Number(shared(SHARED_KEYS.SHELL_TAIL_VERSION)) || 0) + 1);
-      asyncCx?.notify?.();
+      if (!view?._closed) {
+        setShared(SHARED_KEYS.SHELL_TAIL_VERSION, (Number(shared(SHARED_KEYS.SHELL_TAIL_VERSION)) || 0) + 1);
+        asyncCx?.notify?.();
+      }
     }
   });
 }

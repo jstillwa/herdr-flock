@@ -219,6 +219,36 @@ function addLiveProjectLead(liveLeadsByProject, proj, addr) {
   set.add(addr);
 }
 
+function indexChildrenByParent(allBeads) {
+  const parentsWithOpenChild = new Set();
+  for (let i = 0; i < allBeads.length; i += 1) {
+    const b = allBeads[i];
+    if (!b?.id || b.status === "closed") continue;
+    const pids = beadParentIds(b);
+    for (let j = 0; j < pids.length; j += 1) {
+      parentsWithOpenChild.add(pids[j]);
+    }
+  }
+  const allChildrenByParent = new Map();
+  for (let i = 0; i < allBeads.length; i += 1) {
+    const b = allBeads[i];
+    if (!b?.id) continue;
+    const pids = beadParentIds(b);
+    if (pids.length === 0) continue;
+    if (b.status === "closed" && !pids.some((pid) => parentsWithOpenChild.has(pid))) continue;
+    for (let j = 0; j < pids.length; j += 1) {
+      const pid = pids[j];
+      let arr = allChildrenByParent.get(pid);
+      if (!arr) {
+        arr = [];
+        allChildrenByParent.set(pid, arr);
+      }
+      arr.push(b);
+    }
+  }
+  return allChildrenByParent;
+}
+
 export function buildReviewOwnershipContext(state, allTerminals = [], opts = {}) {
   if (opts?._isReviewCtx) return opts;
   if (globalThis.__HERDR_PERF_COUNTERS__) {
@@ -278,21 +308,7 @@ export function buildReviewOwnershipContext(state, allTerminals = [], opts = {})
     }
   }
 
-  const allChildrenByParent = new Map();
-  for (let i = 0; i < allBeads.length; i += 1) {
-    const b = allBeads[i];
-    if (!b?.id) continue;
-    const pids = beadParentIds(b);
-    for (let j = 0; j < pids.length; j += 1) {
-      const pid = pids[j];
-      let arr = allChildrenByParent.get(pid);
-      if (!arr) {
-        arr = [];
-        allChildrenByParent.set(pid, arr);
-      }
-      arr.push(b);
-    }
-  }
+  const allChildrenByParent = indexChildrenByParent(allBeads);
 
   const liveFromTerms = new Set();
   const deadFromTerms = new Set();

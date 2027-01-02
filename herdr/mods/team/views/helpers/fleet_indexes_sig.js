@@ -23,6 +23,34 @@ function serializeLabels(labels) {
   return out;
 }
 
+export function compactSigText(msg) {
+  const str = String(msg ?? "");
+  if (!str) return "";
+  let hash = 0x811c9dc5;
+  if (str.length > 4096) {
+    for (let i = 0; i < 2048; i += 1) {
+      hash ^= str.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    for (let i = str.length - 2048; i < str.length; i += 1) {
+      hash ^= str.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    const lenStr = String(str.length);
+    for (let i = 0; i < lenStr.length; i += 1) {
+      hash ^= lenStr.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+  } else {
+    for (let i = 0; i < str.length; i += 1) {
+      hash ^= str.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+  }
+  const prefix = str.length > 64 ? str.slice(0, 64) : str;
+  return `${prefix}:${str.length}:${(hash >>> 0).toString(16)}`;
+}
+
 export function computeTerminalsSignature(liveAgents, allTerminals, focusedInfo, opts = null) {
   const terms = Array.isArray(allTerminals) ? allTerminals : [];
   const agentsList = Array.isArray(liveAgents) ? liveAgents : [];
@@ -64,7 +92,7 @@ export function computeTerminalsSignature(liveAgents, allTerminals, focusedInfo,
       (term.state || "") + "\x1e" +
       (term.machine || "") + "\x1e" +
       normalizeStatus(term.status) + "\x1e" +
-      (rep ? (rep.state || "") + ":" + (rep.kind || "") + ":" + (rep.msg || "") : "") + "\x1e" +
+      (rep ? (rep.state || "") + ":" + (rep.kind || "") + ":" + compactSigText(rep.msg) : "") + "\x1e" +
       (term.name || "") + "\x1e" +
       (term.cwd || "") + "\x1e" +
       (term.turn ?? "") + "\x1e" +

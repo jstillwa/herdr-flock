@@ -5,6 +5,7 @@ import { bumpDataVersion } from "../../client_optimistic.js";
 import { makeSleepFn, runHc } from "../../client_transport.js";
 import {
   getIdentityContext,
+  isCanonicalTerminal,
   normalizeTerminalAddress,
   routeForCanonicalTerminal,
 } from "./queue.js";
@@ -422,6 +423,37 @@ export function planWindowLabelSync({
   return { actions, settledUpdates };
 }
 
+function pruneExitedWindowLabelEntries(syncState, cards, termsList, idCtx) {
+  const liveAddrs = new Set();
+  for (const card of Array.isArray(cards) ? cards : []) {
+    const addr = cleanStr(card?.address);
+    const canon = cleanStr(card?.canonicalAddress);
+    if (addr) liveAddrs.add(addr);
+    if (canon) liveAddrs.add(canon);
+  }
+  for (const term of termsList) {
+    if (term?.state && term.state !== "live") continue;
+    const addr = cleanStr(term?.address);
+    if (!addr) continue;
+    liveAddrs.add(addr);
+    if (idCtx) {
+      const norm = normalizeTerminalAddress(addr, idCtx);
+      if (norm?.ok) {
+        if (norm.canonical) liveAddrs.add(norm.canonical);
+        if (norm.uiAddress) liveAddrs.add(norm.uiAddress);
+        if (norm.isLocal && norm.terminalId) liveAddrs.add(`local/${norm.terminalId}`);
+      }
+    }
+  }
+  const shouldKeep = (key) => liveAddrs.has(key) || (!idCtx && isCanonicalTerminal(key));
+  for (const key of Array.from(syncState.byTerminal.keys())) {
+    if (!shouldKeep(key)) syncState.byTerminal.delete(key);
+  }
+  for (const key of Array.from(syncState.lastConflictKeyByTerminal.keys())) {
+    if (!shouldKeep(key)) syncState.lastConflictKeyByTerminal.delete(key);
+  }
+}
+
 export function maybeSyncWindowLabels(
   view,
   cx,
@@ -459,6 +491,7 @@ export function maybeSyncWindowLabels(
   if (!(syncState.lastConflictKeyByTerminal instanceof Map)) {
     syncState.lastConflictKeyByTerminal = new Map();
   }
+  pruneExitedWindowLabelEntries(syncState, cards, termsList, idCtx);
   for (const upd of plan.settledUpdates) {
     syncState.byTerminal.set(upd.termKey, upd.record);
     if (!upd.record.pendingDir && upd.record.titleLabel === upd.record.herdrName) {

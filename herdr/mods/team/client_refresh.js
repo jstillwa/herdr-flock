@@ -73,7 +73,9 @@ function resetHubScopedCaches(client, currentHubUrl) {
   client._notesStale = false;
   client._notesLoadedRevision = null;
   client._notesFetchInFlight = null;
+  client._notesRetryAfterMs = 0;
   client._fullAgentProfiles = new Map();
+  if (client._fullAgentStates instanceof Map) client._fullAgentStates.clear();
   client.state.hubFeatures = null;
 }
 
@@ -482,13 +484,16 @@ export const teamClientRefreshMethods = {
     }
     this._sseDebouncedRevision = rev;
     if (this._sseDebounceTimer) return;
-    this._sseDebounceTimer = streamCx.timer.after(waitMs, (timerCx) => {
+    let timer = null;
+    timer = streamCx.timer.after(waitMs, (timerCx) => {
+      if (timer?.canceled || this._sseStopped) return;
       this._sseDebounceTimer = null;
       const pendingRev = this._sseDebouncedRevision;
       this._sseDebouncedRevision = null;
       if (pendingRev === null || pendingRev === undefined) return;
       this._triggerSseSnapshotRefresh(timerCx || streamCx, pendingRev, onChange);
     });
+    this._sseDebounceTimer = timer;
   },
 
   _scheduleSseReconnect(cx, onChange) {
@@ -499,16 +504,19 @@ export const teamClientRefreshMethods = {
     this.sseReconnectAttempt = (this.sseReconnectAttempt || 0) + 1;
     this._sseReconnectDueAt = Date.now() + delayMs;
     recordDiagEvent({ level: "warn", event: "sse_reconnect", target: this.sseHubUrl || "/events", attempt: this.sseReconnectAttempt, detail: `retry in ${delayMs}ms` });
-    this.sseReconnectTimer = cx.timer.after(delayMs, (timerCx) => {
+    let timer = null;
+    timer = cx.timer.after(delayMs, (timerCx) => {
+      if (timer?.canceled || this._sseStopped) return;
       this.sseReconnectTimer = null;
       this._sseReconnectDueAt = 0;
       this.startEventStream(timerCx, { onChange });
     });
+    this.sseReconnectTimer = timer;
   },
 
   ensureEventStream(cx, opts = {}) {
     if (checking() || this._sseStopped || this.sseUnsupported) return;
-    if (!this.hasFeature("events") || !this.hubToken || this.sseInFlight) return;
+    if (!this.hasFeature("events") || !this.hubToken || this.sseInFlight || (this._sseSignal && !this._sseSignal.aborted)) return;
     if (this.sseReconnectTimer) {
       const dueAt = Number(this._sseReconnectDueAt) || 0;
       if (dueAt <= 0 || Date.now() < dueAt + 5000) return;
@@ -520,7 +528,7 @@ export const teamClientRefreshMethods = {
 
   startEventStream(cx, opts = {}) {
     if (checking() || this._sseStopped || this.sseUnsupported) return null;
-    if (this.sseInFlight) return this.sseInFlight;
+    if (this.sseInFlight || (this._sseSignal && !this._sseSignal.aborted)) return this.sseInFlight;
     if (!opts?.force && (!this.hasFeature("events") || !this.hubToken)) return null;
 
     const currentHubUrl = this.hubUrl("");
@@ -535,14 +543,18 @@ export const teamClientRefreshMethods = {
     const signal = { aborted: false, closeSocket: null };
     this._sseSignal = signal;
 
+    const clearSignal = () => {
+      if (this._sseSignal !== signal) return;
+      this._sseSignal = null;
+      this.sseConnected = false;
+      this.sseInFlight = null;
+    };
     const runStream = async (streamCx) => {
       const sleepFn = typeof opts?.sleep === "function" ? opts.sleep : makeSleepFn(streamCx);
       let result = { reason: "error" };
       try {
         await this.loadConfig(false);
-        if (!this.hubToken || this._sseStopped) {
-          return { reason: "stopped" };
-        }
+        if (!this.hubToken || this._sseStopped) return { reason: "stopped" };
         result = await subscribeRevisionEvents({
           url: this.hubUrl("/events"),
           token: this.hubToken,
@@ -565,32 +577,24 @@ export const teamClientRefreshMethods = {
       } catch (err) {
         result = { reason: "error", error: err };
       } finally {
-        if (this._sseSignal === signal) {
-          this._sseSignal = null;
-          this.sseConnected = false;
-          this.sseInFlight = null;
-        }
+        clearSignal();
       }
-
-      if (result.reason === "not_found" || result.reason === "unsupported") {
-        this.sseUnsupported = true;
-      } else if (
-        result.reason !== "aborted" && result.reason !== "checking" && result.reason !== "stopped" && !this._sseStopped
-      ) {
+      if (signal.aborted || this.sseHubUrl !== currentHubUrl) return result;
+      if (result.reason === "not_found" || result.reason === "unsupported") this.sseUnsupported = true;
+      else if (result.reason !== "aborted" && result.reason !== "checking" && result.reason !== "stopped" && !this._sseStopped) {
         this._scheduleSseReconnect(streamCx, onChange);
       }
       return result;
     };
-
-    if (opts?.inline || !cx?.spawn) {
-      const p = runStream(cx);
+    try {
+      const p = opts?.inline || !cx?.spawn ? runStream(cx) : cx.spawn((asyncCx) => runStream(asyncCx));
       this.sseInFlight = p;
       return p;
+    } catch (err) {
+      signal.aborted = true;
+      clearSignal();
+      throw err;
     }
-
-    const p = cx.spawn((asyncCx) => runStream(asyncCx));
-    this.sseInFlight = p;
-    return p;
   },
 
   async refreshAll(force = false, opts = {}) {
@@ -695,6 +699,7 @@ export const teamClientRefreshMethods = {
       if (myEpoch !== this.refreshEpoch) return { changed: false, state: this.snapshot(), stale: true, epoch: myEpoch };
 
       const applied = await applyRefreshAllResults(this, results, { myEpoch, overallTimeoutMs, sleepFn });
+      results = null;
       if (applied.stale) return { changed: false, state: this.snapshot(), stale: true, epoch: myEpoch };
 
       const digestRes = updateDigestSafe(this, "snapshot");

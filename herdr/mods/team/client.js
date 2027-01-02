@@ -117,8 +117,8 @@ export class TeamClient {
     this._overviewSummaries = createOverviewSummariesStore();
     this._optimistic = { seq: 0, version: 0, buckets: new Map() };
     this._bgQueue = [];
-    this._bgActive = 0;
     this._bgWake = null;
+    this._bgRunGen = 0;
     this._bgStopped = false;
     this._hasBgLoop = false;
     this.state = {
@@ -215,15 +215,46 @@ export class TeamClient {
   stopBgLoop() {
     this._bgStopped = true;
     this._hasBgLoop = false;
+    this._bgRunGen = (this._bgRunGen || 0) + 1;
+    const queued = this._bgQueue.splice(0);
+    for (const entry of queued) {
+      try {
+        entry?.onCancel?.();
+      } catch {
+        // Cancellation callbacks must not abort loop teardown.
+      }
+    }
+    this._bgQueue.length = 0;
     this._wakeBgLoop();
   }
 
+  clearTransientCaches() {
+    this._fleetIndexesCache = null;
+    this._staticFleetCache = null;
+    if (this._fullAgentStates instanceof Map) this._fullAgentStates.clear();
+    if (this._fullAgentProfiles instanceof Map) this._fullAgentProfiles.clear();
+    this._notesLoadedFull = false;
+    this._notesStale = false;
+    this._notesLoadedRevision = null;
+    this._notesFetchInFlight = null;
+    this._notesRetryAfterMs = 0;
+    this._pendingMessageAcks?.clear?.();
+    this._shellTailByAddr = {};
+    this._windowLabelSync = null;
+    this._overviewSummaries = createOverviewSummariesStore();
+    this.lastDigest = "";
+  }
+
   async _runBgLoop(asyncCx) {
+    this._bgRunGen = (this._bgRunGen || 0) + 1;
+    const myGen = this._bgRunGen;
     this._bgStopped = false;
     this._hasBgLoop = true;
+    this._wakeBgLoop();
+    let genActive = 0;
     const inFlight = new Set();
     const startTask = (task) => {
-      this._bgActive += 1;
+      genActive += 1;
       let taskPromise;
       try {
         taskPromise = Promise.resolve(task(asyncCx));
@@ -235,29 +266,37 @@ export class TeamClient {
           // Tasks handle their own rollback and error notification.
         })
         .finally(() => {
-          this._bgActive -= 1;
+          genActive -= 1;
           inFlight.delete(tracked);
-          this._wakeBgLoop();
+          if (this._bgRunGen === myGen) this._wakeBgLoop();
         });
       inFlight.add(tracked);
     };
     try {
-      while (!this._bgStopped) {
-        while (!this._bgStopped && this._bgQueue.length > 0 && this._bgActive < BG_MAX_CONCURRENCY) {
+      while (!this._bgStopped && this._bgRunGen === myGen) {
+        while (
+          !this._bgStopped &&
+          this._bgRunGen === myGen &&
+          this._bgQueue.length > 0 &&
+          genActive < BG_MAX_CONCURRENCY
+        ) {
           const task = this._bgQueue.shift();
           if (typeof task === "function") {
             startTask(task);
           }
         }
-        if (this._bgStopped) break;
-        if (this._bgQueue.length === 0 || this._bgActive >= BG_MAX_CONCURRENCY) {
+        if (this._bgStopped || this._bgRunGen !== myGen) break;
+        if (this._bgQueue.length === 0 || genActive >= BG_MAX_CONCURRENCY) {
           await new Promise((resolve) => {
             this._bgWake = resolve;
           });
+          if (this._bgRunGen !== myGen) break;
         }
       }
     } finally {
-      this._hasBgLoop = false;
+      if (this._bgRunGen === myGen) {
+        this._hasBgLoop = false;
+      }
     }
   }
 
@@ -274,19 +313,24 @@ export class TeamClient {
     });
     const syncSeq = this._windowLabelSync?.seq || 0;
     const key = `${stateKey}\0${syncSeq}\0${termSig}`;
-    const cached = this._fleetIndexesCache;
+    let cached = this._fleetIndexesCache;
     if (!cached) {
       this._staticFleetCache = null;
     } else if (cached.key === key && sameFleetStateRefs(targetState, cached.refs)) {
       return cached.indexes;
+    } else {
+      this._fleetIndexesCache = null;
+      cached = null;
     }
-    const staticCached = this._staticFleetCache;
+    let staticCached = this._staticFleetCache;
     let refs = null;
     let staticIndexes = null;
     if (staticCached && staticCached.stateKey === stateKey && sameFleetStateRefs(targetState, staticCached.refs)) {
       staticIndexes = staticCached.staticIndexes;
       refs = staticCached.refs;
     } else {
+      this._staticFleetCache = null;
+      staticCached = null;
       refs = captureFleetStateRefs(targetState);
       staticIndexes = buildStaticFleetIndexes(targetState);
       this._staticFleetCache = { stateKey, refs, staticIndexes };
