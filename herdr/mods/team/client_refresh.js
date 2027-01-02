@@ -5,14 +5,20 @@ import { makeSleepFn, withTimeout } from "./client_transport.js";
 import { subscribeRevisionEvents } from "./sse_client.js";
 import { bumpDataVersion, reconcilePendingOverlays, spliceBeadIntoState } from "./client_optimistic.js";
 import {
-  applyBeadRefreshResult,
   computeClientDigest,
   ensureBeadCache,
   fetchTieredBeads,
   recordConfirmedBeadDelete,
   resetBeadCache,
 } from "./client_beads.js";
+import { isLocalRuntimeError } from "./client_errors.js";
+import {
+  applyRefreshAllResults,
+  sanitizeTerminalUsageItems,
+  teamClientUsageRefreshMethods,
+} from "./client_usage_refresh.js";
 import { recordDiagEvent, recordServiceTransition } from "./diag_log.js";
+import { hasHubFeature } from "./views/helpers/identity.js";
 
 const HUB_ENTITY_TYPES = [
   "question",
@@ -64,7 +70,25 @@ function cancelTimer(timer) {
   return null;
 }
 
+function updateDigestSafe(client, source = "snapshot") {
+  try {
+    const digest = client.computeDigest();
+    const changed = digest !== client.lastDigest;
+    client.lastDigest = digest;
+    if (changed) client._stateSyncSeq += 1;
+    return { changed, localError: false };
+  } catch (err) {
+    if (isLocalRuntimeError(err)) {
+      client._recordLocalError(err, source);
+      return { changed: false, localError: true };
+    }
+    throw err;
+  }
+}
+
 export const teamClientRefreshMethods = {
+  ...teamClientUsageRefreshMethods,
+
   computeDigest() {
     return computeClientDigest(this);
   },
@@ -89,103 +113,101 @@ export const teamClientRefreshMethods = {
 
   async applyHubSnapshot(data, { myEpoch, overallTimeoutMs, sleepFn } = {}) {
     const snap = data && typeof data === "object" ? data : {};
-    const apiVerRaw = snap.api_version;
-    const apiVer = apiVerRaw !== undefined && apiVerRaw !== null ? Number(apiVerRaw) : null;
-    this.state.hubApiVersion = Number.isFinite(apiVer) ? apiVer : null;
-    this.state.hubVersion = String(snap.hub_version || "").trim();
-    this.state.hubGitSha = String(snap.hub_git_sha || "").trim();
-    this.state.hubFeatures = Array.isArray(snap.features) ? snap.features : [];
-    if (this.hasFeature("updates")) {
-      this.state.updates = snap.updates && typeof snap.updates === "object" && !Array.isArray(snap.updates) ? snap.updates : null;
-    }
+    const apiVer = snap.api_version !== undefined && snap.api_version !== null ? Number(snap.api_version) : null;
+    const nextApiVersion = Number.isFinite(apiVer) ? apiVer : null;
+    const nextVersion = String(snap.hub_version || "").trim();
+    const nextGitSha = String(snap.hub_git_sha || "").trim();
+    const nextFeatures = Array.isArray(snap.features) ? snap.features : [];
+    const nextMeta = { hubApiVersion: nextApiVersion, hubFeatures: nextFeatures };
+    const hasNext = (name) => hasHubFeature(nextMeta, name);
     const revRaw = snap.revision;
-    if (revRaw !== undefined && revRaw !== null && Number.isFinite(Number(revRaw))) {
-      this.hubRevision = Number(revRaw);
-    }
-    if (this.hasFeature("events")) {
-      this.sseUnsupported = false;
-    }
-    const hasRules = this.hasFeature("context_rules");
-    const hasWebhooks = this.hasFeature("webhooks");
-    const hasChains = this.hasFeature("chains");
-    const hasActivity = this.hasFeature("activity");
-    const hasAssignments = this.hasFeature("assignments");
-    const hasLeases = this.hasFeature("leases");
-    const hasMergeQueue = this.hasFeature("merge_queue");
-    const hasCopilot = this.hasFeature("shepherd_copilot");
-    const hasRunbooks = this.hasFeature("runbooks");
-    const hasRunEvents = this.hasFeature("run_events");
-
-    this.state.runs = Array.isArray(snap.runs) ? snap.runs : [];
-    this.state.leases = hasLeases && Array.isArray(snap.leases) ? snap.leases : [];
-    this.state.assignments = hasAssignments && Array.isArray(snap.assignments) ? snap.assignments : [];
-    this.state.attentionItems = Array.isArray(snap.attention_items) ? snap.attention_items : [];
-    this.state.messages = Array.isArray(snap.messages) ? snap.messages : [];
-    this.state.questions = Array.isArray(snap.questions) ? snap.questions : [];
-    this.state.automations = Array.isArray(snap.automations) ? snap.automations : [];
-    this.state.automationRuns = Array.isArray(snap.automation_runs) ? snap.automation_runs : [];
-    this.state.contextRules = hasRules && Array.isArray(snap.context_rules) ? snap.context_rules : [];
-    this.state.webhooks = hasWebhooks && Array.isArray(snap.webhooks) ? snap.webhooks : [];
-    this.state.webhookEvents = hasWebhooks && Array.isArray(snap.webhook_events) ? snap.webhook_events : [];
-    this.state.chains = hasChains && Array.isArray(snap.chains) ? snap.chains : [];
-    this.state.chainRuns = hasChains && Array.isArray(snap.chain_runs) ? snap.chain_runs : [];
-    this.state.copilotProposals = hasCopilot && Array.isArray(snap.copilot_proposals) ? snap.copilot_proposals : [];
-    this.state.notes = Array.isArray(snap.notes) ? snap.notes : [];
-    this.state.teams = Array.isArray(snap.teams) ? snap.teams : [];
-    this.state.runbooks = hasRunbooks && Array.isArray(snap.runbooks) ? snap.runbooks : [];
-    this.state.runbookRuns = hasRunbooks && Array.isArray(snap.runbook_runs) ? snap.runbook_runs : [];
-    this.state.handoffs = Array.isArray(snap.handoffs) ? snap.handoffs : [];
-    this.state.mergeQueue = hasMergeQueue && Array.isArray(snap.merge_queue) ? snap.merge_queue : [];
-    this.state.runEvents = hasRunEvents && Array.isArray(snap.run_events) ? snap.run_events : [];
+    const hasNextRev = revRaw !== undefined && revRaw !== null && Number.isFinite(Number(revRaw));
+    const nextRev = hasNextRev ? Number(revRaw) : null;
     const hubAgents = Array.isArray(snap.agents) ? snap.agents : [];
+    let nextAgentProfiles;
     if (hubAgents.length > 0) {
-      this.state.agentProfiles = hubAgents;
+      nextAgentProfiles = hubAgents;
     } else if (!this.state.hasSynced) {
-      const res = await this._resolveAgentsFallback(true, myEpoch, overallTimeoutMs, sleepFn);
+      const effectiveEpoch = myEpoch === undefined ? this.refreshEpoch : myEpoch;
+      const res = await this._resolveAgentsFallback(true, effectiveEpoch, overallTimeoutMs, sleepFn);
       if (res.stale) return { stale: true };
+      nextAgentProfiles = this.state.agentProfiles;
     } else {
-      this.state.agentProfiles = [];
+      nextAgentProfiles = [];
     }
     const rawStates = Array.isArray(snap.agent_state) ? snap.agent_state : [];
-    if (!this._fullAgentStates) this._fullAgentStates = new Map();
-    this.state.agentStates = rawStates.map((s) => {
+    const fullStates = this._fullAgentStates || new Map();
+    const nextAgentStates = rawStates.map((s) => {
       if (s && s.summarized && typeof s.memory_md !== "string") {
-        const cached = this._fullAgentStates.get(`${s.scope || "global"}::${s.agent}`);
-        if (cached && (cached.updated_at || "") === (s.updated_at || "")) {
-          return cached;
-        }
+        const cached = fullStates.get(`${s.scope || "global"}::${s.agent}`);
+        if (cached && (cached.updated_at || "") === (s.updated_at || "")) return cached;
       }
       return s;
     });
-    this.state.hubSettings = snap.settings ?? null;
-    this.state.hubIdentityVersion = snap.identity_version ?? null;
-    this.state.hubCapabilities = Array.isArray(snap.capabilities) ? snap.capabilities : [];
-    this.state.terminalActivity = hasActivity && snap.activity && typeof snap.activity === "object" && !Array.isArray(snap.activity) ? snap.activity : {};
-    this.state.terminalUsage = {};
-    if (snap.terminal_usage && typeof snap.terminal_usage === "object" && !Array.isArray(snap.terminal_usage)) {
-      for (const [k, v] of Object.entries(snap.terminal_usage)) {
-        if (k !== "__proto__" && k !== "constructor" && k !== "prototype" && v && typeof v === "object" && !Array.isArray(v)) this.state.terminalUsage[k] = v;
-      }
-    }
+    const nextCapabilities = Array.isArray(snap.capabilities) ? snap.capabilities : [];
+    const nextActivity = hasNext("activity") && snap.activity && typeof snap.activity === "object" && !Array.isArray(snap.activity) ? snap.activity : {};
+    const preserveUsage = hasNext("usage") && this.usageEtag !== null;
+    const nextUsage = preserveUsage ? this.state.terminalUsage : sanitizeTerminalUsageItems(snap.terminal_usage);
+    const hasUpdates = hasNext("updates");
+    const nextUpdates = hasUpdates && snap.updates && typeof snap.updates === "object" && !Array.isArray(snap.updates) ? snap.updates : null;
+    const arr = (v) => (Array.isArray(v) ? v : []);
+    const s = this.state;
+    s.hubApiVersion = nextApiVersion;
+    s.hubVersion = nextVersion;
+    s.hubGitSha = nextGitSha;
+    s.hubFeatures = nextFeatures;
+    if (hasUpdates) s.updates = nextUpdates;
+    if (hasNextRev) this.hubRevision = nextRev;
+    if (hasNext("events")) this.sseUnsupported = false;
+    s.runs = arr(snap.runs);
+    s.leases = hasNext("leases") ? arr(snap.leases) : [];
+    s.assignments = hasNext("assignments") ? arr(snap.assignments) : [];
+    s.attentionItems = arr(snap.attention_items);
+    s.messages = arr(snap.messages);
+    s.questions = arr(snap.questions);
+    s.automations = arr(snap.automations);
+    s.automationRuns = arr(snap.automation_runs);
+    s.contextRules = hasNext("context_rules") ? arr(snap.context_rules) : [];
+    s.webhooks = hasNext("webhooks") ? arr(snap.webhooks) : [];
+    s.webhookEvents = hasNext("webhooks") ? arr(snap.webhook_events) : [];
+    s.chains = hasNext("chains") ? arr(snap.chains) : [];
+    s.chainRuns = hasNext("chains") ? arr(snap.chain_runs) : [];
+    s.copilotProposals = hasNext("shepherd_copilot") ? arr(snap.copilot_proposals) : [];
+    s.notes = arr(snap.notes);
+    s.teams = arr(snap.teams);
+    s.runbooks = hasNext("runbooks") ? arr(snap.runbooks) : [];
+    s.runbookRuns = hasNext("runbooks") ? arr(snap.runbook_runs) : [];
+    s.handoffs = arr(snap.handoffs);
+    s.mergeQueue = hasNext("merge_queue") ? arr(snap.merge_queue) : [];
+    s.runEvents = hasNext("run_events") ? arr(snap.run_events) : [];
+    s.agentProfiles = nextAgentProfiles;
+    this._fullAgentStates = fullStates;
+    s.agentStates = nextAgentStates;
+    s.hubSettings = snap.settings ?? null;
+    s.hubIdentityVersion = snap.identity_version ?? null;
+    s.hubCapabilities = nextCapabilities;
+    s.terminalActivity = nextActivity;
+    s.terminalUsage = nextUsage;
     this._stateSyncSeq += 1;
     reconcilePendingOverlays(this, HUB_ENTITY_TYPES);
     return { stale: false };
   },
 
-  _recordHubSuccess() {
+  _recordHubSuccess({ clearLocalError = true } = {}) {
     this._hubFailStreak = 0;
     this._hasSyncedHub = true;
     this.lastTransientHubError = "";
+    if (clearLocalError) this._clearLocalError("snapshot");
     recordServiceTransition("team-hub", this.state.hubOnline, true);
     this.state.hubOnline = true;
   },
 
-  _recordHubFailure(errMsg, { immediate = false } = {}) {
+  _recordHubFailure(errMsg, { immediate = false, clearEtag = false } = {}) {
+    if (clearEtag) this.hubEtag = null;
     this._hubFailStreak = (this._hubFailStreak || 0) + 1;
     const shouldGoOffline = immediate || !this._hasSyncedHub || this._hubFailStreak >= 2;
     if (shouldGoOffline) {
       recordServiceTransition("team-hub", this.state.hubOnline, false, errMsg);
-      this.hubEtag = null;
       this.state.hubOnline = false;
       this.lastTransientHubError = "";
       return true;
@@ -233,9 +255,97 @@ export const teamClientRefreshMethods = {
     this.state.offlineReason = parts.join("; ");
   },
 
+  async _runSnapshotFetchPass({ pass, opts, myEpoch, overallTimeoutMs, sleepFn, reqOpts }) {
+    if (this.inFlight) {
+      await this.inFlight.catch(() => null);
+      if (myEpoch !== this.snapshotEpoch) return { done: true, stale: true, changed: false };
+    }
+    const expectedRev = pass === 0
+      ? (opts?.expectedRevision ?? this._pendingSseRevision ?? null)
+      : (this._pendingSseRevision ?? null);
+    this._pendingSseRevision = null;
+    if (
+      pass === 0 &&
+      opts?.force !== true &&
+      expectedRev !== null &&
+      expectedRev !== undefined &&
+      this.hubRevision !== null &&
+      Number(expectedRev) === this.hubRevision
+    ) {
+      return { done: true, skipped: true, changed: false };
+    }
+    const prevHubOnline = this.state.hubOnline;
+    let wasNotModified = false;
+    let hubErrorMsg = "";
+    try {
+      await withTimeout(this.loadConfig(false), overallTimeoutMs, "loadConfig", sleepFn);
+      if (myEpoch !== this.snapshotEpoch) return { done: true, stale: true, changed: false };
+      const currentHubUrl = this.hubUrl("");
+      if (this.hubEtagHubUrl !== currentHubUrl) {
+        this.hubEtag = null;
+        this.hubEtagHubUrl = currentHubUrl;
+      }
+      const snap = await this.fetchSnapshot(reqOpts);
+      if (myEpoch !== this.snapshotEpoch || this.hubUrl("") !== currentHubUrl) {
+        return { done: true, stale: true, changed: false };
+      }
+      if (snap?.notModified) {
+        wasNotModified = true;
+        if (snap.etag) this.hubEtag = snap.etag;
+        if (expectedRev !== null && expectedRev !== undefined && Number.isFinite(Number(expectedRev))) {
+          this.hubRevision = Number(expectedRev);
+        }
+      } else {
+        const applied = await this.applyHubSnapshot(snap?.data, {
+          myEpoch: this.refreshEpoch,
+          overallTimeoutMs,
+          sleepFn,
+        });
+        if (applied.stale || myEpoch !== this.snapshotEpoch || this.hubUrl("") !== currentHubUrl) {
+          return { done: true, stale: true, changed: false };
+        }
+        this.hubEtag = snap?.etag || null;
+      }
+      this._recordHubSuccess();
+    } catch (err) {
+      if (isLocalRuntimeError(err)) {
+        this._recordLocalError(err, "snapshot");
+        return { done: true, changed: false };
+      }
+      const is404 = err?.status === 404;
+      hubErrorMsg = is404
+        ? "GET /snapshot returned 404 (hub out of date -- upgrade team-hub)"
+        : (err?.message || "snapshot fetch failed");
+      this._recordHubFailure(hubErrorMsg, { immediate: is404, clearEtag: is404 });
+    }
+
+    const skipDigest = wasNotModified && prevHubOnline === this.state.hubOnline && this.state.hasSynced;
+    this.state.hasSynced = true;
+    this._syncConnectivityReason(this.state.hubOnline ? "" : hubErrorMsg, null);
+    let changed = false;
+    if (!skipDigest) {
+      reconcilePendingOverlays(this, HUB_ENTITY_TYPES);
+      const digestRes = updateDigestSafe(this, "snapshot");
+      if (digestRes.localError) return { done: true, changed: false };
+      changed = digestRes.changed;
+    }
+
+    const nextPending = this._pendingSseRevision;
+    const done = Boolean(
+      hubErrorMsg ||
+      nextPending === null ||
+      nextPending === undefined ||
+      (this.hubRevision !== null && this.hubRevision !== undefined && Number(nextPending) <= Number(this.hubRevision)),
+    );
+    return { done, changed };
+  },
+
   async refreshHubSnapshot(opts = {}) {
     if (checking()) return { changed: false, state: this.snapshot() };
     const now = Date.now();
+    if (opts?.force !== true && now < (this._localErrorBackoffUntilMs || 0)) {
+      return { changed: false, state: this.snapshot(), skipped: true };
+    }
     if (this.snapshotInFlight) {
       const ageMs = now - (this.snapshotInFlightStartedAt || 0);
       const activeTimeoutMs = Number(this.snapshotInFlightTimeoutMs) > 0
@@ -267,98 +377,12 @@ export const teamClientRefreshMethods = {
 
     const runPromise = (async () => {
       let anyChanged = false;
-      const maxLoops = 4;
-      for (let pass = 0; pass < maxLoops; pass += 1) {
-        if (this.inFlight) {
-          await this.inFlight.catch(() => null);
-          if (myEpoch !== this.snapshotEpoch) {
-            return { changed: anyChanged, state: this.snapshot(), stale: true };
-          }
-        }
-
-        const expectedRev = pass === 0
-          ? (opts?.expectedRevision ?? this._pendingSseRevision ?? null)
-          : (this._pendingSseRevision ?? null);
-        this._pendingSseRevision = null;
-        if (
-          pass === 0 &&
-          opts?.force !== true &&
-          expectedRev !== null &&
-          expectedRev !== undefined &&
-          this.hubRevision !== null &&
-          Number(expectedRev) === this.hubRevision
-        ) {
-          return { changed: false, state: this.snapshot(), skipped: true };
-        }
-
-        await withTimeout(this.loadConfig(false), overallTimeoutMs, "loadConfig", sleepFn);
-        if (myEpoch !== this.snapshotEpoch) {
-          return { changed: anyChanged, state: this.snapshot(), stale: true };
-        }
-
-        const currentHubUrl = this.hubUrl("");
-        if (this.hubEtagHubUrl !== currentHubUrl || !this.state.hubOnline) {
-          this.hubEtag = null;
-          this.hubEtagHubUrl = currentHubUrl;
-        }
-
-        const prevHubOnline = this.state.hubOnline;
-        let wasNotModified = false;
-        let hubErrorMsg = "";
-        try {
-          const snap = await this.fetchSnapshot(reqOpts);
-          if (myEpoch !== this.snapshotEpoch) {
-            return { changed: anyChanged, state: this.snapshot(), stale: true };
-          }
-          if (snap?.notModified) {
-            wasNotModified = true;
-            if (snap.etag) this.hubEtag = snap.etag;
-            if (expectedRev !== null && expectedRev !== undefined && Number.isFinite(Number(expectedRev))) {
-              this.hubRevision = Number(expectedRev);
-            }
-          } else {
-            const applied = await this.applyHubSnapshot(snap?.data, {
-              myEpoch: this.refreshEpoch,
-              overallTimeoutMs,
-              sleepFn,
-            });
-            if (applied.stale || myEpoch !== this.snapshotEpoch) {
-              return { changed: anyChanged, state: this.snapshot(), stale: true };
-            }
-            this.hubEtag = snap?.etag || null;
-          }
-          this._recordHubSuccess();
-        } catch (err) {
-          const is404 = err?.status === 404;
-          hubErrorMsg = is404
-            ? "GET /snapshot returned 404 (hub out of date -- upgrade team-hub)"
-            : (err?.message || "snapshot fetch failed");
-          this._recordHubFailure(hubErrorMsg, { immediate: is404 });
-        }
-
-        const skipDigest = wasNotModified && prevHubOnline === this.state.hubOnline && this.state.hasSynced;
-        this.state.hasSynced = true;
-        this._syncConnectivityReason(this.state.hubOnline ? "" : hubErrorMsg, null);
-        if (!skipDigest) {
-          reconcilePendingOverlays(this, HUB_ENTITY_TYPES);
-          const digest = this.computeDigest();
-          const changed = digest !== this.lastDigest;
-          this.lastDigest = digest;
-          if (changed) {
-            this._stateSyncSeq += 1;
-            anyChanged = true;
-          }
-        }
-
-        const nextPending = this._pendingSseRevision;
-        if (
-          hubErrorMsg ||
-          nextPending === null ||
-          nextPending === undefined ||
-          (this.hubRevision !== null && this.hubRevision !== undefined && Number(nextPending) <= Number(this.hubRevision))
-        ) {
-          break;
-        }
+      for (let pass = 0; pass < 4; pass += 1) {
+        const res = await this._runSnapshotFetchPass({ pass, opts, myEpoch, overallTimeoutMs, sleepFn, reqOpts });
+        if (res.changed) anyChanged = true;
+        if (res.stale) return { changed: anyChanged, state: this.snapshot(), stale: true };
+        if (res.skipped) return { changed: false, state: this.snapshot(), skipped: true };
+        if (res.done) break;
       }
       return { changed: anyChanged, state: this.snapshot() };
     })();
@@ -542,72 +566,25 @@ export const teamClientRefreshMethods = {
     return p;
   },
 
-  async _applyRefreshAllResults(results, { myEpoch, overallTimeoutMs, sleepFn }) {
-    const [beadsRes, readyRes, memoriesRes, bdContextRes, snapshotRes] = results;
-    const bdErrors = [];
-    applyBeadRefreshResult(this, beadsRes, readyRes, bdErrors);
-
-    if (memoriesRes.status === "fulfilled") {
-      this.state.memories = Array.isArray(memoriesRes.value?.items) ? memoriesRes.value.items : [];
-    } else {
-      bdErrors.push(memoriesRes.reason?.message || "memories fetch failed");
-    }
-
-    if (bdContextRes.status === "fulfilled") {
-      this.state.bdContext = bdContextRes.value || null;
-    } else {
-      if (!this._hasSyncedBd) this.state.bdContext = null;
-      bdErrors.push(bdContextRes.reason?.message || "bd context fetch failed");
-    }
-
-    const hubErrors = [];
-    let hub404 = false;
-    if (snapshotRes.status === "fulfilled") {
-      const snap = snapshotRes.value;
-      if (snap?.notModified) {
-        if (snap.etag) this.hubEtag = snap.etag;
-      } else {
-        const applied = await this.applyHubSnapshot(snap?.data, { myEpoch, overallTimeoutMs, sleepFn });
-        if (applied.stale) return { stale: true };
-        this.hubEtag = snap?.etag || null;
-      }
-    } else if (snapshotRes.reason?.status === 404) {
-      hub404 = true;
-      hubErrors.push("GET /snapshot returned 404 (hub out of date -- upgrade team-hub)");
-    } else {
-      hubErrors.push(snapshotRes.reason?.message || "snapshot fetch failed");
-    }
-
-    if (bdErrors.length === 0) this._recordBdSuccess();
-    else this._recordBdFailure(bdErrors[0]);
-
-    if (hubErrors.length === 0) this._recordHubSuccess();
-    else this._recordHubFailure(hubErrors[0], { immediate: hub404 });
-
-    this.state.hasSynced = true;
-    this._syncConnectivityReason(
-      this.state.hubOnline ? "" : hubErrors[0],
-      this.state.bdOnline ? "" : bdErrors[0],
-    );
-    reconcilePendingOverlays(this);
-    return { stale: false };
-  },
-
   async refreshAll(force = false, opts = {}) {
     const now = Date.now();
+    const isForce = Boolean(force || opts?.force === true);
+    if (!isForce && now < (this._localErrorBackoffUntilMs || 0)) {
+      return { changed: false, state: this.snapshot(), skipped: true, epoch: this.refreshEpoch };
+    }
     if (this.inFlight) {
       const ageMs = now - (this.inFlightStartedAt || 0);
       const activeTimeoutMs = Number(this.inFlightTimeoutMs) > 0
         ? Number(this.inFlightTimeoutMs)
         : REFRESH_OVERALL_TIMEOUT_MS;
-      const shouldEvict = ageMs >= activeTimeoutMs || (force && ageMs >= REFRESH_FORCE_EVICT_MS);
+      const shouldEvict = ageMs >= activeTimeoutMs || (isForce && ageMs >= REFRESH_FORCE_EVICT_MS);
       if (!shouldEvict) return this.inFlight;
       this.refreshEpoch = (this.refreshEpoch || 0) + 1;
       this.inFlight = null;
       this.inFlightTimeoutMs = 0;
     }
     const wantsClosed = Boolean(opts?.includeClosed || this._beadCache?.wantClosed);
-    if (!force && !wantsClosed && this.state.hasSynced && now - this.lastFetchAt < 1000) {
+    if (!isForce && !wantsClosed && this.state.hasSynced && now - this.lastFetchAt < 1000) {
       return { changed: false, state: this.snapshot(), epoch: this.refreshEpoch };
     }
     const myEpoch = ++this.refreshEpoch;
@@ -634,7 +611,7 @@ export const teamClientRefreshMethods = {
         if (myEpoch !== this.refreshEpoch) return { changed: false, state: this.snapshot(), stale: true, epoch: myEpoch };
 
         const currentHubUrl = this.hubUrl("");
-        if (this.hubEtagHubUrl !== currentHubUrl || !this.state.hubOnline) {
+        if (this.hubEtagHubUrl !== currentHubUrl) {
           this.hubEtag = null;
           this.hubEtagHubUrl = currentHubUrl;
         }
@@ -661,7 +638,7 @@ export const teamClientRefreshMethods = {
         const tasks = [
           taskWithTimeout(
             fetchTieredBeads(this, {
-              force: Boolean(force),
+              force: isForce,
               includeClosed: Boolean(opts?.includeClosed),
               options: beadReqOpts,
             }),
@@ -669,7 +646,7 @@ export const teamClientRefreshMethods = {
           ),
           taskWithTimeout(this.fetchAllReadyBeads(beadReqOpts), "fetchAllReadyBeads"),
           taskWithTimeout(this.bdRequest("GET", "/v0/beads/memories", { opts: reqOpts }), "fetchMemories"),
-          taskWithTimeout(this.fetchBdContext(Boolean(force), reqOpts), "fetchBdContext"),
+          taskWithTimeout(this.fetchBdContext(isForce, reqOpts), "fetchBdContext"),
           taskWithTimeout(this.fetchSnapshot(reqOpts), "fetchSnapshot"),
           taskWithTimeout(
             this.discoverIdentity(refreshIdentity, {
@@ -683,6 +660,10 @@ export const teamClientRefreshMethods = {
         results = await Promise.allSettled(tasks);
       } catch (err) {
         if (myEpoch !== this.refreshEpoch) return { changed: false, state: this.snapshot(), stale: true, epoch: myEpoch };
+        if (isLocalRuntimeError(err)) {
+          this._recordLocalError(err, "snapshot");
+          return { changed: false, state: this.snapshot(), error: this.state.localError, epoch: myEpoch };
+        }
         const reason = String(err?.message || err || "refresh timed out");
         recordDiagEvent({ level: "error", event: "refresh_timeout", timeout_ms: overallTimeoutMs, detail: reason });
         const hubOffline = this._recordHubFailure(reason);
@@ -695,22 +676,22 @@ export const teamClientRefreshMethods = {
         } else {
           this._syncConnectivityReason(hubOffline ? reason : null, bdOffline ? reason : null);
         }
-        const digest = this.computeDigest();
-        const changed = digest !== this.lastDigest;
-        this.lastDigest = digest;
-        if (changed) this._stateSyncSeq += 1;
-        return { changed, state: this.snapshot(), error: reason, epoch: myEpoch };
+        const digestRes = updateDigestSafe(this, "snapshot");
+        if (digestRes.localError) {
+          return { changed: false, state: this.snapshot(), error: this.state.localError, epoch: myEpoch };
+        }
+        return { changed: digestRes.changed, state: this.snapshot(), error: reason, epoch: myEpoch };
       }
       if (myEpoch !== this.refreshEpoch) return { changed: false, state: this.snapshot(), stale: true, epoch: myEpoch };
 
-      const applied = await this._applyRefreshAllResults(results, { myEpoch, overallTimeoutMs, sleepFn });
+      const applied = await applyRefreshAllResults(this, results, { myEpoch, overallTimeoutMs, sleepFn });
       if (applied.stale) return { changed: false, state: this.snapshot(), stale: true, epoch: myEpoch };
 
-      const digest = this.computeDigest();
-      const changed = digest !== this.lastDigest;
-      this.lastDigest = digest;
-      if (changed) this._stateSyncSeq += 1;
-      return { changed, state: this.snapshot(), epoch: myEpoch };
+      const digestRes = updateDigestSafe(this, "snapshot");
+      if (digestRes.localError) {
+        return { changed: false, state: this.snapshot(), error: this.state.localError, epoch: myEpoch };
+      }
+      return { changed: digestRes.changed, state: this.snapshot(), epoch: myEpoch };
     })();
 
     this.inFlight = runPromise;

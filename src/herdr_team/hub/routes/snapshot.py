@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -62,6 +64,49 @@ def _execute_reconcile(
         )
 
 
+def _collect_terminal_usage(
+    ctx: HubContext,
+    runs: list[dict[str, Any]],
+) -> tuple[int, dict[str, dict[str, Any]]]:
+    usage_version, terminal_usage = ctx.usage_probe.snapshot_with_version()
+    for run in runs:
+        usage = format_run_usage(run)
+        is_active = str(run.get("status") or "") in ("starting", "running")
+        addr = (
+            canonical_run_terminal(
+                run,
+                hub_machine=ctx.hub_machine,
+                identity_ctx=ctx.identity_context,
+            )
+            if is_active
+            else ""
+        )
+        if usage is not None:
+            run["usage"] = usage
+            if addr:
+                terminal_usage[addr] = usage
+        elif addr:
+            terminal_usage.pop(addr, None)
+    return usage_version, terminal_usage
+
+
+def _list_active_run_usage_rows(ctx: HubContext) -> list[dict[str, Any]]:
+    """Read only the columns needed for /usage from active runs."""
+    with ctx.store.db.lock:
+        rows = ctx.store.db.conn.execute(
+            """
+            SELECT status, machine, terminal,
+                   session_new_tokens, session_total_tokens,
+                   session_context_tokens, session_context_window,
+                   session_compactions
+            FROM runs
+            WHERE status IN ('starting', 'running')
+            ORDER BY started_at ASC
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def _snapshot_etag(ctx: HubContext, request: Request) -> str:
     ctx.ensure_build_stamp_revision(str(getattr(request.app, "version", "") or ""))
     return format_weak_etag(ctx.store.revision)
@@ -117,7 +162,10 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
             activity_items = {k: dict(v) for k, v in ctx.activity_cache.items()}
             activity_version = int(ctx.activity_meta.get("version") or 0)
             terminals_list = ctx.cached_terminals_locked()
+        usage_write_seq = ctx.store.db.usage_write_seq
         snap = ctx.store.snapshot_state()
+        queued_msgs = ctx.store.list_queued_messages(limit=500)
+        updates_data = ctx.updates_payload()
     rev = snap["revision"]
     etag = format_weak_etag(rev)
     teams = ctx.merged_teams_list(db_teams=snap["teams"], file_teams=file_teams)
@@ -128,25 +176,7 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
         terminals=terminals_list,
         entries=entries,
     )
-    usage_version, terminal_usage = ctx.usage_probe.snapshot_with_version()
-    for run in runs:
-        usage = format_run_usage(run)
-        is_active = str(run.get("status") or "") in ("starting", "running")
-        addr = (
-            canonical_run_terminal(
-                run,
-                hub_machine=ctx.hub_machine,
-                identity_ctx=ctx.identity_context,
-            )
-            if is_active
-            else ""
-        )
-        if usage is not None:
-            run["usage"] = usage
-            if addr:
-                terminal_usage[addr] = usage
-        elif addr:
-            terminal_usage.pop(addr, None)
+    usage_version, terminal_usage = _collect_terminal_usage(ctx, runs)
     assignments = build_assignment_rows(
         beads=beads,
         ready_ids=ready_ids,
@@ -155,7 +185,6 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
         leases=snap["leases"],
         identity_ctx=ctx.identity_context,
     )
-    queued_msgs = ctx.store.list_queued_messages(limit=500)
     attention_items = build_stalled_queued_attention_items(
         runs=runs,
         queued_messages=queued_msgs,
@@ -198,13 +227,13 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
         "settings": ctx.settings_payload(snapshot=snap),
         "activity": activity_items,
         "terminal_usage": terminal_usage,
-        "updates": ctx.updates_payload(),
+        "updates": updates_data,
     }
     return ctx.json_snapshot_response(
         request,
         payload,
         headers={"ETag": etag, "Cache-Control": "no-cache"},
-        cache_key=(rev, activity_version, usage_version),
+        cache_key=(rev, activity_version, usage_version, usage_write_seq),
     )
 
 
@@ -250,6 +279,30 @@ def build_router(ctx: HubContext) -> APIRouter:
                 "hub_machine": ctx.hub_machine,
                 "hub_display_name": ctx.hub_display_name,
                 "updated_at": updated_at,
+            },
+            headers={"ETag": etag, "Cache-Control": "no-cache"},
+        )
+
+    @router.get("/usage")
+    def get_usage_endpoint(request: Request) -> Response:
+        active_runs = _list_active_run_usage_rows(ctx)
+        version, items = _collect_terminal_usage(ctx, active_runs)
+        items_hash = hashlib.blake2b(
+            json.dumps(items, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+            digest_size=8,
+        ).hexdigest()
+        etag = f'"usage-{version}-{items_hash}"'
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(
+                status_code=304,
+                headers={"ETag": etag, "Cache-Control": "no-cache"},
+            )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "version": version,
+                "items": items,
+                "hub_machine": ctx.hub_machine,
             },
             headers={"ETag": etag, "Cache-Control": "no-cache"},
         )

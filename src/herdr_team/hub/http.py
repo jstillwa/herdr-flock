@@ -246,6 +246,21 @@ def save_file_then_upsert(
     return saved
 
 
+def _can_replace_cache_key(existing_key: Any, new_key: Any) -> bool:
+    if existing_key is None or existing_key == new_key:
+        return True
+    if (
+        isinstance(existing_key, tuple)
+        and isinstance(new_key, tuple)
+        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (*existing_key, *new_key))
+    ):
+        try:
+            return bool(new_key >= existing_key)
+        except TypeError:
+            return True
+    return True
+
+
 def json_response_maybe_gzip(
     request: Request,
     content: Any,
@@ -260,30 +275,44 @@ def json_response_maybe_gzip(
     """Serialize JSON and gzip it when negotiated via Accept-Encoding and >= min_size."""
     if gz_cache is not None and gz_cache_lock is None:
         raise ValueError("gz_cache_lock is required when gz_cache is provided")
-    body = json.dumps(
-        content,
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    use_cache = gz_cache is not None and cache_key is not None
+    body: bytes | None = None
+    gz_body: bytes | None = None
+    if use_cache:
+        assert gz_cache_lock is not None
+        with gz_cache_lock:
+            if gz_cache.get("key") == cache_key and isinstance(gz_cache.get("raw"), bytes):
+                body = gz_cache["raw"]
+                cached_gz = gz_cache.get("gz")
+                if isinstance(cached_gz, bytes):
+                    gz_body = cached_gz
+    raw_hit = body is not None
+    if body is None:
+        body = json.dumps(
+            content,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
     resp_headers = merge_vary_header(headers, "Accept-Encoding")
     accept_vals = request.headers.getlist("accept-encoding")
     if len(body) >= min_size and _accepts_gzip(accept_vals):
-        gz_body: bytes | None = None
-        use_cache = gz_cache is not None and cache_key is not None
-        if use_cache:
-            assert gz_cache_lock is not None
-            with gz_cache_lock:
-                if gz_cache.get("key") == cache_key and gz_cache.get("raw") == body:
-                    gz_body = gz_cache.get("gz")
         if gz_body is None:
             gz_body = gzip.compress(body, compresslevel=compresslevel, mtime=0)
             if use_cache:
                 assert gz_cache_lock is not None
                 with gz_cache_lock:
-                    gz_cache["key"] = cache_key
-                    gz_cache["raw"] = body
-                    gz_cache["gz"] = gz_body
+                    existing_key = gz_cache.get("key")
+                    if existing_key == cache_key and isinstance(gz_cache.get("raw"), bytes):
+                        existing_gz = gz_cache.get("gz")
+                        if isinstance(existing_gz, bytes):
+                            gz_body = existing_gz
+                        else:
+                            gz_cache["gz"] = gz_body
+                    elif not raw_hit and _can_replace_cache_key(existing_key, cache_key):
+                        gz_cache["key"] = cache_key
+                        gz_cache["raw"] = body
+                        gz_cache["gz"] = gz_body
         resp_headers["Content-Encoding"] = "gzip"
         return Response(
             content=gz_body,
@@ -291,6 +320,15 @@ def json_response_maybe_gzip(
             media_type="application/json",
             headers=resp_headers,
         )
+    if use_cache and not raw_hit:
+        assert gz_cache_lock is not None
+        with gz_cache_lock:
+            existing_key = gz_cache.get("key")
+            stale_entry = existing_key != cache_key or not isinstance(gz_cache.get("raw"), bytes)
+            if stale_entry and _can_replace_cache_key(existing_key, cache_key):
+                gz_cache["key"] = cache_key
+                gz_cache["raw"] = body
+                gz_cache["gz"] = None
     return Response(
         content=body,
         status_code=200,

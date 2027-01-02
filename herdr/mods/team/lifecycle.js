@@ -183,9 +183,33 @@ export function ensureEventStream(view, cx, opts = {}) {
   });
 }
 
+const USAGE_POLL_INTERVAL_MS = 30000;
+
+function maybeRefreshUsage(view, cx, now = Date.now()) {
+  if (checking() || view?.role !== "sidebar") return;
+  const client = view.client;
+  if (!client?.state?.hasSynced || client._usageInFlight) return;
+  if (now - (client._lastUsageRefreshMs || 0) < USAGE_POLL_INTERVAL_MS) return;
+  if (!cx || typeof cx.spawn !== "function") return;
+  client._lastUsageRefreshMs = now;
+  cx.spawn(async (asyncCx) => {
+    try {
+      const sleepFn = makeSleepFn(asyncCx);
+      const res = await client.refreshUsage(sleepFn ? { sleep: sleepFn } : {});
+      if (res?.changed) {
+        bumpDataVersion();
+        asyncCx.notify();
+      }
+    } catch {
+      // Usage telemetry is non-critical; local errors are recorded on client.state.
+    }
+  });
+}
+
 export function triggerRefresh(view, cx, force = false, opts = {}) {
   if (checking()) return;
   const now = Date.now();
+  maybeRefreshUsage(view, cx, now);
   if (!force && typeof view.client?.isPollDue === "function" && !view.client.isPollDue(now)) {
     return;
   }

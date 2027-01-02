@@ -1,6 +1,7 @@
 // Pure-fetch, epoch-gated tiered bead caching, pagination, and digest helpers for TeamClient.
 
 import { checking } from "herdr";
+import { computeFastClientDigest } from "./client_digest.js";
 import { recordDiagEvent } from "./diag_log.js";
 
 export const BD_PAGE_LIMIT = 1000;
@@ -458,61 +459,7 @@ export function requestClosedBeadsRefresh(client, { bumpVersionFn = null, cx = n
 }
 
 export function computeClientDigest(client) {
-  const s = client.state;
-  const base = {
-    hubOnline: s.hubOnline,
-    bdOnline: s.bdOnline,
-    offlineReason: s.offlineReason,
-    localMutationSeq: client.localMutationSeq || 0,
-    hubApiVersion: s.hubApiVersion,
-    hubVersion: s.hubVersion || "",
-    hubGitSha: s.hubGitSha || "",
-    hubFeatures: s.hubFeatures,
-    localModMeta: s.localModMeta ? [s.localModMeta.version || "", s.localModMeta.git_sha || ""] : null,
-    updatesKey: s.updates ? [s.updates.checked_at || "", s.updates.releases?.[0]?.tag_name || "", s.updates.main?.sha || "", s.updates.last_error || ""] : null,
-    beads: computeBeadDigestEntries(s.beads),
-    ready: Array.from(s.readyIds).sort(),
-    memories: (s.memories || []).map((m) => [
-      m?.key || m?.id || m?.name || "",
-      m?.updated_at || "",
-      m?.content ?? m?.value ?? m?.body ?? m?.text ?? "",
-    ]),
-    bdTokenLoaded: s.bdTokenLoaded,
-    hubTokenLoaded: s.hubTokenLoaded,
-    summaryApiKeyStatus: s.summaryApiKeyStatus,
-    identityStatus: s.identityStatus,
-    identityError: s.identityError,
-    identityOwnMachine: s.identityContext?.ownMachine || "",
-    identityAliases: s.identityContext
-      ? Object.entries(s.identityContext.aliasToMachine || {}).sort()
-      : [],
-    config: s.config,
-    bdContext: s.bdContext,
-  };
-  if (client.hubEtag) {
-    base.hubEtag = client.hubEtag;
-    return JSON.stringify(base);
-  }
-  return JSON.stringify({
-    ...base,
-    hubEtag: null,
-    hubSettings: s.hubSettings,
-    assignments: (s.assignments || []).map((a) => [
-      a.bead_id || "",
-      a.owner || "",
-      a.column || "",
-      a.state || "",
-      a.run_id || "",
-      a.terminal || "",
-      a.lease_status || "",
-      a.escalation_stage || "",
-    ]),
-    messageStatuses: s.messages.map((m) => [m.id, m.status || "delivered"]),
-    mergeQueue: (s.mergeQueue || []).map((q) => [q.id, q.status || "", q.phase || "", q.updated_at || ""]),
-    attentionItems: (s.attentionItems || []).map((a) => [a.id || "", a.queued_count || 0]),
-    runEventsHead: [(s.runEvents || []).length, s.runEvents?.[0]?.id || 0],
-    agentFolders: (s.agentProfiles || []).map((p) => [p.slug, p.folder || ""]),
-  });
+  return computeFastClientDigest(client);
 }
 
 export function recordConfirmedBeadWrite(client, bead, opts = {}) {

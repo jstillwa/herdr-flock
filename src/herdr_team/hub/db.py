@@ -162,6 +162,7 @@ class HubDatabase:
         self._lock = threading.Lock()
         self._guarded_lock = _TxGuardedLock(self, self._lock)
         self._revision = 0
+        self._usage_write_seq: int = 0
         self._persisted_boot_revision = 0
         self._closed = False
         self._revision_listeners_lock = threading.Lock()
@@ -197,6 +198,17 @@ class HubDatabase:
     def revision(self) -> int:
         # Python int attribute reads are atomic; writes still occur under self._lock.
         return self._revision
+
+    @property
+    def usage_write_seq(self) -> int:
+        """Return the monotonic in-memory counter of direct usage writes."""
+        with self.lock:
+            return self._usage_write_seq
+
+    def bump_usage_write_seq_locked(self) -> int:
+        """Increment the in-memory usage write counter while caller holds self.lock."""
+        self._usage_write_seq += 1
+        return self._usage_write_seq
 
     @property
     def has_run_events_table(self) -> bool:

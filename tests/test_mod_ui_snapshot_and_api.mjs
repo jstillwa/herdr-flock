@@ -197,21 +197,21 @@ test("43. refreshAll uses GET /snapshot with ETag/304 Not Modified, surfaces upg
     assert.equal(client.state.runs[0].status, "completed");
     assert.equal(client.state.notes.length, 2);
 
-    // 4) 2-strike offline debounce: first blip preserves hubOnline & hubEtag; second strike flips offline & clears hubEtag
+    // 4) 2-strike offline debounce: first blip preserves hubOnline & hubEtag; second strike flips offline while preserving hubEtag
     snapshotMode = "offline";
     await client.refreshAll(true);
     assert.equal(client.state.hubOnline, true);
     assert.equal(client.hubEtag, '"rev-2"');
     await client.refreshAll(true);
     assert.equal(client.state.hubOnline, false);
-    assert.equal(client.hubEtag, null);
+    assert.equal(client.hubEtag, '"rev-2"');
 
     snapshotMode = "normal";
     currentRevision = 1;
     hubRequests.length = 0;
     const rRec = await client.refreshAll(true);
     assert.equal(rRec.changed, true);
-    assert.equal(hubRequests[0].headers["If-None-Match"], undefined, "must not send stale If-None-Match after offline");
+    assert.equal(hubRequests[0].headers["If-None-Match"], '"rev-2"', "must reuse preserved If-None-Match after offline");
     assert.equal(client.hubEtag, '"rev-1"');
 
     // 5) 404 on /snapshot makes no legacy fallback requests, clears hubEtag, and sets upgrade hint

@@ -158,7 +158,7 @@ def record_run_usage(
     eff_reinject_tokens = _nonneg_int(reinject_tokens)
     now = _utc_iso()
 
-    with repo.db.tx() as conn:
+    with repo.db.tx(bump_revision=False) as conn:
         existing = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         if existing is None:
             conn.execute("ROLLBACK")
@@ -240,6 +240,7 @@ def record_run_usage(
             """,
             (*new_state, now, run_id),
         )
+        repo.db.bump_usage_write_seq_locked()
         updated = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         assert updated is not None
         return repo.row_to_run(updated)
