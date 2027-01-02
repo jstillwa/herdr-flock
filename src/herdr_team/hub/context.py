@@ -63,6 +63,7 @@ DEFAULT_HUB_FEATURES: tuple[str, ...] = (
     "context_rules",
     "webhooks",
     "activity",
+    "usage",
     "agents_convert",
     "assignments",
     "handoffs",
