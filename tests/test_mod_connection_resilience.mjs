@@ -295,13 +295,13 @@ test("2. client_refresh: 2-strike debounce preserves hubOnline/hubEtag/bdOnline 
     assert.equal(seenIfNoneMatch[0], '"rev-10"', "preserved hubEtag should be reused on recovery");
     assert.equal(client._hubFailStreak, 0);
 
-    // Strike 1 + Strike 2 on refreshHubSnapshot -> flips offline and clears hubEtag
+    // Strike 1 + Strike 2 on refreshHubSnapshot -> flips offline and preserves hubEtag for recovery
     hubMode = "fail";
     await client.refreshHubSnapshot({ force: true });
     assert.equal(client.state.hubOnline, true, "new strike 1 stays online");
     await client.refreshHubSnapshot({ force: true });
     assert.equal(client.state.hubOnline, false, "strike 2 must flip hubOnline=false");
-    assert.equal(client.hubEtag, null, "strike 2 must clear hubEtag");
+    assert.equal(client.hubEtag, '"rev-10"', "strike 2 must preserve hubEtag for recovery");
     assert.match(client.state.offlineReason, /team-hub unreachable/);
 
     // Recover hub
@@ -340,7 +340,7 @@ test("2. client_refresh: 2-strike debounce preserves hubOnline/hubEtag/bdOnline 
     await client.refreshAll(true, { sleep: (ms) => cx.sleep(ms), timeoutMs: 200, overallTimeoutMs: 25 });
     assert.equal(client.state.hubOnline, false, "overall timeout strike 2 flips hubOnline=false");
     assert.equal(client.state.bdOnline, false, "overall timeout strike 2 flips bdOnline=false");
-    assert.equal(client.hubEtag, null);
+    assert.equal(client.hubEtag, '"rev-11"', "overall timeout strike 2 must preserve hubEtag for recovery");
   } finally {
     globalThis.fetch = origFetch;
   }

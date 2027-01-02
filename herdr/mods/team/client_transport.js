@@ -3,6 +3,7 @@
 import { home, readTextFile, writeTextFile, exec, hc, checking } from "herdr";
 import { hasHubFeature } from "./views/helpers/identity.js";
 import { isValidBranchName, resolveRunExecTarget } from "./views/helpers/git_refs.js";
+import { isLocalRuntimeError } from "./client_errors.js";
 import {
   SLOW_CLI_MS,
   SLOW_FETCH_MS,
@@ -15,14 +16,22 @@ import {
 } from "./diag_log.js";
 
 export function parseJsonSafe(raw) {
-  if (!raw || typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (typeof raw !== "string" || raw.length === 0) return null;
   try {
-    return JSON.parse(trimmed);
-  } catch {
-    return null;
+    return JSON.parse(raw);
+  } catch (err) {
+    if (err instanceof SyntaxError || err?.name === "SyntaxError") return null;
+    throw err;
   }
+}
+
+function hasNonWhitespace(text) {
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c === 32 || (c >= 9 && c <= 13) || c === 160 || c === 0xfeff) continue;
+    return true;
+  }
+  return false;
 }
 
 export function formatCliError(parsed, res) {
@@ -127,6 +136,7 @@ export function withTimeout(promise, ms, label = "Request", sleepFn = null) {
 }
 
 function isRetryableGetError(err) {
+  if (isLocalRuntimeError(err)) return false;
   const status = Number(err?.status);
   if (Number.isFinite(status) && status > 0) {
     return status === 502 || status === 503 || status === 504;
@@ -161,9 +171,10 @@ async function runFetchOnce(fetchImpl, url, method, headers, body, timeoutMs, al
     const err = new Error(String(msg));
     err.status = resp.status;
     err.payload = data;
+    err.isHttpError = true;
     throw err;
   }
-  if (expectJson && resp.status !== 204 && resp.status !== 304 && text.trim().length > 0 && data === null) {
+  if (expectJson && resp.status !== 204 && resp.status !== 304 && hasNonWhitespace(text) && data === null) {
     const err = new Error(`Malformed JSON response (HTTP ${resp.status})`);
     err.status = resp.status;
     err.code = "invalid_json";
@@ -319,7 +330,7 @@ export function bdRequest(client, method, path, { body = undefined, opts = {} } 
   return serviceRequest(client, { service: "bd", method, path, body, opts });
 }
 
-export async function fetchSnapshot(url, token, etag, options = {}, activeSleep = null) {
+async function fetchConditionalGet(url, token, etag, options = {}, activeSleep = null) {
   const headers = { ...(options.headers || {}) };
   if (etag) headers["If-None-Match"] = etag;
   const { resp, notModified, data } = await requestWithTimeout(
@@ -329,18 +340,20 @@ export async function fetchSnapshot(url, token, etag, options = {}, activeSleep 
     activeSleep,
   );
   const respEtag = resp.headers?.get?.("etag") || resp.headers?.etag || resp.headers?.ETag || null;
-  if (notModified) {
-    return {
-      notModified: true,
-      etag: respEtag || etag,
-    };
-  }
+  return { notModified, respEtag, data };
+}
+
+export async function fetchSnapshot(url, token, etag, options = {}, activeSleep = null) {
+  const { notModified, respEtag, data } = await fetchConditionalGet(url, token, etag, options, activeSleep);
+  if (notModified) return { notModified: true, etag: respEtag || etag };
   const nextEtag = respEtag || (data?.revision != null ? `W/"rev-${data.revision}"` : null);
-  return {
-    notModified: false,
-    etag: nextEtag,
-    data,
-  };
+  return { notModified: false, etag: nextEtag, data };
+}
+
+export async function fetchUsage(url, token, etag, options = {}, activeSleep = null) {
+  const { notModified, respEtag, data } = await fetchConditionalGet(url, token, etag, options, activeSleep);
+  if (notModified) return { notModified: true, etag: respEtag || etag };
+  return { notModified: false, etag: respEtag || null, data };
 }
 
 export async function writeLocalMirrorFile(path, content) {

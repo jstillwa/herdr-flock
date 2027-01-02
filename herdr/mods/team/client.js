@@ -16,6 +16,7 @@ import {
   withTimeout,
   fetchJson as transportFetchJson,
   fetchSnapshot as transportFetchSnapshot,
+  fetchUsage as transportFetchUsage,
   hubRequest as transportHubRequest,
   bdRequest as transportBdRequest,
   writeLocalMirrorFile as transportWriteLocalMirrorFile,
@@ -46,6 +47,7 @@ import {
 } from "./client_beads.js";
 import { projectOptimisticState } from "./client_optimistic.js";
 import { createOverviewSummariesStore } from "./views/overview/state.js";
+import { computeLocalErrorBackoffMs } from "./client_errors.js";
 import { isTimeoutErrorMessage, recordDiagEvent } from "./diag_log.js";
 
 export const BG_MAX_CONCURRENCY = 6;
@@ -71,6 +73,12 @@ export class TeamClient {
     this.lastDigest = "";
     this.hubEtag = null;
     this.hubEtagHubUrl = "";
+    this.usageEtag = null;
+    this.usageEtagHubUrl = null;
+    this._lastUsageRefreshMs = 0;
+    this._usageInFlight = null;
+    this._localErrorStreak = 0;
+    this._localErrorBackoffUntilMs = 0;
     this.hubRevision = null;
     this._hubFailStreak = 0;
     this._bdFailStreak = 0;
@@ -162,6 +170,7 @@ export class TeamClient {
       bdOnline: true,
       hasSynced: false,
       offlineReason: "",
+      localError: "",
       lastSyncMs: 0,
       config: this.config,
     };
@@ -295,6 +304,9 @@ export class TeamClient {
   }
 
   pollIntervalMs() {
+    if (this._localErrorStreak > 0) {
+      return computeLocalErrorBackoffMs(this._localErrorStreak);
+    }
     if (!this.state.hubOnline || !this.state.bdOnline) {
       return POLL_INTERVAL_DEGRADED_MS;
     }
@@ -393,6 +405,16 @@ export class TeamClient {
       this.hubUrl("/snapshot"),
       this.hubToken,
       this.hubEtag,
+      options,
+      this._activeSleep,
+    );
+  }
+
+  async fetchUsage(options = {}) {
+    return transportFetchUsage(
+      this.hubUrl("/usage"),
+      this.hubToken,
+      this.usageEtag,
       options,
       this._activeSleep,
     );

@@ -119,6 +119,7 @@ test("team mod client/transport/leaf import graph is acyclic and strictly layere
   }
 
   const transportAllowed = new Set([
+    "client_errors.js",
     "diag_log.js",
     "views/helpers/identity.js",
     "views/helpers/git_refs.js",
