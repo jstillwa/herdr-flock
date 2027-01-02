@@ -29,6 +29,37 @@ export function makeAgentLoadKey(profile, isNew = false) {
   return `${slug}::${Boolean(isNew)}::${fastTextHash(mdSource)}`;
 }
 
+function syncRawMarkdown(ed, md, { allowModeFallback = false } = {}) {
+  ed.originalMarkdown = md;
+  if (ed.mode === "raw" && md) {
+    setField(ed, "rawMarkdownVal", ed.rawEditor, md, { normalizeNewlines: true });
+    ed.rawEditorSynced = true;
+  } else {
+    if (allowModeFallback && ed.mode === "raw") ed.mode = "form";
+    ed.rawMarkdownVal = md;
+    ed.rawEditorSynced = false;
+  }
+}
+
+function applyDetailFields(ed, profile, { onlyDefined = false } = {}) {
+  const p = profile || {};
+  const textFields = [
+    ["role_definition", "roleDefVal", ed.roleDefInput],
+    ["body", "bodyVal", ed.bodyInput],
+    ["custom_instructions", "customInstrVal", ed.customInstrInput],
+  ];
+  for (const [srcKey, valKey, inp] of textFields) {
+    if (!onlyDefined || p[srcKey] !== undefined) {
+      setField(ed, valKey, inp, p[srcKey] || "", { normalizeNewlines: true });
+    }
+  }
+  if (!onlyDefined || Array.isArray(p.extra_args)) {
+    ed.extraArgsOrig = Array.isArray(p.extra_args) ? p.extra_args.map((a) => String(a)) : [];
+    ed.extraArgsDirty = false;
+    setField(ed, "extraArgsVal", ed.extraArgsInput, formatArgvText(ed.extraArgsOrig), { normalizeNewlines: true });
+  }
+}
+
 export function applyProfileToForm(ed, profile) {
   const p = profile || {};
   const slug = String(p.slug || p.name || "").trim();
@@ -75,22 +106,18 @@ export function applyProfileToForm(ed, profile) {
     ed.modelPicker.modelMenuOpen = false;
     ed.modelPicker.thinkingMenuOpen = false;
   }
-  ed.extraArgsOrig = Array.isArray(p.extra_args) ? p.extra_args.map((a) => String(a)) : [];
-  ed.extraArgsDirty = false;
   const normPairs = [
     ["slugVal", ed.slugInput, slug], ["displayNameVal", ed.displayNameInput, p.display_name || p.name || slug],
     ["folderVal", ed.folderInput, p.folder || ""], ["modelVal", ed.modelInput, p.model || "sonnet"],
     ["roleVal", ed.roleInput, p.role || "Worker"], ["maxHopsVal", ed.maxHopsInput, String(p.max_hops ?? 20)],
     ["editRegexVal", ed.editRegexInput, editRegex], ["editDescVal", ed.editDescInput, editDesc],
-    ["extraArgsVal", ed.extraArgsInput, formatArgvText(ed.extraArgsOrig)],
     ["descriptionVal", ed.descriptionInput, p.description || ""], ["whenToUseVal", ed.whenToUseInput, p.when_to_use || ""],
-    ["roleDefVal", ed.roleDefInput, p.role_definition || ""], ["bodyVal", ed.bodyInput, p.body || ""],
-    ["customInstrVal", ed.customInstrInput, p.custom_instructions || ""],
   ];
   const prevHydrating = Boolean(ed._hydrating);
   ed._hydrating = true;
   try {
     for (const [k, inp, val] of normPairs) setField(ed, k, inp, val, { normalizeNewlines: true });
+    applyDetailFields(ed, p);
   } finally {
     ed._hydrating = prevHydrating;
   }
@@ -150,26 +177,83 @@ export function loadAgentIntoEditor(owner, profile, isNew = false, opts = {}) {
   ed.autoSaveSeq = (ed.autoSaveSeq || 0) + 1;
   if (!opts.preserveFeedback) { ed.error = ""; ed.status = ""; }
 
+  const needsFullFetch = Boolean(
+    !isNew &&
+    source?.summarized === true &&
+    !source?.markdown &&
+    nextSlug &&
+    typeof owner?.client?.getAgent === "function",
+  );
+  ed.originalContentHash = isNew ? "" : String(source?.content_hash || "");
+  ed.profileLoading = needsFullFetch;
+  ed.profileLoadError = "";
+
   const prevHydrating = Boolean(ed._hydrating);
   ed._hydrating = true;
   try {
     applyProfileToForm(ed, source);
 
     const md = typeof source.markdown === "string" ? source.markdown.replace(/\r\n/g, "\n") : "";
-    ed.originalMarkdown = md;
-    if (ed.mode === "raw" && md) {
-      setField(ed, "rawMarkdownVal", ed.rawEditor, md, { normalizeNewlines: true });
-      ed.rawEditorSynced = true;
-    } else {
-      if (ed.mode === "raw") ed.mode = "form";
-      ed.rawMarkdownVal = md;
-      ed.rawEditorSynced = false;
-    }
+    syncRawMarkdown(ed, md, { allowModeFallback: !needsFullFetch });
   } finally {
     ed._hydrating = prevHydrating;
   }
   ed.formDirty = false;
   ed.rawDirty = false;
+
+  if (needsFullFetch) {
+    const reqLoadSeq = ed.loadSeq;
+    const isCurrent = () => ed.loadSeq === reqLoadSeq && !ed.isNew && ed.slug === nextSlug;
+    const loadFull = async (notifyCx) => {
+      try {
+        const full = await owner.client.getAgent(nextSlug);
+        if (!isCurrent()) return;
+        ed.profileLoading = false;
+        ed.profileLoadError = "";
+        hydrateFullProfileIntoEditor(ed, full, nextSlug, reqLoadSeq);
+      } catch (err) {
+        if (!isCurrent()) return;
+        ed.profileLoading = false;
+        ed.profileLoadError = String(err?.message || "Failed to load full agent profile");
+      } finally {
+        if (isCurrent() && typeof notifyCx?.notify === "function") notifyCx.notify();
+      }
+    };
+    if (opts?.cx && typeof opts.cx.spawn === "function") {
+      opts.cx.spawn((asyncCx) => loadFull(asyncCx));
+    } else {
+      loadFull(opts?.cx || null);
+    }
+  }
+}
+
+function hydrateFullProfileIntoEditor(ed, full, expectedSlug, expectedLoadSeq) {
+  if (!full || typeof full !== "object") return;
+  if (
+    ed.loadSeq !== expectedLoadSeq ||
+    ed.isNew ||
+    ed.slug !== expectedSlug ||
+    ed.formDirty ||
+    ed.rawDirty ||
+    ed.memoryDirty ||
+    ed.extraArgsDirty
+  ) {
+    return;
+  }
+  const prevHydrating = Boolean(ed._hydrating);
+  ed._hydrating = true;
+  try {
+    ed.originalContentHash = String(full.content_hash || ed.originalContentHash || "");
+    if (full.policy !== undefined) {
+      ed.policy = full.policy || "none";
+    }
+    if (typeof full.markdown === "string") {
+      syncRawMarkdown(ed, full.markdown.replace(/\r\n/g, "\n"));
+    }
+    applyDetailFields(ed, full, { onlyDefined: true });
+  } finally {
+    ed._hydrating = prevHydrating;
+  }
 }
 
 export function scheduleAgentLoad(owner, cx, profile, isNew = false, opts = {}) {

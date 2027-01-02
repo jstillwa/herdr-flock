@@ -111,6 +111,9 @@ export class TeamClient {
     this._launchWatches = [];
     this._launchWatchSeq = 0;
     this._fullAgentStates = new Map();
+    this._fullAgentProfiles = new Map();
+    this._notesLoadedFull = false;
+    this._notesFetchInFlight = null;
     this._overviewSummaries = createOverviewSummariesStore();
     this._optimistic = { seq: 0, version: 0, buckets: new Map() };
     this._bgQueue = [];
@@ -153,6 +156,9 @@ export class TeamClient {
       hubVersion: "",
       hubGitSha: "",
       hubFeatures: null,
+      snapshotMode: "full",
+      ackWatermarks: null,
+      snapshotTruncated: null,
       hubIdentityVersion: null,
       hubCapabilities: [],
       localModMeta: null,
@@ -401,8 +407,11 @@ export class TeamClient {
   }
 
   async fetchSnapshot(options = {}) {
+    const snapPath = Array.isArray(this.state.hubFeatures) && this.hasFeature("snapshot_hot")
+      ? "/snapshot?view=hot"
+      : "/snapshot";
     return transportFetchSnapshot(
-      this.hubUrl("/snapshot"),
+      this.hubUrl(snapPath),
       this.hubToken,
       this.hubEtag,
       options,

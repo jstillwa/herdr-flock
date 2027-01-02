@@ -237,7 +237,8 @@ export function initAgentEditorState(owner, prefix = "agent", opts = {}) {
   const s = settings();
   const ed = {
     prefix, slug: "", prevSlug: "", isNew: false, hasLoadedProfile: false, mode: "form", lastSharedMode: "",
-    formDirty: false, rawDirty: false, originalMarkdown: "", busy: false, converting: false,
+    formDirty: false, rawDirty: false, originalMarkdown: "", originalContentHash: "",
+    profileLoading: false, profileLoadError: "", busy: false, converting: false,
     pendingMode: "", convertSeq: 0, error: "", status: "", confirmDelete: false, confirmDiscard: false,
     autoSaveBuckets: createAutoSaveBuckets(),
     autoSaveSeq: 0, loadSeq: 0, stateScopeSeq: 0, _hydrating: false,
@@ -279,8 +280,8 @@ export function initAgentEditorState(owner, prefix = "agent", opts = {}) {
 
   ed._loadHydrator = createAsyncHydrator(
     (_owner, profile, isNew = false) => makeAgentLoadKey(profile, isNew),
-    (ownerArg, profile, isNew = false, loadOpts = {}, _asyncCx = null) => {
-      loadAgentIntoEditor(ownerArg, profile, isNew, loadOpts);
+    (ownerArg, profile, isNew = false, loadOpts = {}, asyncCx = null) => {
+      loadAgentIntoEditor(ownerArg, profile, isNew, { ...loadOpts, cx: loadOpts?.cx || asyncCx });
       if (loadOpts.onLoaded) loadOpts.onLoaded(profile);
     },
   );
@@ -460,7 +461,8 @@ export function renderAgentEditor(view, cx, t, state, opts = {}) {
   const isDirty = Boolean(dirty || activeBucket.rev > activeBucket.savedRev);
   const hubDown = !state.hubOnline;
   const stateUnavailable = isStateTab && (Boolean(ed.stateLoading) || Boolean(ed.stateLoadError));
-  const canSave = !hubDown && !ed.busy && !ed.converting && !stateUnavailable;
+  const profileUnavailable = Boolean(ed.profileLoading) || Boolean(ed.profileLoadError);
+  const canSave = !hubDown && !ed.busy && !ed.converting && !stateUnavailable && !profileUnavailable;
 
   if (
     opts.autoSave &&
@@ -470,6 +472,7 @@ export function renderAgentEditor(view, cx, t, state, opts = {}) {
     !ed.busy &&
     !ed.converting &&
     !stateUnavailable &&
+    !profileUnavailable &&
     activeBucket.rev > activeBucket.savedRev &&
     activeBucket.scheduledRev !== activeBucket.rev &&
     activeBucket.failedRev !== activeBucket.rev &&
@@ -521,8 +524,8 @@ export function renderAgentEditor(view, cx, t, state, opts = {}) {
             .when(dirty, (el) => el.child(toolbarPill(`${pfx}-ed-dirty-badge`, "Unsaved", t.working))),
         ),
     )
-    .when(Boolean(ed.error), (el) => el.child(feedbackBanner(`${pfx}-ed-error`, "alert", t.blocked, ed.error)))
-    .when(Boolean(ed.status) && !ed.error, (el) => el.child(feedbackBanner(`${pfx}-ed-status`, "check", t.done, ed.status)))
+    .when(Boolean(ed.error || ed.profileLoadError), (el) => el.child(feedbackBanner(`${pfx}-ed-error`, "alert", t.blocked, ed.error || ed.profileLoadError)))
+    .when(Boolean(ed.status) && !ed.error && !ed.profileLoadError, (el) => el.child(feedbackBanner(`${pfx}-ed-status`, "check", t.done, ed.status)))
     .when(ed.mode === "raw", (el) =>
       el.child(div().id(`${pfx}-ed-raw-container`).flex_1().min_h(compact ? 320 : 360).w_full()
         .rounded(7).overflow_hidden().border_1().border_color(t.border).bg(t.background)

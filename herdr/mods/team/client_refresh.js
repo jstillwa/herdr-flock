@@ -4,36 +4,15 @@ import { checking } from "herdr";
 import { makeSleepFn, withTimeout } from "./client_transport.js";
 import { subscribeRevisionEvents } from "./sse_client.js";
 import { bumpDataVersion, reconcilePendingOverlays, spliceBeadIntoState } from "./client_optimistic.js";
-import {
-  computeClientDigest,
-  ensureBeadCache,
-  fetchTieredBeads,
-  recordConfirmedBeadDelete,
-  resetBeadCache,
-} from "./client_beads.js";
+import { computeClientDigest, ensureBeadCache, fetchTieredBeads, recordConfirmedBeadDelete, resetBeadCache } from "./client_beads.js";
 import { isLocalRuntimeError } from "./client_errors.js";
-import {
-  applyRefreshAllResults,
-  sanitizeTerminalUsageItems,
-  teamClientUsageRefreshMethods,
-} from "./client_usage_refresh.js";
+import { applyRefreshAllResults, sanitizeTerminalUsageItems, teamClientUsageRefreshMethods } from "./client_usage_refresh.js";
 import { recordDiagEvent, recordServiceTransition } from "./diag_log.js";
 import { hasHubFeature } from "./views/helpers/identity.js";
 
 const HUB_ENTITY_TYPES = [
-  "question",
-  "message",
-  "automation",
-  "contextRule",
-  "webhook",
-  "webhookEvent",
-  "chain",
-  "chainRun",
-  "note",
-  "run",
-  "copilotProposal",
-  "mergeQueue",
-  "prompt",
+  "question", "message", "automation", "contextRule", "webhook", "webhookEvent",
+  "chain", "chainRun", "note", "run", "copilotProposal", "mergeQueue", "prompt",
 ];
 
 export const POLL_INTERVAL_FALLBACK_MS = 15000;
@@ -70,6 +49,34 @@ function cancelTimer(timer) {
   return null;
 }
 
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"]);
+const asStr = (v) => (typeof v === "string" ? v : undefined);
+const asBool = (v) => Boolean(v);
+function pickSafeMap(raw, coerce) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  for (const k of Object.keys(raw)) {
+    if (UNSAFE_KEYS.has(k)) continue;
+    const val = coerce(raw[k]);
+    if (val !== undefined) out[k] = val;
+  }
+  return out;
+}
+
+function resetHubScopedCaches(client, currentHubUrl) {
+  if (client.hubEtagHubUrl === currentHubUrl) return;
+  const switched = Boolean(client.hubEtagHubUrl);
+  client.hubEtag = null;
+  client.hubEtagHubUrl = currentHubUrl;
+  if (!switched) return;
+  client._notesLoadedFull = false;
+  client._notesStale = false;
+  client._notesLoadedRevision = null;
+  client._notesFetchInFlight = null;
+  client._fullAgentProfiles = new Map();
+  client.state.hubFeatures = null;
+}
+
 function updateDigestSafe(client, source = "snapshot") {
   try {
     const digest = client.computeDigest();
@@ -95,18 +102,9 @@ export const teamClientRefreshMethods = {
 
   async _resolveAgentsFallback(force, myEpoch, overallTimeoutMs, sleepFn) {
     if (force || this.state.agentProfiles.length === 0) {
-      const fallback = await withTimeout(
-        this.getTeamAgents(),
-        overallTimeoutMs,
-        "agents fallback",
-        sleepFn,
-      ).catch(() => null);
+      const fallback = await withTimeout(this.getTeamAgents(), overallTimeoutMs, "agents fallback", sleepFn).catch(() => null);
       if (myEpoch !== this.refreshEpoch) return { stale: true };
-      if (Array.isArray(fallback) && fallback.length > 0) {
-        this.state.agentProfiles = fallback;
-      } else {
-        this.state.agentProfiles = [];
-      }
+      this.state.agentProfiles = Array.isArray(fallback) && fallback.length > 0 ? fallback : [];
     }
     return { stale: false };
   },
@@ -123,10 +121,27 @@ export const teamClientRefreshMethods = {
     const revRaw = snap.revision;
     const hasNextRev = revRaw !== undefined && revRaw !== null && Number.isFinite(Number(revRaw));
     const nextRev = hasNextRev ? Number(revRaw) : null;
+    const nextSnapshotMode = snap.snapshot_mode === "hot" ? "hot" : "full";
+    const rawWm = snap.ack_watermarks;
+    const nextAckWatermarks = rawWm && typeof rawWm === "object" && !Array.isArray(rawWm)
+      ? { working_osc_by_term: pickSafeMap(rawWm.working_osc_by_term, asStr) || {}, posted_by_from: pickSafeMap(rawWm.posted_by_from, asStr) || {} }
+      : null;
+    const nextSnapshotTruncated = pickSafeMap(snap.truncated, asBool);
     const hubAgents = Array.isArray(snap.agents) ? snap.agents : [];
+    const fullProfiles = this._fullAgentProfiles || new Map();
     let nextAgentProfiles;
     if (hubAgents.length > 0) {
-      nextAgentProfiles = hubAgents;
+      const liveHashes = new Map();
+      nextAgentProfiles = hubAgents.map((a) => {
+        if (a && a.slug) liveHashes.set(a.slug, a.content_hash || "");
+        const cached = a && a.summarized === true && a.slug ? fullProfiles.get(a.slug) : null;
+        return cached && cached.content_hash && cached.content_hash === a.content_hash ? cached : a;
+      });
+      for (const [slug, cached] of fullProfiles) {
+        if (!liveHashes.has(slug) || !cached?.content_hash || cached.content_hash !== liveHashes.get(slug)) {
+          fullProfiles.delete(slug);
+        }
+      }
     } else if (!this.state.hasSynced) {
       const effectiveEpoch = myEpoch === undefined ? this.refreshEpoch : myEpoch;
       const res = await this._resolveAgentsFallback(true, effectiveEpoch, overallTimeoutMs, sleepFn);
@@ -156,6 +171,9 @@ export const teamClientRefreshMethods = {
     s.hubVersion = nextVersion;
     s.hubGitSha = nextGitSha;
     s.hubFeatures = nextFeatures;
+    s.snapshotMode = nextSnapshotMode;
+    s.ackWatermarks = nextAckWatermarks;
+    s.snapshotTruncated = nextSnapshotTruncated;
     if (hasUpdates) s.updates = nextUpdates;
     if (hasNextRev) this.hubRevision = nextRev;
     if (hasNext("events")) this.sseUnsupported = false;
@@ -173,7 +191,18 @@ export const teamClientRefreshMethods = {
     s.chains = hasNext("chains") ? arr(snap.chains) : [];
     s.chainRuns = hasNext("chains") ? arr(snap.chain_runs) : [];
     s.copilotProposals = hasNext("shepherd_copilot") ? arr(snap.copilot_proposals) : [];
-    s.notes = arr(snap.notes);
+    if (nextSnapshotMode === "hot" && this._notesLoadedFull === true) {
+      if (nextRev !== null && this._notesLoadedRevision != null && nextRev !== this._notesLoadedRevision) {
+        this._notesStale = true;
+      }
+    } else {
+      s.notes = arr(snap.notes);
+      if (nextSnapshotMode === "full") {
+        this._notesLoadedFull = false;
+        this._notesStale = false;
+        this._notesLoadedRevision = null;
+      }
+    }
     s.teams = arr(snap.teams);
     s.runbooks = hasNext("runbooks") ? arr(snap.runbooks) : [];
     s.runbookRuns = hasNext("runbooks") ? arr(snap.runbook_runs) : [];
@@ -181,6 +210,7 @@ export const teamClientRefreshMethods = {
     s.mergeQueue = hasNext("merge_queue") ? arr(snap.merge_queue) : [];
     s.runEvents = hasNext("run_events") ? arr(snap.run_events) : [];
     s.agentProfiles = nextAgentProfiles;
+    this._fullAgentProfiles = fullProfiles;
     this._fullAgentStates = fullStates;
     s.agentStates = nextAgentStates;
     s.hubSettings = snap.settings ?? null;
@@ -281,10 +311,7 @@ export const teamClientRefreshMethods = {
       await withTimeout(this.loadConfig(false), overallTimeoutMs, "loadConfig", sleepFn);
       if (myEpoch !== this.snapshotEpoch) return { done: true, stale: true, changed: false };
       const currentHubUrl = this.hubUrl("");
-      if (this.hubEtagHubUrl !== currentHubUrl) {
-        this.hubEtag = null;
-        this.hubEtagHubUrl = currentHubUrl;
-      }
+      resetHubScopedCaches(this, currentHubUrl);
       const snap = await this.fetchSnapshot(reqOpts);
       if (myEpoch !== this.snapshotEpoch || this.hubUrl("") !== currentHubUrl) {
         return { done: true, stale: true, changed: false };
@@ -611,10 +638,7 @@ export const teamClientRefreshMethods = {
         if (myEpoch !== this.refreshEpoch) return { changed: false, state: this.snapshot(), stale: true, epoch: myEpoch };
 
         const currentHubUrl = this.hubUrl("");
-        if (this.hubEtagHubUrl !== currentHubUrl) {
-          this.hubEtag = null;
-          this.hubEtagHubUrl = currentHubUrl;
-        }
+        resetHubScopedCaches(this, currentHubUrl);
         if (this.sseHubUrl && this.sseHubUrl !== currentHubUrl) {
           this.stopEventStream();
           this._sseStopped = false;
@@ -636,26 +660,12 @@ export const teamClientRefreshMethods = {
         };
         const taskWithTimeout = (promise, label) => withTimeout(promise, overallTimeoutMs, label, sleepFn);
         const tasks = [
-          taskWithTimeout(
-            fetchTieredBeads(this, {
-              force: isForce,
-              includeClosed: Boolean(opts?.includeClosed),
-              options: beadReqOpts,
-            }),
-            "fetchTieredBeads",
-          ),
+          taskWithTimeout(fetchTieredBeads(this, { force: isForce, includeClosed: Boolean(opts?.includeClosed), options: beadReqOpts }), "fetchTieredBeads"),
           taskWithTimeout(this.fetchAllReadyBeads(beadReqOpts), "fetchAllReadyBeads"),
           taskWithTimeout(this.bdRequest("GET", "/v0/beads/memories", { opts: reqOpts }), "fetchMemories"),
           taskWithTimeout(this.fetchBdContext(isForce, reqOpts), "fetchBdContext"),
           taskWithTimeout(this.fetchSnapshot(reqOpts), "fetchSnapshot"),
-          taskWithTimeout(
-            this.discoverIdentity(refreshIdentity, {
-              ...reqOpts,
-              maxAgeMs: refreshIdentity ? 0 : identityMaxAgeMs,
-              throwOnError: false,
-            }),
-            "discoverIdentity",
-          ),
+          taskWithTimeout(this.discoverIdentity(refreshIdentity, { ...reqOpts, maxAgeMs: refreshIdentity ? 0 : identityMaxAgeMs, throwOnError: false }), "discoverIdentity"),
         ];
         results = await Promise.allSettled(tasks);
       } catch (err) {

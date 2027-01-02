@@ -641,7 +641,7 @@ function renderUnlinkedAgentPane(view, cx, t, state, ctx, profiles, ed, currentT
                           }
                           ed.drawerLinkError = "";
                           ed.creatingForTerminal = "";
-                          loadAgentIntoEditor(view, p, false);
+                          loadAgentIntoEditor(view, p, false, { cx: asyncCx });
                           requestHubRefresh(view);
                         } catch (err) {
                           ed.drawerLinkError = String(err?.message || err);

@@ -76,6 +76,44 @@ export const teamClientStudioActions = {
     return this.hubRequest("POST", "/agents/convert", { body, feature: "agents_convert", opts });
   },
 
+  async getAgent(slug, opts = {}) {
+    const cleanSlug = String(slug || "").trim();
+    if (!AGENT_SLUG_RE.test(cleanSlug)) {
+      throw new Error(`Invalid agent slug '${cleanSlug}'`);
+    }
+    const startMutSeq = this.localMutationSeq || 0;
+    const res = await this.hubRequest("GET", `/agents/${encodeURIComponent(cleanSlug)}`, { opts });
+    const raw = res?.agent || res;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      if ((this.localMutationSeq || 0) !== startMutSeq) {
+        return raw;
+      }
+      const list = Array.isArray(this.state.agentProfiles) ? [...this.state.agentProfiles] : [];
+      const idx = list.findIndex((p) => p?.slug === cleanSlug);
+      const existingHash = idx >= 0 ? list[idx]?.content_hash : "";
+      const full = {
+        ...raw,
+        slug: typeof raw.slug === "string" && raw.slug ? raw.slug : cleanSlug,
+        ...(raw.content_hash ? {} : (existingHash ? { content_hash: existingHash } : {})),
+      };
+      if (!this._fullAgentProfiles) this._fullAgentProfiles = new Map();
+      const cache = this._fullAgentProfiles;
+      if (cache.has(cleanSlug)) {
+        cache.delete(cleanSlug);
+      } else {
+        while (cache.size >= 64) cache.delete(cache.keys().next().value);
+      }
+      cache.set(cleanSlug, full);
+      if (idx >= 0) {
+        list[idx] = full;
+        this.state.agentProfiles = list;
+        this._stateSyncSeq = (this._stateSyncSeq || 0) + 1;
+      }
+      return full;
+    }
+    return raw;
+  },
+
   async saveAgentProfile(slug, { markdown = undefined, data = undefined } = {}, opts = {}) {
     const cleanInputSlug = String(slug || "").trim();
     if (!AGENT_SLUG_RE.test(cleanInputSlug)) {
@@ -87,7 +125,7 @@ export const teamClientStudioActions = {
     const canonicalMd = typeof agent?.markdown === "string"
       ? agent.markdown
       : (typeof markdown === "string" ? markdown : null);
-    return _upsertAndMirror(this, {
+    const saved = await _upsertAndMirror(this, {
       listKey: "agentProfiles",
       entity: agent,
       fallbackSlug: cleanInputSlug,
@@ -97,6 +135,9 @@ export const teamClientStudioActions = {
       ext: "md",
       content: canonicalMd,
     });
+    this._fullAgentProfiles?.delete(cleanInputSlug);
+    if (saved?.slug && saved.slug !== cleanInputSlug) this._fullAgentProfiles?.delete(saved.slug);
+    return saved;
   },
 
   async deleteAgentProfile(slug, opts = {}) {
@@ -108,6 +149,7 @@ export const teamClientStudioActions = {
     if (Array.isArray(this.state.agentProfiles)) {
       this.state.agentProfiles = this.state.agentProfiles.filter((p) => p?.slug !== cleanSlug);
     }
+    this._fullAgentProfiles?.delete(cleanSlug);
     this.localMutationSeq += 1;
     const syncRes = await this.runTeamCli(["agents", "sync", "--json"]);
     if (!syncRes.ok) {
