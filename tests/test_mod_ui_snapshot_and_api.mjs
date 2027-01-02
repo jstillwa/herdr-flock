@@ -619,7 +619,7 @@ test("75. API handshake: mod gates optional features on api_version/features and
     };
     const oldRes = await oldClient.refreshAll(true, { sleep: (ms) => env.createCx().sleep(ms) });
     assert.equal(hubRequests.length, 1);
-    assert.ok(hubRequests[0].endsWith("/snapshot"));
+    assert.ok(hubRequests[0].endsWith("/snapshot?view=hot"));
     assert.equal(oldRes.state.hubOnline, false);
     assert.match(oldRes.state.offlineReason, /404/);
     assert.match(oldRes.state.offlineReason, /upgrade team-hub/i);

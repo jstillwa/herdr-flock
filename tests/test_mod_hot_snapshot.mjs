@@ -30,13 +30,25 @@ function flushTick() {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-test("1. TeamClient.fetchSnapshot requests /snapshot?view=hot when snapshot_hot feature is advertised and /snapshot otherwise", async () => {
+test("1. TeamClient.fetchSnapshot requests /snapshot?view=hot on cold start and when snapshot_hot is advertised, /snapshot when unsupported, and falls back on 400/422", async () => {
   resetHerdrTestEnv();
   const origFetch = globalThis.fetch;
   const requests = [];
+  let rejectHotWith = 0;
   try {
     globalThis.fetch = async (url, init = {}) => {
-      requests.push({ url: String(url), method: init.method || "GET" });
+      const urlStr = String(url);
+      requests.push({ url: urlStr, method: init.method || "GET" });
+      if (rejectHotWith && urlStr.includes("view=hot")) {
+        return {
+          ok: false,
+          status: rejectHotWith,
+          headers: new Map(),
+          async text() {
+            return JSON.stringify({ detail: "invalid view" });
+          },
+        };
+      }
       return {
         ok: true,
         status: 200,
@@ -53,23 +65,31 @@ test("1. TeamClient.fetchSnapshot requests /snapshot?view=hot when snapshot_hot 
 
     const client = makeConfiguredClient({ features: ["snapshot", "events"] });
 
-    // Without snapshot_hot feature: plain /snapshot.
+    // Known hub without snapshot_hot feature: plain /snapshot.
     await client.fetchSnapshot();
     assert.equal(requests.length, 1);
     assert.equal(requests[0].method, "GET");
     assert.equal(requests[0].url, client.hubUrl("/snapshot"));
 
-    // Before hubFeatures is populated (null): plain /snapshot.
+    // Cold start (hubFeatures === null): optimistically requests /snapshot?view=hot so startup never pulls 3MB+ legacy snapshot.
     client.state.hubFeatures = null;
     await client.fetchSnapshot();
     assert.equal(requests.length, 2);
-    assert.equal(requests[1].url, client.hubUrl("/snapshot"));
+    assert.equal(requests[1].url, client.hubUrl("/snapshot?view=hot"));
+
+    // Cold start fallback if a hub/proxy rejects ?view=hot with 400 or 422: retries plain /snapshot once.
+    rejectHotWith = 400;
+    await client.fetchSnapshot();
+    assert.equal(requests.length, 4);
+    assert.equal(requests[2].url, client.hubUrl("/snapshot?view=hot"));
+    assert.equal(requests[3].url, client.hubUrl("/snapshot"));
+    rejectHotWith = 0;
 
     // Once snapshot_hot is advertised: /snapshot?view=hot.
     client.state.hubFeatures = ["snapshot", "events", "snapshot_hot"];
     await client.fetchSnapshot();
-    assert.equal(requests.length, 3);
-    assert.equal(requests[2].url, client.hubUrl("/snapshot?view=hot"));
+    assert.equal(requests.length, 5);
+    assert.equal(requests[4].url, client.hubUrl("/snapshot?view=hot"));
   } finally {
     globalThis.fetch = origFetch;
   }
