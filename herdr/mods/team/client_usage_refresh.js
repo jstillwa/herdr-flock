@@ -86,7 +86,8 @@ function usageMapsEqual(a, b) {
 }
 
 export async function applyRefreshAllResults(client, results, { myEpoch, overallTimeoutMs, sleepFn }) {
-  const [beadsRes, readyRes, memoriesRes, bdContextRes, snapshotRes] = results;
+  let [beadsRes, readyRes, memoriesRes, bdContextRes, snapshotRes] = results;
+  if (Array.isArray(results)) results.length = 0;
   const bdErrors = [];
   let bdLocalError = false;
   const beadsLocalErr = beadsRes.status === "rejected" && isLocalRuntimeError(beadsRes.reason);
@@ -123,6 +124,8 @@ export async function applyRefreshAllResults(client, results, { myEpoch, overall
       for (let i = 0; i < tempErrors.length; i += 1) bdErrors.push(tempErrors[i]);
     }
   }
+  beadsRes = null;
+  readyRes = null;
 
   if (memoriesRes.status === "fulfilled") {
     client.state.memories = Array.isArray(memoriesRes.value?.items) ? memoriesRes.value.items : [];
@@ -132,6 +135,7 @@ export async function applyRefreshAllResults(client, results, { myEpoch, overall
   } else {
     bdErrors.push(memoriesRes.reason?.message || "memories fetch failed");
   }
+  memoriesRes = null;
 
   if (bdContextRes.status === "fulfilled") {
     client.state.bdContext = bdContextRes.value || null;
@@ -142,14 +146,17 @@ export async function applyRefreshAllResults(client, results, { myEpoch, overall
     if (!client._hasSyncedBd) client.state.bdContext = null;
     bdErrors.push(bdContextRes.reason?.message || "bd context fetch failed");
   }
+  bdContextRes = null;
 
   const hubErrors = [];
   let hub404 = false;
   let hubLocalError = false;
   if (snapshotRes.status === "fulfilled") {
-    const snap = snapshotRes.value;
+    let snap = snapshotRes.value;
+    snapshotRes = null;
     if (snap?.notModified) {
       if (snap.etag) client.hubEtag = snap.etag;
+      snap = null;
     } else {
       try {
         const applied = await client.applyHubSnapshot(snap?.data, { myEpoch, overallTimeoutMs, sleepFn });
@@ -162,16 +169,22 @@ export async function applyRefreshAllResults(client, results, { myEpoch, overall
         } else {
           hubErrors.push(err?.message || "snapshot apply failed");
         }
+      } finally {
+        snap = null;
       }
     }
-  } else if (isLocalRuntimeError(snapshotRes.reason)) {
-    client._recordLocalError(snapshotRes.reason, "snapshot");
-    hubLocalError = true;
-  } else if (snapshotRes.reason?.status === 404) {
-    hub404 = true;
-    hubErrors.push("GET /snapshot returned 404 (hub out of date -- upgrade team-hub)");
   } else {
-    hubErrors.push(snapshotRes.reason?.message || "snapshot fetch failed");
+    const snapErr = snapshotRes.reason;
+    snapshotRes = null;
+    if (isLocalRuntimeError(snapErr)) {
+      client._recordLocalError(snapErr, "snapshot");
+      hubLocalError = true;
+    } else if (snapErr?.status === 404) {
+      hub404 = true;
+      hubErrors.push("GET /snapshot returned 404 (hub out of date -- upgrade team-hub)");
+    } else {
+      hubErrors.push(snapErr?.message || "snapshot fetch failed");
+    }
   }
 
   if (!bdLocalError) {

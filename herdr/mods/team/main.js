@@ -53,7 +53,6 @@ import {
 } from "./views/shells/index.js";
 import { renderBoard } from "./views/board/index.js";
 import { renderOverview, maybeAutoRefreshOverview } from "./views/overview/index.js";
-import { createOverviewSummariesStore } from "./views/overview/state.js";
 import { renderInbox } from "./views/inbox/index.js";
 import { renderMemory } from "./views/memory.js";
 import { renderTemps } from "./views/temps.js";
@@ -80,13 +79,16 @@ export function _resetClientForTests() {
     sharedClient.stopEventStream?.();
     sharedClient.stopBgLoop?.();
     sharedClient._optimistic = { seq: 0, version: 0, buckets: new Map() };
-    sharedClient._fleetIndexesCache = null;
+    sharedClient.clearTransientCaches?.();
+    sharedClient._notesLoadedFull = false;
+    sharedClient._notesStale = false;
+    sharedClient._notesLoadedRevision = null;
+    sharedClient._notesFetchInFlight = null;
+    sharedClient._notesRetryAfterMs = 0;
     sharedClient._pendingMessageAcks = new Map();
     sharedClient._pendingRefreshScope = null;
-    sharedClient._windowLabelSync = null;
     sharedClient._activeSidebar = null;
     sharedClient._sseReconnectDueAt = 0;
-    sharedClient._overviewSummaries = createOverviewSummariesStore();
   }
 }
 
@@ -213,6 +215,8 @@ export default class TeamMod extends View {
     this.refreshSeq = 0;
     this.lastRefreshNonce = Number(shared(SHARED_KEYS.REFRESH_NONCE)) || 0;
     this._mountTask = null;
+    this._cmdTask = null;
+    this._closed = false;
 
     const roleCtrl = ROLES[this.role] || ROLES.sidebar;
     if (typeof roleCtrl.init === "function") {
@@ -227,12 +231,15 @@ export default class TeamMod extends View {
       this.client._sseStopped = false;
     }
 
-    cx.spawn(async (asyncCx) => {
+    this._cmdTask = cx.spawn(async (asyncCx) => {
+      if (this._closed) return;
       if (this.role === "sidebar" && typeof this.client?._runBgLoop === "function") {
         void this.client._runBgLoop(asyncCx);
       }
       for (;;) {
+        if (this._closed) break;
         const cmd = await nextCommand();
+        if (this._closed) break;
         if (cmd === "focus") {
           if (typeof roleCtrl.focus === "function") roleCtrl.focus(this);
           else this.handle.focus();
@@ -365,10 +372,21 @@ export default class TeamMod extends View {
   }
 
   async close() {
+    this._closed = true;
+    if (this._cmdTask && typeof this._cmdTask.cancel === "function") {
+      this._cmdTask.cancel();
+      this._cmdTask = null;
+    }
     if (this._mountTask && typeof this._mountTask.cancel === "function") {
       this._mountTask.cancel();
       this._mountTask = null;
     }
+    if (this.timeline) {
+      this.timeline.loadSeq = (this.timeline.loadSeq || 0) + 1;
+      this.timeline.eventsByBead = {};
+      this.timeline.expandedIds?.clear?.();
+    }
+    this.composerDraftsByAddr = {};
     if (this.role === "sidebar") {
       const ownsClientLifecycle =
         !this.client._activeSidebar || this.client._activeSidebar === this;
@@ -378,6 +396,9 @@ export default class TeamMod extends View {
         this.client.stopEventStream();
         if (typeof this.client.stopBgLoop === "function") {
           this.client.stopBgLoop();
+        }
+        if (typeof this.client.clearTransientCaches === "function") {
+          this.client.clearTransientCaches();
         }
       }
       await flushDiagLog().catch(() => null);

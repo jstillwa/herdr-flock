@@ -7,6 +7,8 @@ import { recordDiagEvent } from "./diag_log.js";
 export const BD_PAGE_LIMIT = 1000;
 export const BD_LEGACY_PAGE_LIMIT = 100;
 export const MAX_BD_PAGES = 50;
+export const MAX_CLOSED_BD_PAGES = 1;
+export const MAX_CLOSED_BEADS = 200;
 export const CLOSED_BEADS_TTL_MS = 180000;
 export const SHOW_ARCHIVED_STALE_MS = 30000;
 export const LEGACY_REPROBE_MS = 300000;
@@ -33,6 +35,7 @@ export function createBeadCacheState() {
     closedLoadedAt: 0,
     hasClosedSnapshot: false,
     closedTruncated: false,
+    closedWindowCapped: false,
     wantClosed: false,
     confirmedWrites: new Map(),
   };
@@ -49,6 +52,7 @@ export function resetBeadCache(cache, bdUrl = "") {
   cache.closedLoadedAt = 0;
   cache.hasClosedSnapshot = false;
   cache.closedTruncated = false;
+  cache.closedWindowCapped = false;
   cache.wantClosed = false;
   cache.confirmedWrites = new Map();
 }
@@ -102,12 +106,18 @@ export async function fetchPaginatedBdItems(client, path, baseQuery, options = {
   const seenCursors = new Set();
   let cursor = null;
   let truncated = false;
+  let windowCapped = false;
   let pagesFetched = 0;
   const isStale = typeof options?.isStale === "function" ? options.isStale : null;
+  const maxPagesRaw = Number(options?.maxPages);
+  const maxPages = Number.isFinite(maxPagesRaw) && maxPagesRaw > 0
+    ? Math.min(Math.floor(maxPagesRaw), MAX_BD_PAGES)
+    : MAX_BD_PAGES;
+  const isIntentionalCap = maxPages < MAX_BD_PAGES;
 
-  for (let pageIdx = 0; pageIdx < MAX_BD_PAGES; pageIdx += 1) {
+  for (let pageIdx = 0; pageIdx < maxPages; pageIdx += 1) {
     if (isStale && isStale()) {
-      return { items, truncated: true, aborted: true, pagesFetched };
+      return { items, truncated: true, windowCapped: false, aborted: true, pagesFetched };
     }
     if (cursor !== null) seenCursors.add(cursor);
     const qs = cursor ? `${baseQuery}&cursor=${encodeURIComponent(cursor)}` : baseQuery;
@@ -119,23 +129,29 @@ export async function fetchPaginatedBdItems(client, path, baseQuery, options = {
     if (!hasMore) {
       break;
     }
-    if (!nextCursor || seenCursors.has(nextCursor) || pageIdx + 1 >= MAX_BD_PAGES) {
-      truncated = true;
-      recordDiagEvent({
-        level: "warn",
-        event: "bd_pagination_truncated",
-        target: path,
-        detail: !nextCursor
-          ? `${path} returned has_more=true without next_cursor`
-          : (seenCursors.has(nextCursor)
-            ? `${path} returned repeated cursor`
-            : `${path} hit MAX_BD_PAGES (${MAX_BD_PAGES})`),
-      });
+    if (!nextCursor || seenCursors.has(nextCursor) || pageIdx + 1 >= maxPages) {
+      const hitWindowCap =
+        isIntentionalCap && Boolean(nextCursor) && !seenCursors.has(nextCursor) && pageIdx + 1 >= maxPages;
+      if (hitWindowCap) {
+        windowCapped = true;
+      } else {
+        truncated = true;
+        recordDiagEvent({
+          level: "warn",
+          event: "bd_pagination_truncated",
+          target: path,
+          detail: !nextCursor
+            ? `${path} returned has_more=true without next_cursor`
+            : (seenCursors.has(nextCursor)
+              ? `${path} returned repeated cursor`
+              : `${path} hit MAX_BD_PAGES (${MAX_BD_PAGES})`),
+        });
+      }
       break;
     }
     cursor = nextCursor;
   }
-  return { items, truncated, aborted: false, pagesFetched };
+  return { items, truncated, windowCapped, aborted: false, pagesFetched };
 }
 
 export async function fetchAllReadyBeadsCompat(client, options = {}) {
@@ -162,6 +178,37 @@ export async function fetchAllReadyBeadsCompat(client, options = {}) {
   }
 }
 
+function closedBeadSortKey(b) {
+  const raw = b?.updated_at || b?.closed_at || b?.created_at || "";
+  if (!raw) return 0;
+  const ms = Date.parse(String(raw));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function capClosedBeadsMap(map, maxCount = MAX_CLOSED_BEADS, pinnedIds = null) {
+  if (!(map instanceof Map) || map.size <= maxCount) return map;
+  const pinned = pinnedIds instanceof Set
+    ? pinnedIds
+    : (pinnedIds ? new Set(pinnedIds) : null);
+  const entries = Array.from(map.entries());
+  entries.sort((a, b) => {
+    const pinA = pinned ? pinned.has(a[0]) : false;
+    const pinB = pinned ? pinned.has(b[0]) : false;
+    if (pinA !== pinB) return pinA ? -1 : 1;
+    const ka = closedBeadSortKey(a[1]);
+    const kb = closedBeadSortKey(b[1]);
+    if (ka !== kb) return kb - ka;
+    const ida = String(a[0]);
+    const idb = String(b[0]);
+    return ida > idb ? -1 : (ida < idb ? 1 : 0);
+  });
+  const capped = new Map();
+  for (let i = 0; i < maxCount; i += 1) {
+    capped.set(entries[i][0], entries[i][1]);
+  }
+  return capped;
+}
+
 async function resolveDisappearedBeads(client, disappearedIds, options) {
   if (disappearedIds.length === 0) {
     return { mode: "none", closedItems: [], reopenedItems: [], deletedIds: [], fullClosed: null };
@@ -172,7 +219,7 @@ async function resolveDisappearedBeads(client, disappearedIds, options) {
         client,
         "/v0/beads/issues",
         `status=closed&limit=${BD_PAGE_LIMIT}&brief=true`,
-        options,
+        { ...options, maxPages: MAX_CLOSED_BD_PAGES },
       );
       return { mode: "full", closedItems: [], reopenedItems: [], deletedIds: [], fullClosed: closedPage };
     } catch (err) {
@@ -236,7 +283,12 @@ async function fetchOpenAndClosedParallel(client, ctx) {
   const { bdUrl, sameUrl, cache, force, includeClosed, prevOpenIds, confirmedIdsClosedOrDeleted, options, runLegacy } = ctx;
   const [openRes, closedRes] = await Promise.allSettled([
     fetchPaginatedBdItems(client, "/v0/beads/issues", `limit=${BD_PAGE_LIMIT}`, options),
-    fetchPaginatedBdItems(client, "/v0/beads/issues", `status=closed&limit=${BD_PAGE_LIMIT}&brief=true`, options),
+    fetchPaginatedBdItems(
+      client,
+      "/v0/beads/issues",
+      `status=closed&limit=${BD_PAGE_LIMIT}&brief=true`,
+      { ...options, maxPages: MAX_CLOSED_BD_PAGES },
+    ),
   ]);
   const openCapErr = openRes.status === "rejected" && isCapabilityRejectError(openRes.reason);
   const closedCapErr = closedRes.status === "rejected" && isCapabilityRejectError(closedRes.reason);
@@ -256,6 +308,7 @@ async function fetchOpenAndClosedParallel(client, ctx) {
   let closedFailed = false;
   let closedItems = null;
   let closedTruncated = false;
+  let closedWindowCapped = false;
 
   if (closedRes.status === "fulfilled") {
     if (hasNonClosedBead(closedRes.value.items)) {
@@ -264,6 +317,7 @@ async function fetchOpenAndClosedParallel(client, ctx) {
     closedFetched = true;
     closedItems = closedRes.value.items;
     closedTruncated = closedRes.value.truncated;
+    closedWindowCapped = Boolean(closedRes.value.windowCapped);
   } else if (sameUrl && cache.hasClosedSnapshot && !force && !includeClosed) {
     closedFailed = true;
     recordDiagEvent({
@@ -279,7 +333,7 @@ async function fetchOpenAndClosedParallel(client, ctx) {
   let extraClosed = [];
   let extraReopened = [];
   let extraDeleted = [];
-  if (closedFetched && !openPage.truncated && !closedTruncated && prevOpenIds.size > 0) {
+  if (closedFetched && !openPage.truncated && !closedTruncated && !closedWindowCapped && prevOpenIds.size > 0) {
     const seenNow = new Set();
     for (const b of openPage.items) if (b?.id) seenNow.add(b.id);
     for (const b of closedItems) if (b?.id) seenNow.add(b.id);
@@ -304,6 +358,7 @@ async function fetchOpenAndClosedParallel(client, ctx) {
     closedFetched,
     closedFailed,
     closedTruncated,
+    closedWindowCapped,
     resolvedClosed: extraClosed,
     resolvedDeletes: extraDeleted,
     aborted: openPage.aborted,
@@ -373,6 +428,7 @@ export async function fetchTieredBeads(client, { force = false, includeClosed = 
   let closedFetched = false;
   let closedItems = null;
   let closedTruncated = false;
+  let closedWindowCapped = false;
   let resolvedClosed = [];
   let resolvedReopened = [];
   let resolvedDeletes = [];
@@ -393,6 +449,7 @@ export async function fetchTieredBeads(client, { force = false, includeClosed = 
         closedFetched = true;
         closedItems = resolved.fullClosed.items;
         closedTruncated = resolved.fullClosed.truncated;
+        closedWindowCapped = Boolean(resolved.fullClosed.windowCapped);
       } else if (resolved.mode === "detail") {
         resolvedClosed = resolved.closedItems;
         resolvedReopened = resolved.reopenedItems;
@@ -410,6 +467,7 @@ export async function fetchTieredBeads(client, { force = false, includeClosed = 
     closedFetched,
     closedFailed: false,
     closedTruncated,
+    closedWindowCapped,
     resolvedClosed,
     resolvedDeletes,
     aborted: openPage.aborted,
@@ -475,14 +533,18 @@ export function recordConfirmedBeadWrite(client, bead, opts = {}) {
     cache.openIds.add(id);
   }
   cache.openSig = "";
-  if (opts?.fromRead === true) return;
-  cache.confirmedWrites.set(id, {
-    status: String(bead.status || ""),
-    updatedAt: String(bead.updated_at || ""),
-    bead,
-    deleted: false,
-    recordedAt: now,
-  });
+  if (opts?.fromRead !== true) {
+    cache.confirmedWrites.set(id, {
+      status: String(bead.status || ""),
+      updatedAt: String(bead.updated_at || ""),
+      bead,
+      deleted: false,
+      recordedAt: now,
+    });
+  }
+  if (bead.status === "closed" && cache.closedById.size > MAX_CLOSED_BEADS) {
+    cache.closedById = capClosedBeadsMap(cache.closedById, MAX_CLOSED_BEADS, cache.confirmedWrites.keys());
+  }
 }
 
 export function recordConfirmedBeadDelete(client, beadId, opts = {}) {
@@ -563,6 +625,7 @@ export function commitBeadFetchResult(client, result, opts = {}) {
   let openTruncated = false;
   let closedFetched = false;
   let closedTruncated = false;
+  let closedWindowCapped = false;
   let closedItems = null;
   let resolvedClosed = [];
   let resolvedDeletes = [];
@@ -589,6 +652,7 @@ export function commitBeadFetchResult(client, result, opts = {}) {
     openTruncated = Boolean(result.openTruncated);
     closedFetched = Boolean(result.closedFetched);
     closedTruncated = Boolean(result.closedTruncated);
+    closedWindowCapped = Boolean(result.closedWindowCapped);
     closedItems = result.closedItems;
     resolvedClosed = Array.isArray(result.resolvedClosed) ? result.resolvedClosed : [];
     resolvedDeletes = Array.isArray(result.resolvedDeletes) ? result.resolvedDeletes : [];
@@ -613,6 +677,7 @@ export function commitBeadFetchResult(client, result, opts = {}) {
     }
     cache.closedLoadedAt = now;
     cache.closedTruncated = closedTruncated;
+    cache.closedWindowCapped = closedWindowCapped;
     if (!closedTruncated) cache.hasClosedSnapshot = true;
     cache.wantClosed = false;
     closedChanged = true;
@@ -635,11 +700,14 @@ export function commitBeadFetchResult(client, result, opts = {}) {
   for (const id of resolvedDeletes) removedFromReady.push(id);
   for (const b of resolvedClosed) if (b?.id) removedFromReady.push(b.id);
 
+  const cappedClosed = capClosedBeadsMap(nextClosed, MAX_CLOSED_BEADS, cache.confirmedWrites.keys());
+  if (cappedClosed !== nextClosed) closedChanged = true;
+
   const finalOpen = Array.from(openById.values());
   const nextOpenSig = computeOpenSignature(finalOpen);
   const canReuseBeadsArray = Boolean(
     Array.isArray(client.state?.beads) &&
-    client.state.beads.length === finalOpen.length + nextClosed.size &&
+    client.state.beads.length === finalOpen.length + cappedClosed.size &&
     !closedChanged &&
     !appliedAny &&
     resolvedDeletes.length === 0 &&
@@ -649,10 +717,10 @@ export function commitBeadFetchResult(client, result, opts = {}) {
 
   cache.openIds = new Set(openById.keys());
   cache.openSig = nextOpenSig;
-  cache.closedById = nextClosed;
+  cache.closedById = cappedClosed;
 
   if (!canReuseBeadsArray) {
-    client.state.beads = [...finalOpen, ...nextClosed.values()];
+    client.state.beads = [...finalOpen, ...cappedClosed.values()];
   }
   return { committed: true, removedFromReady };
 }

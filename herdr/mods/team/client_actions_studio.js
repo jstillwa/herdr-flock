@@ -8,6 +8,17 @@ import { hubDurableRequest } from "./client_contracts.js";
 import { isCanonicalMachine, routeForCanonicalMachine } from "./views/helpers/queue.js";
 
 const SYNC_MANIFEST_NAME = ".herdr-sync.json";
+export const MAX_FULL_AGENT_STATES = 32;
+
+function setBoundedAgentState(client, key, rec) {
+  if (!(client._fullAgentStates instanceof Map)) client._fullAgentStates = new Map();
+  const cache = client._fullAgentStates;
+  if (cache.has(key)) {
+    cache.delete(key);
+  }
+  while (cache.size >= MAX_FULL_AGENT_STATES) cache.delete(cache.keys().next().value);
+  cache.set(key, rec);
+}
 
 async function recordMirrorInSyncManifest(client, dir, filename) {
   if (checking()) return;
@@ -319,8 +330,7 @@ export const teamClientStudioActions = {
   async getAgentState(agent, opts = {}) {
     const rec = await this.hubRequest("GET", `/agent-state/${encodeURIComponent(agent)}?project=global`, { opts });
     if (rec && rec.agent) {
-      if (!this._fullAgentStates) this._fullAgentStates = new Map();
-      this._fullAgentStates.set(`global::${rec.agent}`, rec);
+      setBoundedAgentState(this, `global::${rec.agent}`, rec);
       const list = Array.isArray(this.state.agentStates) ? [...this.state.agentStates] : [];
       const idx = list.findIndex((s) => (s.scope || "global") === "global" && s.agent === rec.agent);
       if (idx >= 0) list[idx] = rec;
@@ -340,8 +350,7 @@ export const teamClientStudioActions = {
     const body = { project: "global", memory_md: String(memory_md ?? "") };
     const saved = await this.hubRequest("PUT", `/agent-state/${encodeURIComponent(agent)}`, { body, opts });
     if (saved && saved.agent) {
-      if (!this._fullAgentStates) this._fullAgentStates = new Map();
-      this._fullAgentStates.set(`global::${saved.agent}`, saved);
+      setBoundedAgentState(this, `global::${saved.agent}`, saved);
       const list = Array.isArray(this.state.agentStates) ? [...this.state.agentStates] : [];
       const idx = list.findIndex((s) => (s.scope || "global") === "global" && s.agent === saved.agent);
       if (idx >= 0) list[idx] = saved;

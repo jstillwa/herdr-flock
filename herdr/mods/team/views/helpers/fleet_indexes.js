@@ -33,7 +33,22 @@ import {
   normalizeTerminalAddress,
 } from "./queue.js";
 
+import { compactSigText } from "./fleet_indexes_sig.js";
 export { computeTerminalsSignature } from "./fleet_indexes_sig.js";
+
+const MAX_BOARD_PARTITION_CACHE = 4;
+const MAX_ATTENTION_ITEMS_CACHE = 2;
+
+function setBoundedMap(map, key, value, maxSize) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else {
+    while (map.size >= maxSize) {
+      map.delete(map.keys().next().value);
+    }
+  }
+  map.set(key, value);
+}
 
 function sameArrayShallow(a, b) {
   if (a === b) return true;
@@ -474,7 +489,7 @@ function getOrComputeBoardPartition(staticIdx, state, selectedProject, showArchi
     doneSorted,
     activeDoneIds,
   };
-  staticIdx._boardPartitionCache.set(cacheKey, entry);
+  setBoundedMap(staticIdx._boardPartitionCache, cacheKey, entry, MAX_BOARD_PARTITION_CACHE);
   return entry;
 }
 
@@ -521,7 +536,7 @@ function computeBlockedPromptSig(allTerms, cards) {
     if (!t || t.state !== "live") continue;
     const rep = t.report && typeof t.report === "object" ? t.report : (t.status && typeof t.status === "object" ? t.status : null);
     if (!rep && t.status !== "blocked" && t.status !== "error") continue;
-    out += "\x1dR\x1e" + (t.address || "") + "\x1e" + (rep ? (rep.state || "") + ":" + (rep.kind || "") + ":" + (rep.msg || "") : String(t.status));
+    out += "\x1dR\x1e" + (t.address || "") + "\x1e" + (rep ? (rep.state || "") + ":" + (rep.kind || "") + ":" + compactSigText(rep.msg) : String(t.status));
   }
   return out;
 }
@@ -667,7 +682,7 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
       const staticKey = `${cacheKey}\0${this._reviewTermSig}\0${this._blockedPromptSig}`;
       if (staticIdx._attentionItemsCache.has(staticKey)) {
         const cached = staticIdx._attentionItemsCache.get(staticKey);
-        this._attentionCache.set(cacheKey, cached);
+        setBoundedMap(this._attentionCache, cacheKey, cached, MAX_ATTENTION_ITEMS_CACHE);
         return cached;
       }
       const all = collectAttentionItems(state, allAgents, allTerms, {
@@ -684,9 +699,8 @@ export function buildFleetIndexes(state, liveAgents, allTerminals, focusedInfo, 
         human: all.filter((it) => it?.audience !== "fleet"),
         fleet: all.filter((it) => it?.audience === "fleet"),
       };
-      if (staticIdx._attentionItemsCache.size >= 16) staticIdx._attentionItemsCache.clear();
-      staticIdx._attentionItemsCache.set(staticKey, partition);
-      this._attentionCache.set(cacheKey, partition);
+      setBoundedMap(staticIdx._attentionItemsCache, staticKey, partition, MAX_ATTENTION_ITEMS_CACHE);
+      setBoundedMap(this._attentionCache, cacheKey, partition, MAX_ATTENTION_ITEMS_CACHE);
       return partition;
     },
     getAttentionItems(project = SENTINELS.FILTER_ALL) {

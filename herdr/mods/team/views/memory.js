@@ -697,7 +697,6 @@ function maybeLoadFullNotes(view, cx, state) {
     let ok = false;
     try {
       await req;
-      client._notesStale = false;
       client._notesRetryAfterMs = 0;
       bumpDataVersion();
       ok = true;

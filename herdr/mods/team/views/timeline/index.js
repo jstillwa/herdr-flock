@@ -9,6 +9,49 @@ import { bindField, btn, refreshIconBtn, offlineBanner, panelHeader } from "../u
 import { createDropdownSearchState, renderDropdown } from "../dropdown.js";
 import { renderBeadThreadSection } from "./thread.js";
 
+const MAX_TIMELINE_BEADS_CACHED = 16;
+const MAX_TIMELINE_EVENTS_PER_BEAD = 300;
+const MAX_TIMELINE_EXPANDED_IDS = 256;
+const UNSAFE_OBJECT_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+]);
+const timelineOrderByMap = new WeakMap();
+
+function setTimelineEventsCache(eventsByBead, key, items) {
+  if (!eventsByBead || typeof eventsByBead !== "object") return;
+  if (typeof key !== "string" || !key || UNSAFE_OBJECT_KEYS.has(key)) return;
+  let order = timelineOrderByMap.get(eventsByBead);
+  if (!order) {
+    order = new Set(Object.keys(eventsByBead));
+    timelineOrderByMap.set(eventsByBead, order);
+  }
+  const capped = Array.isArray(items) && items.length > MAX_TIMELINE_EVENTS_PER_BEAD
+    ? items.slice(0, MAX_TIMELINE_EVENTS_PER_BEAD)
+    : items;
+  if (Object.hasOwn(eventsByBead, key)) delete eventsByBead[key];
+  order.delete(key);
+  eventsByBead[key] = capped;
+  order.add(key);
+  while (order.size > MAX_TIMELINE_BEADS_CACHED) {
+    const oldest = order.values().next().value;
+    order.delete(oldest);
+    delete eventsByBead[oldest];
+  }
+}
+
+function addTimelineExpandedId(expandedIds, id) {
+  if (expandedIds.has(id)) expandedIds.delete(id);
+  while (expandedIds.size >= MAX_TIMELINE_EXPANDED_IDS) {
+    expandedIds.delete(expandedIds.values().next().value);
+  }
+  expandedIds.add(id);
+}
+
 export function initTimelineState() {
   const tl = {
     beadFilter: "",
@@ -46,10 +89,11 @@ export function openTimelineForBead(beadId) {
 }
 
 export function scheduleLoadTimelineEvents(view, cx, beadId = "", force = false) {
-  if (checking() || !view?.timeline || !view?.client?.getRunEvents || typeof cx?.spawn !== "function") return;
+  if (checking() || view?._closed || !view?.timeline || !view?.client?.getRunEvents || typeof cx?.spawn !== "function") return;
   const tl = view.timeline;
   const key = String(beadId || "__all__");
-  if (!force && tl.eventsByBead[key] && tl.loadedRevision === view.client.hubRevision) {
+  if (UNSAFE_OBJECT_KEYS.has(key)) return;
+  if (!force && Object.hasOwn(tl.eventsByBead, key) && tl.eventsByBead[key] && tl.loadedRevision === view.client.hubRevision) {
     return;
   }
   const seq = ++tl.loadSeq;
@@ -59,19 +103,19 @@ export function scheduleLoadTimelineEvents(view, cx, beadId = "", force = false)
     try {
       const sleep = makeSleepFn(asyncCx);
       const items = await view.client.getRunEvents(
-        { beadId: beadId || "", limit: 300 },
+        { beadId: beadId || "", limit: MAX_TIMELINE_EVENTS_PER_BEAD },
         sleep ? { sleep } : {},
       );
-      if (seq !== tl.loadSeq) return;
-      tl.eventsByBead[key] = Array.isArray(items) ? items : [];
+      if (view._closed || seq !== tl.loadSeq) return;
+      setTimelineEventsCache(tl.eventsByBead, key, Array.isArray(items) ? items : []);
       tl.loadedRevision = view.client.hubRevision ?? tl.loadedRevision;
     } catch (e) {
-      if (seq !== tl.loadSeq) return;
+      if (view._closed || seq !== tl.loadSeq) return;
       tl.error = String(e?.detail || e?.message || e || "Failed to load run events");
     } finally {
       if (seq === tl.loadSeq) {
         tl.loading = false;
-        asyncCx.notify();
+        if (!view._closed) asyncCx.notify();
       }
     }
   });
@@ -305,7 +349,7 @@ export function renderTimeline(view, cx, t, state) {
             .child(
               renderBeadThreadSection(view, cx, t, state, {
                 beadId: effectiveThreadBead,
-                runEvents: tl.eventsByBead[effectiveThreadBead] || null,
+                runEvents: Object.hasOwn(tl.eventsByBead, effectiveThreadBead) ? (tl.eventsByBead[effectiveThreadBead] || null) : null,
                 category: tl.threadCategory,
                 search: tl.threadSearchText,
                 searchInput: tl.threadSearchInput,
@@ -318,7 +362,7 @@ export function renderTimeline(view, cx, t, state) {
                 },
                 onToggleExpand: (id, evCx) => {
                   if (tl.expandedIds.has(id)) tl.expandedIds.delete(id);
-                  else tl.expandedIds.add(id);
+                  else addTimelineExpandedId(tl.expandedIds, id);
                   evCx.notify();
                 },
                 onSelectItem: (item, evCx) => {
