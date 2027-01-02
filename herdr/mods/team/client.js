@@ -451,16 +451,31 @@ export class TeamClient {
   }
 
   async fetchSnapshot(options = {}) {
-    const snapPath = Array.isArray(this.state.hubFeatures) && this.hasFeature("snapshot_hot")
+    const featuresKnown = Array.isArray(this.state.hubFeatures);
+    const optimisticHot = !featuresKnown;
+    const snapPath = (optimisticHot || this.hasFeature("snapshot_hot"))
       ? "/snapshot?view=hot"
       : "/snapshot";
-    return transportFetchSnapshot(
-      this.hubUrl(snapPath),
-      this.hubToken,
-      this.hubEtag,
-      options,
-      this._activeSleep,
-    );
+    try {
+      return await transportFetchSnapshot(
+        this.hubUrl(snapPath),
+        this.hubToken,
+        this.hubEtag,
+        options,
+        this._activeSleep,
+      );
+    } catch (err) {
+      if (optimisticHot && (err?.status === 400 || err?.status === 422)) {
+        return transportFetchSnapshot(
+          this.hubUrl("/snapshot"),
+          this.hubToken,
+          this.hubEtag,
+          options,
+          this._activeSleep,
+        );
+      }
+      throw err;
+    }
   }
 
   async fetchUsage(options = {}) {

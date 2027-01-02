@@ -357,7 +357,7 @@ test("4. Single poll owner, single DATA_VERSION bump per changed refresh, comple
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
     const u = String(url);
-    if (u.endsWith("/snapshot")) {
+    if (u.includes("/snapshot")) {
       snapshotCalls += 1;
       const reqEtag = init?.headers?.["If-None-Match"];
       if (reqEtag && reqEtag === currentEtag) {
@@ -522,7 +522,7 @@ test("5. refreshAll records lastFetchAt on completion so slow fetches honor 1s n
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
     const u = String(url);
-    if (u.endsWith("/snapshot")) {
+    if (u.includes("/snapshot")) {
       fetchCount += 1;
       // Simulate a 1500ms slow network request
       fakeNow += 1500;
