@@ -265,9 +265,13 @@ class HubStore:
             active_temp = [r for r in active if r.get("is_temp", True)]
             recent_runs = self.runs.list_runs_locked(limit=runs_limit)
             seen_run_ids = {str(r.get("id") or "") for r in recent_runs}
-            alert_rows = self.db.conn.execute(
-                "SELECT * FROM runs WHERE status IN ('starting', 'running', 'launch_stalled', 'exited_unreported') ORDER BY started_at DESC"
+            active_alert_rows = self.db.conn.execute(
+                "SELECT * FROM runs WHERE status IN ('starting', 'running', 'launch_stalled') ORDER BY started_at DESC"
             ).fetchall()
+            exited_alert_rows = self.db.conn.execute(
+                "SELECT * FROM runs WHERE status = 'exited_unreported' ORDER BY started_at DESC LIMIT 250"
+            ).fetchall()
+            alert_rows = [*active_alert_rows, *exited_alert_rows]
             extra_runs = [row_to_run(row) for row in alert_rows if str(row["id"]) not in seen_run_ids]
             if extra_runs:
                 extra_runs = attach_repair_metadata(self.db.conn, "runs", extra_runs)

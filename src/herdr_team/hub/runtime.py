@@ -16,6 +16,7 @@ from herdr_team.chains import dispatch_chain_step
 from herdr_team.core.stage_labels import NEEDS_HUMAN_LABELS
 from herdr_team.core.time import _utc_iso
 from herdr_team.hub._reconciler_starting import enrich_reconcile_labels
+from herdr_team.hub._retention import run_retention_loop
 from herdr_team.hub._runtime_helpers import (
     _emit_reconcile_errors,
     _invoke_reconcile_with_sink,
@@ -170,6 +171,7 @@ class HubSupervisor:
         self.poller_task: asyncio.Task[None] | None = None
         self.automation_task: asyncio.Task[None] | None = None
         self.updates_task: asyncio.Task[None] | None = None
+        self.retention_task: asyncio.Task[None] | None = None
         self.automation_tasks: set[asyncio.Task[None]] = set()
         self.webhook_tasks: set[asyncio.Task[None]] = set()
         self.chain_tasks: set[asyncio.Task[None]] = set()
@@ -744,6 +746,7 @@ class HubSupervisor:
             self.automation_task = asyncio.create_task(self._automation_loop())
             if self.options.updates_auto_check:
                 self.updates_task = asyncio.create_task(self._updates_loop())
+            self.retention_task = asyncio.create_task(run_retention_loop(self.ctx, stop_event=self.stop_event))
 
     async def shutdown(self) -> None:
         """Signal shutdown, cancel and await all tracked tasks, and close context/store."""
@@ -758,6 +761,7 @@ class HubSupervisor:
         bg_tasks: list[asyncio.Task[None] | None] = [
             self.poller_task,
             self.automation_task,
+            self.retention_task,
             *list(self.automation_tasks),
             *list(self.webhook_tasks),
             *list(self.chain_tasks),
@@ -783,6 +787,7 @@ class HubSupervisor:
         self.poller_task = None
         self.automation_task = None
         self.updates_task = None
+        self.retention_task = None
         self.ctx.close()
         self.ctx.store.close()
         if self._diag_handlers:

@@ -13,12 +13,14 @@ from fastapi.responses import JSONResponse, Response
 from herdr_team.assignments import build_assignment_rows, build_stalled_queued_attention_items
 from herdr_team.hub._reconciler_questions import bind_chain_dispatch_sink
 from herdr_team.hub._reconciler_starting import enrich_reconcile_labels
+from herdr_team.hub._snapshot_hot import project_hot_snapshot
 from herdr_team.hub._store_runs_usage import format_run_usage
 from herdr_team.hub._usage_probe import canonical_run_terminal
 from herdr_team.hub.context import HUB_API_VERSION, HubContext
 from herdr_team.hub.http import (
     _etag_matches,
     format_weak_etag,
+    json_response_maybe_gzip,
     resolve_request_snapshot,
 )
 from herdr_team.hub.reconciler import reconcile_once
@@ -107,12 +109,21 @@ def _list_active_run_usage_rows(ctx: HubContext) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-def _snapshot_etag(ctx: HubContext, request: Request) -> str:
+def _snapshot_etag(ctx: HubContext, request: Request, *, is_hot: bool = False) -> str:
     ctx.ensure_build_stamp_revision(str(getattr(request.app, "version", "") or ""))
-    return format_weak_etag(ctx.store.revision)
+    rev = ctx.store.revision
+    return f'W/"hot-rev-{int(rev)}"' if is_hot else format_weak_etag(rev)
 
 
 def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
+    view_vals = request.query_params.getlist("view")
+    if not view_vals:
+        is_hot = False
+    elif len(view_vals) == 1 and view_vals[0] in ("full", "hot"):
+        is_hot = view_vals[0] == "hot"
+    else:
+        return JSONResponse(status_code=400, content={"detail": "invalid_snapshot_view"})
+    cache_control = "private, no-cache" if is_hot else "no-cache"
     if_none_match = request.headers.get("if-none-match")
     bd_fresh = (
         ctx.bd_client is None
@@ -122,18 +133,18 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
     entries: list[Any] | None = None
     file_teams: dict[str, dict[str, Any]] | None = None
     if if_none_match and bd_fresh:
-        fast_etag = _snapshot_etag(ctx, request)
+        fast_etag = _snapshot_etag(ctx, request, is_hot=is_hot)
         if _etag_matches(if_none_match, fast_etag):
             if ctx.has_watched_roster_dirs():
                 with ctx.snapshot_lock:
                     entries, file_teams = ctx.read_roster_and_sync_revision()
-                fast_etag = _snapshot_etag(ctx, request)
+                fast_etag = _snapshot_etag(ctx, request, is_hot=is_hot)
             if _etag_matches(if_none_match, fast_etag):
                 return Response(
                     status_code=304,
                     headers={
                         "ETag": fast_etag,
-                        "Cache-Control": "no-cache",
+                        "Cache-Control": cache_control,
                         "Vary": "Accept-Encoding",
                     },
                 )
@@ -149,13 +160,13 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
                 bd_ok=bd_ok,
                 fetch_gen=fetch_gen,
             )
-            etag = _snapshot_etag(ctx, request)
+            etag = _snapshot_etag(ctx, request, is_hot=is_hot)
             if _etag_matches(if_none_match, etag):
                 return Response(
                     status_code=304,
                     headers={
                         "ETag": etag,
-                        "Cache-Control": "no-cache",
+                        "Cache-Control": cache_control,
                         "Vary": "Accept-Encoding",
                     },
                 )
@@ -167,7 +178,7 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
         queued_msgs = ctx.store.list_queued_messages(limit=500)
         updates_data = ctx.updates_payload()
     rev = snap["revision"]
-    etag = format_weak_etag(rev)
+    etag = f'W/"hot-rev-{int(rev)}"' if is_hot else format_weak_etag(rev)
     teams = ctx.merged_teams_list(db_teams=snap["teams"], file_teams=file_teams)
     runbooks = ctx.merged_runbooks_list(db_runbooks=snap.get("runbooks"))
     agents = [_agent_payload(p, raw, path) for p, raw, path in entries]
@@ -229,12 +240,19 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
         "terminal_usage": terminal_usage,
         "updates": updates_data,
     }
-    return ctx.json_snapshot_response(
-        request,
-        payload,
-        headers={"ETag": etag, "Cache-Control": "no-cache"},
-        cache_key=(rev, activity_version, usage_version, usage_write_seq),
-    )
+    cache_key = (rev, activity_version, usage_version, usage_write_seq)
+    resp_headers = {"ETag": etag, "Cache-Control": cache_control}
+    if is_hot:
+        hot_payload = project_hot_snapshot(payload, beads=beads)
+        return json_response_maybe_gzip(
+            request,
+            hot_payload,
+            headers=resp_headers,
+            gz_cache=ctx._hot_snapshot_gz_cache,
+            gz_cache_lock=ctx._hot_snapshot_gz_lock,
+            cache_key=cache_key,
+        )
+    return ctx.json_snapshot_response(request, payload, headers=resp_headers, cache_key=cache_key)
 
 
 def build_router(ctx: HubContext) -> APIRouter:
