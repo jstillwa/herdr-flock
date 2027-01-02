@@ -463,14 +463,17 @@ class HubContext:
         *,
         headers: dict[str, str],
         cache_key: Any,
+        hot: bool = False,
     ) -> Any:
         """Serialize a snapshot payload using the hub's shared gzip response cache."""
+        gz_cache = self._hot_snapshot_gz_cache if hot else self._snapshot_gz_cache
+        gz_lock = self._hot_snapshot_gz_lock if hot else self._snapshot_gz_lock
         return json_response_maybe_gzip(
             request,
             payload,
             headers=headers,
-            gz_cache=self._snapshot_gz_cache,
-            gz_cache_lock=self._snapshot_gz_lock,
+            gz_cache=gz_cache,
+            gz_cache_lock=gz_lock,
             cache_key=cache_key,
         )
 

@@ -7,21 +7,29 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.5.1] - 2026-12-21
+## [0.6.0] - 2027-01-01
 
 ### Added
 
+- Add `GET /snapshot?view=hot` (`snapshot_hot` feature, `W/"hot-rev-{rev}"` ETag, `Cache-Control: private, no-cache`, isolated gzip cache, progressive overflow shedding) projecting only active/pending fleet state (`ack_watermarks` replacing bulk `run_events`, non-closed 18-field `assignments`, summarized roster profiles with `content_hash`), plus lazy client hydration for full agent profiles (`GET /agents/{slug}`) and notes (`GET /notes`) and periodic `bump_revision=False` SQLite retention in `HubSupervisor` (PRs #20, #22).
+- Add `GET /usage` (`usage` feature, narrow SQL + `blake2b` ETag + `304`) and isolate `record_run_usage()` from global `/snapshot` revisions (`bump_revision=False`) so 30s token telemetry never triggers full snapshot re-downloads (PR #19).
+- Add role-context and protocol reinjection (every 250K tokens and after compaction) across injected agent roles, paired with Budget Radar live context-remaining pills in the Desktop UI (PR #18).
+- Add permanent CI invariant barriers for bounded snapshots, revision isolation, and client memory/lifecycle caps (`.agent/review/INVARIANTS.md`, `tests/test_snapshot_boundedness_barrier.py`, `tests/test_mod_memory_lifecycle.mjs`, PR #21).
 - Add on-device `sherpa-onnx` hands-free wake-word listening for `plugins/voice-agent/` (`wake.py`, `wake_setup.py`, `wake.js`, `voice-agent-voices/main.js`, PR #13) with echo pausing, barge-in mode, `ok herdr` preset support, and bounded `0600` diagnostics (`state/wake.log`, `state/wake-stderr.log`).
 - Add stable per-agent spoken callsigns (`Alpha`, `Bravo`, `Delta`, ..., editable to custom codes such as `TLC`), outbound callsign speech prefixes (`Announce callsign` toggle), clickable banner `To: <CODE>` target indicator/highlight, wake-hit target locking, and single-call Gemini roster-aware speech routing (`voice_routing.py`, `callsigns.js`, `bifrost_common.py`, `listen.py`, `banner.js`, `voice-agent-agents/main.js`) with safe low-confidence refusal (`"I couldn't find the window you wanted"`).
-- Add `docs/PLAN-Review-Swarm-Remediation.md` and `.project/Reports/REPORT-2026-12-21-Voice-Agent-Wake-AGC-Callsigns-And-Playback-Lock.md`.
+- Add `docs/superpowers/specs/2027-01-01-bounded-snapshot-quickjs-oom-design.md`, `docs/PLAN-Review-Swarm-Remediation.md`, and `.project/Reports/REPORT-2026-12-21-Voice-Agent-Wake-AGC-Callsigns-And-Playback-Lock.md`.
 
 ### Changed
 
+- Bound QuickJS client heap and lifecycle across `herdr/mods/team/`: cap closed beads to 1 newest-first page (200), enforce single-copy `FleetIndexes` swaps, isolate per-generation background loops and SSE cancellation, apply LRU/FIFO caps on client caches, use streaming FNV-1a digesting (`client_digest.js`), request `/snapshot?view=hot` optimistically on cold start with 400/422 fallback, and dispose all transient caches on `TeamMod.close()` (PRs #19, #21, #22).
 - Remediate 260 verified `review-swarm` findings across 70 system invariants across CLI, Hub, mods, ops, and voice-agent (Waves 0-3, PR #14), including gating ancestor `.env` credential walks in `plugins/voice-agent/bin/bifrost_common.py` behind `HERDR_VOICE_ALLOW_DOTENV`.
 - Update `.agent/project/REF/REF-Herdr-Flock-Architecture-Invariants.md` with Voice Agent AGC/KWS, OS playback lock, roster routing, and `.env` isolation lessons learned.
 
 ### Fixed
 
+- Fix QuickJS `out of memory` cascades and false "hub unreachable" retry storms by separating local runtime/OOM faults from remote HTTP errors (`client_errors.js`), dropping `raw.trim()` full-string copies in `parseJsonSafe`, preserving `hubEtag` on local faults, and applying 30s–300s local-error backoff (PR #19).
+- Fix completed temp subagents sticking in `Working` / `Subagents (N)` after their turn ends (PR #16).
+- Fix default hub and Beads token path resolution to fall back cleanly to `~/.local/state/` when `~/.config/` tokens are absent (PR #17).
 - Fix missed live macOS wake-word detections by adding noise-gated `StreamingAGC` with windowed stationary-floor adaptation (`estimate_stationary_floor` in `wake_setup.py`), synchronizing JS and Python default KWS thresholds to `0.15` (`Strict 0.25`, `Balanced 0.15`, `Sensitive 0.10`), pruning high-FP aliases (`"header"`, `"harder"`, `"herd her"`), and isolating `--test-wav` from live `state/wake-keywords.txt`.
 - Fix simultaneous overlapping voice playback by enforcing an OS-level exclusive playback mutex (`state/say.lock`) in `plugins/voice-agent/bin/say.py`, claiming `now.json` before TTS synthesis, adding `state/say-canceled.json`, unique `--preview` job IDs, tracked `player_pid` / Windows tree cleanup, and `stopGate` + external preemption recovery in `plugins/voice-agent/mods/voice-agent/main.js`.
 

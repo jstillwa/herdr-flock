@@ -20,7 +20,6 @@ from herdr_team.hub.context import HUB_API_VERSION, HubContext
 from herdr_team.hub.http import (
     _etag_matches,
     format_weak_etag,
-    json_response_maybe_gzip,
     resolve_request_snapshot,
 )
 from herdr_team.hub.reconciler import reconcile_once
@@ -244,14 +243,7 @@ def _build_snapshot_response(ctx: HubContext, request: Request) -> Response:
     resp_headers = {"ETag": etag, "Cache-Control": cache_control}
     if is_hot:
         hot_payload = project_hot_snapshot(payload, beads=beads)
-        return json_response_maybe_gzip(
-            request,
-            hot_payload,
-            headers=resp_headers,
-            gz_cache=ctx._hot_snapshot_gz_cache,
-            gz_cache_lock=ctx._hot_snapshot_gz_lock,
-            cache_key=cache_key,
-        )
+        return ctx.json_snapshot_response(request, hot_payload, headers=resp_headers, cache_key=cache_key, hot=True)
     return ctx.json_snapshot_response(request, payload, headers=resp_headers, cache_key=cache_key)
 
 
